@@ -301,7 +301,8 @@ export class AgentManager {
         teamId ??= parent.teamId;
       }
 
-      const access = options.access ?? parent?.access ?? 'workspace-write';
+      const access = options.access ?? (parent?.access === 'read-only' ? 'read-only' : 'workspace-write');
+      assertPendingCapacity(state);
       const timeoutMs = options.timeoutMs ?? parent?.timeoutMs ?? 30 * 60_000;
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 2 * 60 * 60_000) {
         throw new Error('timeoutMs must be between 1000 and 7200000');
@@ -436,8 +437,8 @@ export class AgentManager {
       return parent ? {
         ...option,
         cwd: resolve(parent.cwd, option.cwd ?? '.'),
-        access: option.access ?? parent.access,
-      } : option;
+        access: option.access ?? (parent.access === 'read-only' ? 'read-only' : 'workspace-write'),
+      } : { ...option };
     });
     if (!caller && effective.length > 1 && effective.every((option) => !option.teamId && !option.parentAgentId)) {
       const team = await this.createTeam({});
@@ -502,6 +503,7 @@ export class AgentManager {
     if (!agent.nativeSessionId && !agent.activeJobId) {
       throw new Error('Agent has no resumable native session ID');
     }
+    assertPendingCapacity(state);
     const pending = Object.values(state.jobs).filter((job) => job.agentId === agent.id && isPendingJob(job));
     if (pending.length >= 16) throw new Error('Session queue limit reached (16 pending turns)');
     const job = this.newJob(agent.id, now, prompt, false);
@@ -846,8 +848,8 @@ export class AgentManager {
 
     const state = await this.store.load();
     const agent = this.requireAgent(state, agentId);
-    if (agent.status === 'running') {
-      throw new Error('Cannot apply work while the agent is still running');
+    if (agentHasPending(state, agent.id) || agent.recoveryRequired) {
+      throw new Error('Cannot apply work while a turn is pending or its execution outcome is unknown');
     }
     const workspace = this.requireWorktree(agent);
     const result = await applyWorktree(
@@ -860,7 +862,7 @@ export class AgentManager {
       const now = new Date().toISOString();
       await this.store.transaction((fresh) => {
         const target = this.requireAgent(fresh, agentId);
-        if (target.status === 'running') {
+        if (agentHasPending(fresh, target.id) || target.recoveryRequired) {
           throw new Error('Agent started running while workspace apply was in progress');
         }
         target.worktreeAppliedAt = now;
@@ -887,8 +889,8 @@ export class AgentManager {
 
     const state = await this.store.load();
     const agent = this.requireAgent(state, agentId);
-    if (agent.status !== 'stopped') {
-      throw new Error('Stop the agent before cleaning its isolated worktree');
+    if (agent.status !== 'stopped' || agentHasPending(state, agent.id) || agent.recoveryRequired) {
+      throw new Error('Stop the agent and confirm all executions have ended before cleaning its isolated worktree');
     }
     const workspace = this.requireWorktree(agent);
     const result = await cleanupWorktree(
@@ -1139,7 +1141,7 @@ export class AgentManager {
       const agentBaseCwd = resolve(agent.baseCwd ?? agent.cwd);
       const workspace = agent.workspace ?? 'shared';
       return (
-        agent.status === 'running' &&
+        (agentHasPending(state, agent.id) || agent.recoveryRequired) &&
         agent.access !== 'read-only' &&
         workspace === 'shared' &&
         agentBaseCwd === baseCwd
@@ -1358,4 +1360,16 @@ function publicJob(job: AgentJob): AgentJob {
   delete copy.waitingFor;
   delete copy.waitUntil;
   return copy;
+}
+
+function agentHasPending(state: AgentmuxState, agentId: string): boolean {
+  return Object.values(state.jobs).some((job) => job.agentId === agentId && isPendingJob(job));
+}
+
+function assertPendingCapacity(state: AgentmuxState): void {
+  const configured = Number(process.env.AGENTMUX_MAX_PENDING_JOBS ?? '32');
+  const limit = Number.isSafeInteger(configured) && configured > 0 ? configured : 32;
+  if (Object.values(state.jobs).filter(isPendingJob).length >= limit) {
+    throw new Error('Pending job limit reached (' + limit + '); wait for existing work or cancel it before delegating more');
+  }
 }

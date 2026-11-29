@@ -91,6 +91,7 @@ export interface AgentJob {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  nativeSessionId?: string;
   response?: string;
   error?: string;
   stderr?: string;
@@ -203,6 +204,7 @@ export interface CommandSpec {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  stdin?: string;
 }
 
 export interface ProviderProgress {
@@ -233,4 +235,5 @@ export interface ProcessResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  failure?: string;
 }

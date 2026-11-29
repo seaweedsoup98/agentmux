@@ -104,7 +104,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     assert.equal(woken.message.wakeJobId, woken.wakeJob?.id);
 
     const wakeResult = await waitOne(external, woken.wakeJob!.id);
-    assert.equal(wakeResult.status, 'succeeded');
+    assert.equal(wakeResult.status, 'succeeded', JSON.stringify(wakeResult));
     assert.match(wakeResult.response ?? '', /^resume:/);
     assert.match(wakeResult.response ?? '', new RegExp(b.agent.id));
     assert.match(wakeResult.response ?? '', new RegExp(team.id));

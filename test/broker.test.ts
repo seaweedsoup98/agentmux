@@ -57,11 +57,16 @@ setTimeout(() => {
       cwd,
       access: 'read-only',
     });
+    const queued = await managerA.send(first.agent.id, 'queued before disconnect');
+    assert.equal(queued.status, 'queued');
     await managerA.shutdown();
 
     const firstResult = await waitStored(store, first.job.id);
     assert.equal(firstResult.status, 'succeeded');
     assert.equal(firstResult.response, 'completed');
+    const queuedResult = await waitStored(store, queued.id);
+    assert.equal(queuedResult.status, 'succeeded');
+    assert.equal(queuedResult.response, 'resumed');
 
     const executionB = await BrokerExecutionController.create(statePath);
     assert.equal(executionB.owner.instanceId, executionA.owner.instanceId);

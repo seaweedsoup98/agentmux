@@ -95,8 +95,8 @@ const codex: ProviderAdapter = {
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');
     }
-    args.push(request.prompt);
-    return { command: 'codex', args, cwd: request.cwd };
+    args.push('-');
+    return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = ['exec', '--json', '--sandbox', codexSandbox(request.access)];
@@ -104,8 +104,8 @@ const codex: ProviderAdapter = {
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');
     }
-    args.push('resume', nativeSessionId, request.prompt);
-    return { command: 'codex', args, cwd: request.cwd };
+    args.push('resume', nativeSessionId, '-');
+    return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
     let nativeSessionId: string | undefined;
@@ -174,7 +174,6 @@ const claude: ProviderAdapter = {
   start(request): CommandSpec {
     const args = [
       '-p',
-      request.prompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -182,12 +181,11 @@ const claude: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'claude', args, cwd: request.cwd };
+    return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = [
       '-p',
-      request.prompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -197,7 +195,7 @@ const claude: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'claude', args, cwd: request.cwd };
+    return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
     const value = claudeTerminal(stdout);
@@ -279,20 +277,23 @@ const antigravity: ProviderAdapter = {
   name: 'antigravity',
   start(request): CommandSpec {
     const args = [
-      '-p',
-      request.prompt,
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       ...antigravityPermissionArgs(request.access),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'agy', args, cwd: request.cwd };
+    return {
+      command: 'agy', args, cwd: request.cwd,
+      stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
+    };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = [
-      '-p',
-      request.prompt,
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--conversation',
@@ -301,7 +302,10 @@ const antigravity: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'agy', args, cwd: request.cwd };
+    return {
+      command: 'agy', args, cwd: request.cwd,
+      stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
+    };
   },
   parse(stdout): ProviderOutput {
     const value = antigravityTerminal(stdout);

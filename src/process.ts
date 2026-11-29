@@ -17,7 +17,7 @@ export class ProcessRunner {
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
         env: spec.env ?? process.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [spec.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,
         // A private POSIX process group lets cancellation include descendants.
         detached: process.platform !== 'win32',
@@ -36,6 +36,7 @@ export class ProcessRunner {
       let stdout = '';
       let stderr = '';
       let overflow: string | undefined;
+      let inputError: string | undefined;
       let settled = false;
       let lineBuffer = '';
       let lineQueue: Promise<void> = Promise.resolve();
@@ -82,6 +83,10 @@ export class ProcessRunner {
       stderrStream.setEncoding('utf8');
       stdoutStream.on('data', (chunk: string) => collect('stdout', chunk));
       stderrStream.on('data', (chunk: string) => collect('stderr', chunk));
+      if (spec.stdin !== undefined && child.stdin) {
+        child.stdin.on('error', (error) => { inputError = 'Provider stdin: ' + error.message; });
+        child.stdin.end(spec.stdin, 'utf8');
+      }
 
       child.once('error', (error) => {
         if (settled) return;
@@ -101,7 +106,7 @@ export class ProcessRunner {
           lineBuffer = '';
         }
         if (overflow) stderr = (stderr + '\n' + overflow).trim();
-        void lineQueue.then(() => resolve({ exitCode, signal, stdout, stderr, timedOut }));
+        void lineQueue.then(() => resolve({ exitCode, signal, stdout, stderr, timedOut, failure: overflow ?? inputError }));
       });
     });
   }
@@ -125,8 +130,12 @@ export class ProcessRunner {
 
 // A successful return means cancellation was requested, not that every child
 // has exited. The runner still waits for the provider's close event.
+const terminating = new WeakSet<ChildProcess>();
 function terminateTree(child: ChildProcess): boolean {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
+  if (!child.pid) return false;
+  if (terminating.has(child)) return true;
+  if (process.platform === 'win32' && (child.exitCode !== null || child.signalCode !== null)) return false;
+  terminating.add(child);
   if (process.platform === 'win32') {
     const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
       stdio: 'ignore', windowsHide: true,

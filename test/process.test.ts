@@ -25,3 +25,17 @@ test('execution deadline terminates a running process and reports timeout', asyn
   assert.notEqual(result.exitCode, 0);
   assert.equal(runner.activeCount(), 0);
 });
+
+test('stdin transports long multiline prompts with Unicode and shell metacharacters', async () => {
+  const runner = new ProcessRunner();
+  const prompt = '하한 검토\n' + 'a'.repeat(20000) + '\n% & " |';
+  const result = await runner.run('stdin', {
+    command: process.execPath,
+    args: ['-e', "process.stdin.pipe(process.stdout)"],
+    cwd: process.cwd(),
+    stdin: prompt,
+  }, undefined, 5000);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.failure, undefined);
+  assert.equal(result.stdout, prompt);
+});

@@ -62,6 +62,10 @@ export class JobRuntime {
     this.scanning = true;
     try {
       const state = await this.store.load();
+      for (const job of Object.values(state.jobs)) {
+        if (job.status === 'running' && job.ownerInstanceId === this.owner.instanceId &&
+            (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.runner.cancel(job.id);
+      }
       const seen = new Set<string>();
       // Insertion order is preserved by the JSON store and transactions.
       for (const job of Object.values(state.jobs)) {
@@ -149,8 +153,10 @@ export class JobRuntime {
       if (!prepared) return;
       failureProvider = prepared.provider;
 
+      // Normal broker operation uses one shared scanner, not one JSON poll per worker.
+      // Direct runtime calls still need a cancellation monitor.
       let checking = false;
-      cancelMonitor = setInterval(() => {
+      if (!this.scanTimer) cancelMonitor = setInterval(() => {
         if (checking) return;
         checking = true;
         void this.store
@@ -167,7 +173,7 @@ export class JobRuntime {
             checking = false;
           });
       }, 250);
-      cancelMonitor.unref();
+      cancelMonitor?.unref();
 
       const provider = getProvider(prepared.provider);
       const runRequest: RunRequest = {
@@ -250,7 +256,8 @@ export class JobRuntime {
         const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
 
         if (parsed.nativeSessionId) agent.nativeSessionId = parsed.nativeSessionId;
-        const ok = !canceled && !processResult.timedOut && processResult.exitCode === 0 && parsed.success;
+        job.nativeSessionId = parsed.nativeSessionId;
+        const ok = !canceled && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success;
         job.exitCode = processResult.exitCode;
         job.response = parsed.response;
         job.stderr = tail(processResult.stderr, 8192);
@@ -263,7 +270,7 @@ export class JobRuntime {
           ? undefined
           : processResult.timedOut
             ? 'Provider execution deadline exceeded'
-            : parsed.error ??
+            : processResult.failure ?? parsed.error ??
             tail(processResult.stderr, 2048) ??
             'Provider exited without a successful terminal result';
 

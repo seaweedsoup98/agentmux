@@ -87,8 +87,9 @@ test('Codex resume reapplies execution policy before the resume subcommand', () 
     'model_reasoning_effort="high"',
     'resume',
     'thread-1',
-    'continue',
+    '-',
   ]);
+  assert.equal(command.stdin, 'continue');
 });
 
 test('Claude adapter applies model and effort on start and resume', () => {
@@ -254,4 +255,22 @@ test('Codex progress parser ignores response text and exposes tool lifecycle onl
     ),
     [],
   );
+});
+
+test('every provider sends multiline Unicode prompts through stdin rather than argv', () => {
+  const prompt = '한글 검토\n' + 'x'.repeat(16000) + '\n% & " |';
+  for (const provider of ['codex', 'claude', 'antigravity'] as const) {
+    const adapter = getProvider(provider);
+    for (const command of [
+      adapter.start({ ...request, prompt }),
+      adapter.resume({ ...request, prompt }, 'native-session'),
+    ]) {
+      assert.equal(command.args.includes(prompt), false);
+      assert.equal(typeof command.stdin, 'string');
+      if (provider === 'antigravity') {
+        assert.deepEqual(JSON.parse(command.stdin!), { event: 'user', message: { content: prompt } });
+        assert.ok(command.args.includes('--input-format'));
+      } else assert.equal(command.stdin, prompt);
+    }
+  }
 });
