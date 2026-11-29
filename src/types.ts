@@ -9,7 +9,7 @@ export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
 export type ResolvedWorkspaceMode = Exclude<WorkspaceMode, 'auto'>;
 
 export type AgentStatus = 'idle' | 'running' | 'stopped' | 'error';
-export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'unknown';
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'blocked' | 'canceled' | 'unknown';
 
 export function isPendingJob(job: { status: JobStatus }): boolean {
   return job.status === 'queued' || job.status === 'running';
@@ -23,6 +23,8 @@ export const EVENT_TYPES = [
   'job.started',
   'job.succeeded',
   'job.failed',
+  'job.blocked',
+  'job.recovery_created',
   'job.canceled',
   'job.unknown',
   'message.sent',
@@ -78,6 +80,7 @@ export interface AgentSession {
   activeJobId?: string;
   /** A previous execution may still have side effects; do not resume automatically. */
   recoveryRequired?: boolean;
+  blockedByJobId?: string;
   latestJobId?: string;
   createdAt: string;
   updatedAt: string;
@@ -95,6 +98,12 @@ export interface AgentJob {
   response?: string;
   error?: string;
   stderr?: string;
+  failure?: ProviderFailure;
+  checkpoint?: JobCheckpoint;
+  /** Retained only for interrupted work, not a provider conversation dump. */
+  recoveryPrompt?: string;
+  recoveryOf?: string;
+  recoveryJobId?: string;
   exitCode?: number | null;
   ownerPid?: number;
   ownerInstanceId?: string;
@@ -160,6 +169,8 @@ export interface AgentmuxState {
   delegations: Record<string, AgentDelegation>;
   events: AgentEvent[];
   nextEventSeq: number;
+  providerBlocks?: Record<string, ProviderBlock>;
+  providerUsage?: Record<string, UsageSnapshot>;
 }
 
 export interface RunRequest {
@@ -212,6 +223,61 @@ export interface ProviderProgress {
   label?: string;
   state?: string;
   detail?: Record<string, AgentEventDetailValue>;
+}
+
+export type ProviderFailureCode =
+  | 'PROVIDER_NOT_INSTALLED' | 'PROVIDER_NOT_EXECUTABLE' | 'VERSION_UNSUPPORTED'
+  | 'AUTH_REQUIRED' | 'AUTH_EXPIRED' | 'QUOTA_EXHAUSTED' | 'RATE_LIMITED'
+  | 'PROVIDER_OVERLOADED' | 'NETWORK_ERROR' | 'BILLING_ERROR'
+  | 'MODEL_UNAVAILABLE' | 'CONTEXT_LIMIT' | 'OUTPUT_LIMIT' | 'SESSION_NOT_FOUND'
+  | 'MCP_UNAVAILABLE' | 'PERMISSION_REQUIRED' | 'PROTOCOL_MISMATCH'
+  | 'EXECUTION_TIMEOUT' | 'EXECUTION_UNKNOWN' | 'PROVIDER_FAILED' | 'DEPENDENCY_BLOCKED';
+
+export interface ProviderFailure {
+  code: ProviderFailureCode;
+  phase: 'preflight' | 'execution' | 'recovery';
+  source: 'probe' | 'structured' | 'diagnostic' | 'runtime';
+  message: string;
+  action: string;
+  retryable: boolean;
+  safeToRetry: boolean;
+  retryAt?: string;
+  scope: 'provider' | 'model' | 'job';
+}
+
+export interface JobCheckpoint {
+  nativeSessionId?: string;
+  partialResponse?: string;
+  toolActivity?: boolean;
+  /** Presence means launch was attempted; absence of tools does not prove no effects. */
+  launchAttempted?: boolean;
+  updatedAt: string;
+}
+
+export interface ProviderBlock {
+  provider: ProviderName;
+  model?: string;
+  profile: string;
+  observedAt: string;
+  until: string;
+  failure: ProviderFailure;
+}
+
+export interface UsageWindow {
+  pool: string;
+  window: string;
+  usedPercent?: number;
+  resetsAt?: string;
+  status?: string;
+  durationMinutes?: number;
+}
+
+export interface UsageSnapshot {
+  provider: ProviderName;
+  source: 'codex-app-server' | 'claude-stream' | 'agy-report';
+  observedAt: string;
+  windows: UsageWindow[];
+  ordinaryUsageAllowed?: boolean;
 }
 
 export interface ProviderOutput {

@@ -124,8 +124,16 @@ const codex: ProviderAdapter = {
         }
         if (item.type === 'error') error = extractText(item) ?? 'Codex item failed';
       }
-      if (event.type === 'turn.completed') completed = true;
-      if (event.type === 'turn.failed' || event.type === 'error') {
+      if (event.type === 'turn.completed') {
+        completed = true;
+        error = undefined; // Native reconnect/retry may have recovered.
+      }
+      if (event.type === 'turn.failed') {
+        completed = false;
+        const detail = event.error && typeof event.error === 'object'
+          ? event.error as Record<string, unknown> : event;
+        error = typeof detail.message === 'string' ? detail.message : 'Codex turn failed';
+      } else if (event.type === 'error' && !completed) {
         error = typeof event.message === 'string' ? event.message : 'Codex turn failed';
       }
     }
@@ -163,10 +171,10 @@ function claudePermissionArgs(access: AccessMode): string[] {
 
 function claudeTerminal(stdout: string): Record<string, unknown> | undefined {
   const values = parseJsonLines(stdout);
-  return (
-    lastMatching(values, (value) => value.type === 'result') ??
-    parseJsonObject(stdout)
-  );
+  return lastMatching(values, (value) => value.type === 'result') ??
+    lastMatching(values, (value) => value.type === undefined &&
+      (typeof value.result === 'string' || value.is_error === true) &&
+      (typeof value.session_id === 'string' || value.is_error === true));
 }
 
 const claude: ProviderAdapter = {
@@ -205,16 +213,16 @@ const claude: ProviderAdapter = {
     const isError =
       value.is_error === true ||
       (typeof value.subtype === 'string' && value.subtype !== 'success');
+    const terminalSuccess = !isError && typeof value.result === 'string';
     return {
       nativeSessionId:
         typeof value.session_id === 'string' ? value.session_id : undefined,
       response: typeof value.result === 'string' ? value.result : undefined,
       error: isError
-        ? typeof value.result === 'string'
-          ? value.result
-          : 'Claude Code run failed'
-        : undefined,
-      success: !isError,
+        ? typeof value.result === 'string' ? value.result :
+          Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
+        : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
+      success: terminalSuccess,
     };
   },
   parseProgressLine(line): ProviderProgress[] {
@@ -270,7 +278,9 @@ function antigravityTerminal(stdout: string): Record<string, unknown> | undefine
   if (terminal?.result && typeof terminal.result === 'object') {
     return terminal.result as Record<string, unknown>;
   }
-  return parseJsonObject(stdout);
+  return lastMatching(values, (value) => value.event === undefined &&
+    typeof value.status === 'string' &&
+    (typeof value.conversation_id === 'string' || typeof value.error === 'string'));
 }
 
 const antigravity: ProviderAdapter = {
@@ -321,7 +331,7 @@ const antigravity: ProviderAdapter = {
           : undefined,
       response: typeof value.response === 'string' ? value.response : undefined,
       error,
-      success: status ? status === 'SUCCESS' && !error : !error,
+      success: status === 'SUCCESS' && !error && typeof value.response === 'string',
     };
   },
   parseProgressLine(line): ProviderProgress[] {

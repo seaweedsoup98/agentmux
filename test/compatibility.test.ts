@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { classifyFailure, observeProviderLine, mergeCheckpoint } from '../src/compatibility.js';
+import { getProvider } from '../src/providers.js';
+
+test('classifies structured provider failures without confusing quota, auth and model lookup', () => {
+  assert.equal(classifyFailure({ provider:'codex', stdout: JSON.stringify({type:'turn.failed',error:{message:'You hit your usage limit'}}) }).code, 'QUOTA_EXHAUSTED');
+  assert.equal(classifyFailure({ provider:'codex', stderr:'HTTP 429' }).code, 'RATE_LIMITED');
+  assert.equal(classifyFailure({ provider:'claude', stdout: JSON.stringify({type:'assistant',error:'authentication_failed'}) }).code, 'AUTH_REQUIRED');
+  assert.equal(classifyFailure({ provider:'claude', stderr:'OAuth token has expired' }).code, 'AUTH_EXPIRED');
+  assert.equal(classifyFailure({ provider:'antigravity', stderr:'AGY_ERROR: {"canonical_status":"RESOURCE_EXHAUSTED","http_status":429}' }).code, 'RATE_LIMITED');
+  assert.equal(classifyFailure({ provider:'antigravity', parsedError:'Unknown model x' }).code, 'MODEL_UNAVAILABLE');
+  assert.equal(classifyFailure({ provider:'codex', stderr:'Thread not found' }).code, 'SESSION_NOT_FOUND');
+  assert.equal(classifyFailure({ provider:'codex', exception:'spawn codex ENOENT', phase:'preflight' }).safeToRetry, true);
+  assert.equal(classifyFailure({ provider:'codex', stderr:'ECONNRESET' }).safeToRetry, false);
+});
+
+test('uses typed retry hints, redacts credentials, and ignores assistant text on failure', () => {
+  const f = classifyFailure({ provider:'antigravity', stderr:'AGY_ERROR: {"code":429,"retryAfterSeconds":60,"message":"Bearer secret-value"}' });
+  assert.equal(f.code, 'RATE_LIMITED');
+  assert.ok(Date.parse(f.retryAt!) >= Date.now() + 58000);
+  assert.ok(!f.message.includes('secret-value'));
+  assert.equal(classifyFailure({ provider:'codex', stdout: JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'authentication required; quota exhausted'}}), parsedError:'no JSON result' }).code, 'PROTOCOL_MISMATCH');
+});
+
+test('init-only or progress-only JSON cannot masquerade as a successful run', () => {
+  assert.equal(getProvider('claude').parse('{"type":"system","subtype":"init","session_id":"s"}').success, false);
+  assert.equal(getProvider('antigravity').parse('{"event":"init","conversation_id":"s"}').success, false);
+  const recovered = [
+    {type:'thread.started',thread_id:'s'}, {type:'error',message:'Reconnecting'},
+    {type:'item.completed',item:{type:'agent_message',text:'ok'}}, {type:'turn.completed'},
+  ].map(x => JSON.stringify(x)).join('\n');
+  assert.equal(getProvider('codex').parse(recovered).success, true);
+});
+
+test('captures native ID and bounded partial response before terminal result', () => {
+  let c = {updatedAt: new Date().toISOString()};
+  let x = mergeCheckpoint(c, observeProviderLine('antigravity', '{"event":"init","conversation_id":"s"}'));
+  x = mergeCheckpoint(x, observeProviderLine('antigravity', '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"한글"}}'));
+  x = mergeCheckpoint(x, observeProviderLine('antigravity', '{"event":"step_update","step_update":{"step_type":"run_command"}}'));
+  assert.equal(x.nativeSessionId, 's');
+  assert.equal(x.partialResponse, '한글');
+  assert.equal(x.toolActivity, true);
+});
+
+test('Claude quota telemetry leaves absent utilization unknown', () => {
+  const o = observeProviderLine('claude', '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}');
+  assert.equal(o.usage?.windows[0].status, 'rejected');
+  assert.equal(o.usage?.windows[0].usedPercent, undefined);
+});
