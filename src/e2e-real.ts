@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { BrokerExecutionController } from './broker-client.js';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +26,8 @@ interface ProviderReport {
 }
 
 const args = process.argv.slice(2);
-const matrix = args.includes('--matrix');
+const liveMcp = args.includes('--mcp');
+const matrix = args.includes('--matrix') || liveMcp;
 const explicitProviders = parseProviders(args);
 const delayMs = Math.max(
   0,
@@ -64,7 +67,8 @@ const statePath = join(root, 'state.json');
 await mkdir(cwd);
 await initializeE2EWorkspace(cwd);
 const store = new StateStore(statePath);
-const external = await AgentManager.create(store, undefined);
+if (liveMcp) process.env.AGENTMUX_BROKER_IDLE_MS = '1000';
+const external = await AgentManager.create(store, undefined, liveMcp ? await BrokerExecutionController.create(statePath) : undefined);
 const cases: CaseResult[] = [];
 const managers = new Set<AgentManager>([external]);
 let lastCallAt = 0;
@@ -92,7 +96,7 @@ try {
     });
   }
 
-  for (const provider of selected) {
+  for (const provider of liveMcp ? [] : selected) {
     if (
       unavailableSelected.includes(provider) ||
       authRequiredSelected.includes(provider)
@@ -123,6 +127,7 @@ try {
     });
   }
 
+  if (liveMcp && selected.length < 2) cases.push({ name: 'mcp:provider-count', ok: false, durationMs: 0, detail: 'Select at least two installed providers' });
   if (matrix) {
     for (const parentProvider of selected) {
       if (
@@ -138,6 +143,10 @@ try {
           continue;
         }
 
+        if (liveMcp) {
+          await runCase(parentProvider + '->' + childProvider + ':live-mcp-roundtrip', () => verifyLivePair(parentProvider, childProvider));
+          continue;
+        }
         await runCase(
           parentProvider + '->' + childProvider + ':nested-delegation',
           async () => {
@@ -219,16 +228,29 @@ try {
     }
   }
 } finally {
+  let preserveRoot = false;
+  if (liveMcp) {
+    // The state is disposable; never terminate sessions outside it.
+    for (const agent of await external.list()) await external.kill(agent.id).catch(() => undefined);
+    const state = await store.load();
+    const pending = Object.values(state.jobs).filter((job) => job.status === 'running' || job.status === 'queued');
+    if (pending.length) {
+      const result = await external.wait(pending.map((job) => job.id), 10000).catch(() => undefined);
+      preserveRoot = !result || result.timedOut;
+    }
+    if (preserveRoot) console.error('Retaining E2E state for recovery: ' + root);
+  }
   for (const manager of managers) {
     await manager.shutdown().catch(() => undefined);
   }
-  await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  if (!preserveRoot) await rm(root, { recursive: true, force: true }).catch(() => undefined);
 }
 
 const report = {
   schemaVersion: 1,
   generatedAt: new Date().toISOString(),
   matrix,
+  liveMcp,
   delayMs,
   timeoutMs,
   selectedProviders: selected,
@@ -324,4 +346,63 @@ function parseProviders(argv: string[]): ProviderName[] | undefined {
     throw new Error('Unknown providers: ' + invalid.join(', '));
   }
   return [...new Set(values)] as ProviderName[];
+}
+
+/** Unlike the legacy matrix, no manager impersonates the parent or child. */
+async function verifyLivePair(parentProvider: ProviderName, childProvider: ProviderName): Promise<void> {
+  await pace();
+  const nonce = randomUUID();
+  const firstMarker = 'AGENTMUX_FIRST_' + nonce;
+  const secondMarker = 'AGENTMUX_SECOND_' + nonce;
+  const childPrompt = [
+    'This is a live MCP test in a disposable repository. Do not modify files or run shell commands.',
+    'Call the actual AgentMux whoami tool to identify your parent.',
+    'Call AgentMux message_send with to_agent_id set to your parentAgentId, message exactly ' + firstMarker + ', and wake=false.',
+    'Return the marker after the tool call succeeds.',
+  ].join(' ');
+  const followUp = [
+    'Use AgentMux message_ack on the message ID in the wake prompt.',
+    'Call delegation_complete with the delegation ID in the prompt and a short summary.',
+    'Call message_send to your parent with message exactly ' + secondMarker + ' and wake=false.',
+    'Return the marker. Do not spawn additional agents or modify files.',
+  ].join(' ');
+  const parent = await external.spawn({
+    provider: parentProvider, cwd, access: 'read-only', workspace: 'shared',
+    timeoutMs: Math.min(7_200_000, timeoutMs),
+    prompt: [
+      'This is a live AgentMux MCP test. Do NOT simulate tool calls, run shell commands, or change files.',
+      'Call actual AgentMux whoami; it must report managed=true.',
+      'Use AgentMux spawn to create exactly one read-only ' + childProvider + ' child in your workspace. Its prompt must be: ' + JSON.stringify(childPrompt),
+      'Wait for the returned job ID to succeed (repeat wait if timedOut). Use inbox with mark_read=true to receive ' + firstMarker + '.',
+      'Use AgentMux delegate(to_agent_id=the child ID, wake=true) with task: ' + JSON.stringify(followUp),
+      'Wait for the returned wakeJob to succeed; use inbox with mark_read=true to receive ' + secondMarker + '.',
+      'Return a brief final response. Stop if an MCP call fails; never claim success without real calls.',
+    ].join('\n'),
+  });
+  await waitJob(external, parent.job.id);
+  const state = await store.load();
+  const child = Object.values(state.agents).filter((agent) => agent.parentAgentId === parent.agent.id);
+  if (child.length !== 1 || child[0].provider !== childProvider || child[0].access !== 'read-only') {
+    throw new Error('Actual child spawn/identity not observed in shared state');
+  }
+  const worker = child[0];
+  if (!worker.teamId || worker.teamId !== state.agents[parent.agent.id].teamId) throw new Error('Team inheritance failed');
+  const turns = Object.values(state.jobs).filter((job) => job.agentId === worker.id);
+  if (turns.length !== 2 || turns.some((job) => job.status !== 'succeeded') ||
+      !turns[0].nativeSessionId || turns[0].nativeSessionId !== turns[1].nativeSessionId) {
+    throw new Error('Two successful turns with an identical native session ID are required');
+  }
+  const replies = Object.values(state.messages).filter((message) =>
+    message.fromAgentId === worker.id && message.toAgentId === parent.agent.id && message.readAt);
+  for (const marker of [firstMarker, secondMarker]) {
+    if (!replies.some((message) => message.body === marker)) throw new Error('Missing attributed/acknowledged reply: ' + marker);
+  }
+  const delegation = Object.values(state.delegations).find((item) =>
+    item.fromAgentId === parent.agent.id && item.toAgentId === worker.id && item.status === 'completed');
+  if (!delegation || !delegation.messageId || !state.messages[delegation.messageId]?.readAt ||
+      delegation.wakeJobId !== turns[1].id ||
+      !state.events.some((event) => event.type === 'agent.spawned' && event.agentId === worker.id && event.actorAgentId === parent.agent.id) ||
+      !state.events.some((event) => event.type === 'delegation.completed' && event.actorAgentId === worker.id && event.detail?.delegationId === delegation.id)) {
+    throw new Error('Attributed MCP delegation, wake acknowledgement, and completion evidence is incomplete');
+  }
 }

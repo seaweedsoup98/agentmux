@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { doctorHosts, doctorProviders } from './doctor.js';
@@ -19,19 +20,16 @@ function failure(error: unknown) {
 }
 
 export function buildServer(manager: AgentManager): McpServer {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
   const server = new McpServer(
-    { name: 'agentmux', version: '0.1.0' },
+    { name: 'agentmux', version },
     {
       instructions:
-        'Use agentmux as a delegation runtime while the current MCP host remains the default supervisor. ' +
-        'Managed child agents should call whoami to discover their identity and team. Prefer message_send for attributed ' +
-        'agent-to-agent communication; wake=true queues a turn; acknowledge received messages explicitly. ' +
-        'When a managed agent wakes a peer and needs that work to finish, it should wait for the returned wakeJob before ending its own turn. ' +
-        'Use inbox/message_ack for persisted messages. Use doctor before assuming every worker provider is installed or authenticated. ' +
-        'When the user names an Antigravity model informally, agentmux resolves it dynamically against "agy models"; use the models tool when you need to inspect or disambiguate the installed model catalog. ' +
-        'Use delegate/delegation_* when work ownership or completion must be tracked explicitly. Use events/events_wait to observe durable orchestration history across hosts. Prefer spawn_many for independent parallel tasks and wait instead ' +
-        'of tight result polling. Use read-only access for analysis/review unless edits are needed. Keep workspace=auto ' +
-        'unless explicit isolation is required. Do not use full access unless the task requires it.',
+        'The current coding agent is the control tower. Use spawn or spawn_many then wait for ordinary delegation; no manual team creation is needed for an independent batch. ' +
+        'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
+        'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
+        'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
+        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Check doctor if a provider fails; do not blindly retry unknown executions.',
     },
   );
 
