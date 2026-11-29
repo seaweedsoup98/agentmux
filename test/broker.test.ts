@@ -17,7 +17,7 @@ async function waitStored(
   while (Date.now() < deadline) {
     const state = await store.load();
     const job = state.jobs[jobId];
-    if (job && job.status !== 'running') return job;
+    if (job && job.status !== 'running' && job.status !== 'queued') return job;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error('Timed out waiting for stored job ' + jobId);

@@ -26,6 +26,7 @@ async function runMcp(): Promise<void> {
     try {
       execution = await BrokerExecutionController.create(store.path);
     } catch (error) {
+      if (error instanceof Error && error.message.includes('Incompatible agentmux broker protocol')) throw error;
       console.error(
         'agentmux broker unavailable; falling back to MCP-owned execution:',
         error instanceof Error ? error.message : String(error),

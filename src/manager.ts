@@ -14,6 +14,7 @@ import {
   diffWorktree,
   inspectWorktree,
 } from './workspace.js';
+import { isPendingJob } from './types.js';
 import type {
   AccessMode,
   AgentDelegation,
@@ -91,11 +92,13 @@ export class AgentManager {
 
     await store.transaction((state) => {
       for (const job of Object.values(state.jobs)) {
-        if (job.status !== 'running') continue;
+        if (!isPendingJob(job)) continue;
 
         const sameOwner =
           job.ownerInstanceId === controller.owner.instanceId;
         if (sameOwner) continue;
+        // The broker can safely claim durable jobs that have never started.
+        if (job.status === 'queued' && job.request && job.ownerMode === 'broker' && controller.owner.mode === 'broker') continue;
 
         const staleBrokerOwner =
           job.ownerMode === 'broker' && controller.owner.mode === 'broker';
@@ -107,16 +110,25 @@ export class AgentManager {
           continue;
         }
 
-        job.status = 'failed';
+        const uncertain = job.status === 'running' && Boolean(job.request && job.startedAt);
+        job.status = uncertain ? 'unknown' : 'failed';
         job.finishedAt = now;
-        job.error = 'Owning agentmux process is no longer running';
+        job.error = uncertain ? 'Previous execution outcome is unknown; inspect effects before starting a new session' : 'Owning agentmux process is no longer running';
+        job.request = undefined;
+        job.waitingFor = undefined;
+        job.waitUntil = undefined;
+        if (uncertain) appendEvent(state, {
+          type: 'job.unknown', createdAt: now, agentId: job.agentId,
+          teamId: state.agents[job.agentId]?.teamId, jobId: job.id,
+        });
 
         const agent = state.agents[job.agentId];
         if (!agent || agent.activeJobId !== job.id) continue;
-        agent.status = agent.nativeSessionId ? 'idle' : 'error';
+        agent.recoveryRequired = uncertain || agent.recoveryRequired;
+        if (agent.status !== 'stopped') agent.status = uncertain || !agent.nativeSessionId ? 'error' : 'idle';
         agent.activeJobId = undefined;
         agent.updatedAt = now;
-        agent.error = agent.nativeSessionId
+        agent.error = uncertain ? job.error : agent.nativeSessionId
           ? undefined
           : 'Initial run was interrupted before a native session ID was captured';
       }
@@ -126,7 +138,7 @@ export class AgentManager {
         const activeJob = agent.activeJobId
           ? state.jobs[agent.activeJobId]
           : undefined;
-        if (activeJob?.status === 'running') continue;
+        if (activeJob && isPendingJob(activeJob)) continue;
 
         agent.status = agent.nativeSessionId ? 'idle' : 'error';
         agent.activeJobId = undefined;
@@ -134,6 +146,18 @@ export class AgentManager {
         agent.error = agent.nativeSessionId
           ? undefined
           : 'Running state had no live job after recovery';
+      }
+
+      for (const job of Object.values(state.jobs)) {
+        if (job.status !== 'queued') continue;
+        const agent = state.agents[job.agentId];
+        if (!agent?.recoveryRequired && agent?.status !== 'stopped') continue;
+        job.status = 'failed';
+        job.error = 'Queued turn blocked by stopped session or unknown previous execution';
+        job.finishedAt = now;
+        job.request = undefined;
+        appendEvent(state, { type: 'job.failed', createdAt: now, agentId: job.agentId, teamId: agent?.teamId, jobId: job.id, detail: { error: job.error } });
+        if (agent?.activeJobId === job.id) agent.activeJobId = undefined;
       }
 
       if (callerAgentId && !state.agents[callerAgentId]) {
@@ -359,7 +383,7 @@ export class AgentManager {
         createdAt: now,
         updatedAt: now,
       };
-      const job = this.newJob(agent.id, now);
+      const job = this.newJob(agent.id, now, options.prompt, true);
 
       agent.activeJobId = job.id;
       agent.latestJobId = job.id;
@@ -391,7 +415,7 @@ export class AgentManager {
 
       return {
         agent: structuredClone(agent),
-        job: structuredClone(job),
+        job: publicJob(job),
       };
     });
 
@@ -415,6 +439,10 @@ export class AgentManager {
         access: option.access ?? parent.access,
       } : option;
     });
+    if (!caller && effective.length > 1 && effective.every((option) => !option.teamId && !option.parentAgentId)) {
+      const team = await this.createTeam({});
+      for (const option of effective) option.teamId = team.id;
+    }
     const normalized = this.normalizeBatchWorkspaces(effective);
     const order = normalized
       .map((option, index) => ({ option, index }))
@@ -442,148 +470,114 @@ export class AgentManager {
   }
 
   async send(agentId: string, prompt: string): Promise<AgentJob> {
-    return this.resumeAgent(agentId, prompt, false);
-  }
-
-  private async resumeAgent(
-    agentId: string,
-    prompt: string,
-    allowPeer: boolean,
-  ): Promise<AgentJob> {
     const job = await this.store.transaction((state) => {
       const agent = this.requireAgent(state, agentId);
       const caller = this.caller(state);
       this.assertCallerCanAccessAgent(state, agent);
-      if (caller && caller.id !== agent.id && !allowPeer) {
-        throw new Error(
-          'Managed agents must use message_send or delegate for peer coordination',
-        );
+      if (caller && caller.id !== agent.id) {
+        try {
+          this.assertCallerCanControlAgent(state, agent);
+        } catch {
+          throw new Error('Managed agents must use message_send or delegate for peer coordination');
+        }
+        assertAccessCeiling(caller.access, agent.access);
       }
+      return this.queueTurn(state, agent, prompt, new Date().toISOString());
+    });
+    await this.notifyJob(job);
+    return publicJob(job);
+  }
 
-      if (caller && caller.id !== agent.id) assertAccessCeiling(caller.access, agent.access);
-      if (agent.status === 'running') {
-        throw new Error('Agent already has a running job: ' + agent.activeJobId);
-      }
-      if (agent.status === 'stopped') throw new Error('Agent is stopped');
-      if (!agent.nativeSessionId) {
-        throw new Error('Agent has no resumable native session ID');
-      }
+  /** Create the turn and all links inside the same state transaction. */
+  private queueTurn(
+    state: AgentmuxState,
+    agent: AgentSession,
+    prompt: string,
+    now: string,
+    messageId?: string,
+    delegationId?: string,
+  ): AgentJob {
+    if (agent.status === 'stopped') throw new Error('Agent is stopped');
+    if (agent.recoveryRequired) throw new Error('Previous execution outcome unknown; start a new session after checking its effects');
+    if (!agent.nativeSessionId && !agent.activeJobId) {
+      throw new Error('Agent has no resumable native session ID');
+    }
+    const pending = Object.values(state.jobs).filter((job) => job.agentId === agent.id && isPendingJob(job));
+    if (pending.length >= 16) throw new Error('Session queue limit reached (16 pending turns)');
+    const job = this.newJob(agent.id, now, prompt, false);
+    job.messageId = messageId;
+    job.delegationId = delegationId;
+    // A reservation prevents two simultaneous turns, including before the
+    // provider process starts. Older queued turns always take precedence.
+    agent.activeJobId ??= pending[0]?.id ?? job.id;
+    agent.status = 'running';
+    agent.latestJobId = job.id;
+    agent.updatedAt = now;
+    agent.error = undefined;
+    state.jobs[job.id] = job;
+    appendEvent(state, {
+      type: 'job.created', createdAt: now, teamId: agent.teamId,
+      agentId: agent.id, actorAgentId: this.callerAgentId, jobId: job.id,
+      messageId, detail: { firstRun: false },
+    });
+    return structuredClone(job);
+  }
 
-      const now = new Date().toISOString();
-      const nextJob = this.newJob(agent.id, now);
-
-      agent.status = 'running';
-      agent.activeJobId = nextJob.id;
-      agent.latestJobId = nextJob.id;
-      agent.updatedAt = now;
-      agent.error = undefined;
-      state.jobs[nextJob.id] = nextJob;
+  private storeMessage(
+    state: AgentmuxState,
+    target: AgentSession,
+    body: string,
+    wake: boolean,
+    now: string,
+    delegationId?: string,
+  ): { message: AgentMessage; wakeJob?: AgentJob; wakeError?: string } {
+    const caller = this.caller(state);
+    if (wake && caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
+    const message: AgentMessage = {
+      id: this.id('msg'), teamId: target.teamId ?? caller?.teamId,
+      fromAgentId: caller?.id, toAgentId: target.id, body, createdAt: now,
+      wakeRequested: wake,
+    };
+    state.messages[message.id] = message;
+    appendEvent(state, {
+      type: 'message.sent', createdAt: now, teamId: message.teamId,
+      agentId: target.id, actorAgentId: caller?.id, messageId: message.id,
+      detail: { wakeRequested: wake },
+    });
+    if (!wake) return { message: structuredClone(message) };
+    try {
+      const prompt = '[agentmux message ' + message.id + ' from ' +
+        (message.fromAgentId ?? 'external supervisor') + ']\n' + body +
+        '\nAcknowledge this message with agentmux message_ack when received.';
+      const job = this.queueTurn(state, target, prompt, now, message.id, delegationId);
+      message.wakeJobId = job.id;
+      return { message: structuredClone(message), wakeJob: job };
+    } catch (error) {
+      const wakeError = error instanceof Error ? error.message : String(error);
       appendEvent(state, {
-        type: 'job.created',
-        createdAt: now,
-        teamId: agent.teamId,
-        agentId: agent.id,
-        actorAgentId: this.callerAgentId,
-        jobId: nextJob.id,
-        detail: { firstRun: false },
+        type: 'message.wake_failed', createdAt: now, teamId: message.teamId,
+        agentId: target.id, actorAgentId: caller?.id, messageId: message.id,
+        detail: { error: wakeError.slice(0, 2048) },
       });
-
-      return structuredClone(nextJob);
-    });
-
-    await this.dispatch({
-      agentId,
-      jobId: job.id,
-      prompt,
-      firstRun: false,
-    });
-    return job;
+      return { message: structuredClone(message), wakeError };
+    }
   }
 
   async messageSend(
     toAgentId: string,
     body: string,
     wake = false,
-  ): Promise<{
-    message: AgentMessage;
-    wakeJob?: AgentJob;
-    wakeError?: string;
-  }> {
-    let message = await this.store.transaction((state) => {
+  ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
+    const result = await this.store.transaction((state) => {
       const target = this.requireAgent(state, toAgentId);
       this.assertCallerCanAccessAgent(state, target);
-      const caller = this.caller(state);
-      const now = new Date().toISOString();
-      const next: AgentMessage = {
-        id: this.id('msg'),
-        teamId: target.teamId ?? caller?.teamId,
-        fromAgentId: caller?.id,
-        toAgentId: target.id,
-        body,
-        createdAt: now,
-      };
-      state.messages[next.id] = next;
-      appendEvent(state, {
-        type: 'message.sent',
-        createdAt: now,
-        teamId: next.teamId,
-        agentId: target.id,
-        actorAgentId: caller?.id,
-        messageId: next.id,
-        detail: { wakeRequested: wake },
-      });
-      return structuredClone(next);
+      return this.storeMessage(state, target, body, wake, new Date().toISOString());
     });
-
-    if (!wake) return { message };
-
-    try {
-      const sender = message.fromAgentId ?? 'external supervisor';
-      const wakeJob = await this.resumeAgent(
-        toAgentId,
-        '[agentmux message ' +
-          message.id +
-          ' from ' +
-          sender +
-          ']\n' +
-          body,
-        true,
-      );
-      message = await this.store.transaction((state) => {
-        const stored = state.messages[message.id];
-        if (!stored) throw new Error('Message disappeared: ' + message.id);
-        const now = new Date().toISOString();
-        stored.wokenAt = now;
-        stored.wakeJobId = wakeJob.id;
-        appendEvent(state, {
-          type: 'message.woken',
-          createdAt: now,
-          teamId: stored.teamId,
-          agentId: stored.toAgentId,
-          actorAgentId: stored.fromAgentId,
-          jobId: wakeJob.id,
-          messageId: stored.id,
-        });
-        return structuredClone(stored);
-      });
-      return { message, wakeJob };
-    } catch (error) {
-      const wakeError = error instanceof Error ? error.message : String(error);
-      await this.store.transaction((state) => {
-        const stored = state.messages[message.id];
-        if (!stored) return;
-        appendEvent(state, {
-          type: 'message.wake_failed',
-          createdAt: new Date().toISOString(),
-          teamId: stored.teamId,
-          agentId: stored.toAgentId,
-          actorAgentId: stored.fromAgentId,
-          messageId: stored.id,
-          detail: { error: wakeError.slice(0, 2048) },
-        });
-      });
-      return { message, wakeError };
+    if (result.wakeJob) {
+      await this.notifyJob(result.wakeJob);
+      result.wakeJob = publicJob(result.wakeJob);
     }
+    return result;
   }
 
   async inbox(options: InboxOptions = {}): Promise<AgentMessage[]> {
@@ -659,69 +653,36 @@ export class AgentManager {
     wakeJob?: AgentJob;
     wakeError?: string;
   }> {
-    const delegation = await this.store.transaction((state) => {
+    const result = await this.store.transaction((state) => {
       const target = this.requireAgent(state, toAgentId);
       this.assertCallerCanAccessAgent(state, target);
       const caller = this.caller(state);
-      const now = new Date().toISOString();
       if (caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
-      const next: AgentDelegation = {
-        id: this.id('d'),
-        teamId: target.teamId ?? caller?.teamId,
-        fromAgentId: caller?.id,
-        toAgentId: target.id,
-        task,
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
+      const now = new Date().toISOString();
+      const delegation: AgentDelegation = {
+        id: this.id('d'), teamId: target.teamId ?? caller?.teamId,
+        fromAgentId: caller?.id, toAgentId: target.id, task,
+        status: 'pending', createdAt: now, updatedAt: now,
       };
-      state.delegations[next.id] = next;
+      state.delegations[delegation.id] = delegation;
       appendEvent(state, {
-        type: 'delegation.created',
-        createdAt: now,
-        teamId: next.teamId,
-        agentId: next.toAgentId,
-        actorAgentId: next.fromAgentId,
-        detail: { delegationId: next.id, wakeRequested: wake },
+        type: 'delegation.created', createdAt: now, teamId: delegation.teamId,
+        agentId: target.id, actorAgentId: caller?.id,
+        detail: { delegationId: delegation.id, wakeRequested: wake },
       });
-      return structuredClone(next);
+      const delivery = this.storeMessage(
+        state, target, '[agentmux delegation ' + delegation.id + ']\n' + task,
+        wake, now, delegation.id,
+      );
+      delegation.messageId = delivery.message.id;
+      delegation.wakeJobId = delivery.wakeJob?.id;
+      return { delegation: structuredClone(delegation), ...delivery };
     });
-
-    const delivery = await this.messageSend(
-      toAgentId,
-      '[agentmux delegation ' + delegation.id + ']\n' + task,
-      wake,
-    );
-
-    const updated = await this.store.transaction((state) => {
-      const stored = state.delegations[delegation.id];
-      if (!stored) throw new Error('Delegation disappeared: ' + delegation.id);
-      stored.messageId = delivery.message.id;
-      stored.wakeJobId = delivery.wakeJob?.id;
-      if (delivery.wakeJob && stored.status === 'pending') {
-        stored.status = 'active';
-        stored.acceptedAt = new Date().toISOString();
-        stored.updatedAt = stored.acceptedAt;
-        appendEvent(state, {
-          type: 'delegation.accepted',
-          createdAt: stored.acceptedAt,
-          teamId: stored.teamId,
-          agentId: stored.toAgentId,
-          actorAgentId: stored.fromAgentId,
-          jobId: stored.wakeJobId,
-          messageId: stored.messageId,
-          detail: { delegationId: stored.id, automatic: true },
-        });
-      }
-      return structuredClone(stored);
-    });
-
-    return {
-      delegation: updated,
-      message: delivery.message,
-      wakeJob: delivery.wakeJob,
-      wakeError: delivery.wakeError,
-    };
+    if (result.wakeJob) {
+      await this.notifyJob(result.wakeJob);
+      result.wakeJob = publicJob(result.wakeJob);
+    }
+    return result;
   }
 
   async delegations(options: DelegationListOptions = {}): Promise<AgentDelegation[]> {
@@ -801,6 +762,8 @@ export class AgentManager {
       delegation.completedAt = now;
       delegation.updatedAt = now;
       delegation.summary = summary;
+      const queued = delegation.wakeJobId ? state.jobs[delegation.wakeJobId] : undefined;
+      if (queued?.status === 'queued') this.requestCancel(state, queued, now, 'Completed before queued wake');
       appendEvent(state, {
         type: 'delegation.completed',
         createdAt: now,
@@ -829,36 +792,9 @@ export class AgentManager {
       }
 
       const now = new Date().toISOString();
-      const target = state.agents[delegation.toAgentId];
-      const wakeJob = delegation.wakeJobId
-        ? state.jobs[delegation.wakeJobId]
-        : undefined;
-      let jobId: string | undefined;
-
-      if (
-        wakeJob?.status === 'running' &&
-        target?.activeJobId === wakeJob.id
-      ) {
-        wakeJob.status = 'canceled';
-        wakeJob.finishedAt = now;
-        wakeJob.error = 'Canceled with delegation ' + delegation.id;
-        target.status = target.nativeSessionId ? 'idle' : 'error';
-        target.activeJobId = undefined;
-        target.updatedAt = now;
-        target.error = target.nativeSessionId
-          ? undefined
-          : wakeJob.error;
-        jobId = wakeJob.id;
-        appendEvent(state, {
-          type: 'job.canceled',
-          createdAt: now,
-          teamId: delegation.teamId,
-          agentId: delegation.toAgentId,
-          actorAgentId: caller?.id,
-          jobId: wakeJob.id,
-          detail: { reason: 'delegation_canceled' },
-        });
-      }
+      const wakeJob = delegation.wakeJobId ? state.jobs[delegation.wakeJobId] : undefined;
+      const jobId = wakeJob && this.requestCancel(state, wakeJob, now, 'Canceled with delegation ' + delegation.id)
+        ? wakeJob.id : undefined;
 
       delegation.status = 'canceled';
       delegation.canceledAt = now;
@@ -1021,7 +957,7 @@ export class AgentManager {
     return {
       agent: structuredClone(agent),
       latestJob: agent.latestJobId
-        ? structuredClone(state.jobs[agent.latestJobId])
+        ? (state.jobs[agent.latestJobId] ? publicJob(state.jobs[agent.latestJobId]) : undefined)
         : undefined,
     };
   }
@@ -1032,7 +968,7 @@ export class AgentManager {
     if (!job) throw new Error('Unknown job: ' + jobId);
     const agent = this.requireAgent(state, job.agentId);
     this.assertCallerCanAccessAgent(state, agent);
-    return structuredClone(job);
+    return publicJob(job);
   }
 
   async wait(
@@ -1042,34 +978,68 @@ export class AgentManager {
     const ids = [...new Set(jobIds)];
     const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
     const deadline = Date.now() + timeout;
+    const getJobs = (state: AgentmuxState) => ids.map((id) => {
+      const job = state.jobs[id];
+      if (!job) throw new Error('Unknown job: ' + id);
+      this.assertCallerCanAccessAgent(state, this.requireAgent(state, job.agentId));
+      return job;
+    });
 
-    while (true) {
-      const state = await this.store.load();
-      const jobs = ids.map((jobId) => {
-        const job = state.jobs[jobId];
-        if (!job) throw new Error('Unknown job: ' + jobId);
-        const agent = this.requireAgent(state, job.agentId);
-        this.assertCallerCanAccessAgent(state, agent);
-        if (job.status === 'running') {
-          let caller = this.caller(state);
-          while (caller) {
-            if (caller.id === agent.id) throw new Error('Cannot wait on an active job of self or an ancestor');
-            caller = caller.parentAgentId ? this.requireAgent(state, caller.parentAgentId) : undefined;
+    // Record blocking dependencies only while a managed turn is waiting.
+    // Expiry avoids a stale wait edge if an MCP transport disappears.
+    let waiterId: string | undefined;
+    if (this.callerAgentId && timeout > 0) {
+      waiterId = await this.store.transaction((state) => {
+        const caller = this.caller(state);
+        const jobs = getJobs(state).filter(isPendingJob);
+        if (!caller || jobs.length === 0) return undefined;
+        let ancestor: AgentSession | undefined = caller;
+        while (ancestor) {
+          const ancestorId = ancestor.id;
+          if (jobs.some((job) => job.agentId === ancestorId)) {
+            throw new Error('Cannot wait on an active or queued job of self or an ancestor');
           }
+          ancestor = ancestor.parentAgentId ? this.requireAgent(state, ancestor.parentAgentId) : undefined;
         }
-        return structuredClone(job);
+        const current = caller.activeJobId ? state.jobs[caller.activeJobId] : undefined;
+        if (!current || current.status !== 'running') return undefined;
+        if ((current.waitUntil ?? 0) > Date.now()) throw new Error('Agent already has a blocking wait');
+        const reaches = (job: AgentJob, seen: Set<string>): boolean => {
+          if (job.id === current.id) return true;
+          if (!isPendingJob(job) || seen.has(job.id)) return false;
+          seen.add(job.id);
+          const deps = (job.waitUntil ?? 0) > Date.now() ? [...(job.waitingFor ?? [])] : [];
+          if (job.status === 'queued') {
+            const active = state.agents[job.agentId]?.activeJobId;
+            const earlier = Object.values(state.jobs).filter((other) => other.agentId === job.agentId && isPendingJob(other));
+            const pos = earlier.findIndex((other) => other.id === job.id);
+            if (active && active !== job.id) deps.push(active);
+            if (pos > 0) deps.push(earlier[pos - 1].id);
+          }
+          return deps.some((id) => Boolean(state.jobs[id] && reaches(state.jobs[id], seen)));
+        };
+        if (jobs.some((job) => reaches(job, new Set()))) throw new Error('Circular blocking wait rejected; send asynchronously instead');
+        current.waitingFor = jobs.map((job) => job.id);
+        current.waitUntil = deadline;
+        return current.id;
       });
-
-      if (jobs.every((job) => job.status !== 'running')) {
-        return { jobs, timedOut: false };
+    }
+    try {
+      while (true) {
+        const jobs = getJobs(await this.store.load()).map(publicJob);
+        if (jobs.every((job) => !isPendingJob(job))) return { jobs, timedOut: false };
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return { jobs, timedOut: true };
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
       }
-
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        return { jobs, timedOut: true };
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
+    } finally {
+      if (waiterId) await this.store.transaction((state) => {
+        const current = state.jobs[waiterId!];
+        if (current?.waitUntil === deadline) {
+          current.waitUntil = undefined;
+          current.waitingFor = undefined;
+        }
+      });
     }
   }
 
@@ -1095,49 +1065,47 @@ export class AgentManager {
   }
 
   async kill(agentId: string): Promise<AgentSession> {
-    const { agent, jobId } = await this.store.transaction((state) => {
+    const { agent, jobIds } = await this.store.transaction((state) => {
       const target = this.requireAgent(state, agentId);
       this.assertCallerCanControlAgent(state, target);
       const now = new Date().toISOString();
-      const activeJobId = target.activeJobId;
-
-      if (activeJobId) {
-        const job = state.jobs[activeJobId];
-        if (job?.status === 'running') {
-          job.status = 'canceled';
-          job.finishedAt = now;
-          job.error = 'Canceled by agentmux';
-          appendEvent(state, {
-            type: 'job.canceled',
-            createdAt: now,
-            teamId: target.teamId,
-            agentId: target.id,
-            actorAgentId: this.callerAgentId,
-            jobId: job.id,
-            detail: { reason: 'kill' },
-          });
-        }
+      const jobIds: string[] = [];
+      for (const job of Object.values(state.jobs)) {
+        if (job.agentId === target.id && this.requestCancel(state, job, now, 'Canceled by agentmux')) jobIds.push(job.id);
       }
-
       target.status = 'stopped';
-      target.activeJobId = undefined;
       target.updatedAt = now;
       appendEvent(state, {
-        type: 'agent.stopped',
-        createdAt: now,
-        teamId: target.teamId,
-        agentId: target.id,
-        actorAgentId: this.callerAgentId,
+        type: 'agent.stopped', createdAt: now, teamId: target.teamId,
+        agentId: target.id, actorAgentId: this.callerAgentId,
       });
-
-      return {
-        agent: structuredClone(target),
-        jobId: activeJobId,
-      };
+      return { agent: structuredClone(target), jobIds };
     });
-
-    if (jobId) await this.execution.cancel(jobId);
+    for (const jobId of jobIds) await this.execution.cancel(jobId);
     return agent;
+  }
+
+  /** Return true only if an owned running process needs a cancellation signal. */
+  private requestCancel(state: AgentmuxState, job: AgentJob, now: string, reason: string): boolean {
+    if (!isPendingJob(job)) return false;
+    job.cancelRequestedAt ??= now;
+    job.error = reason;
+    if (job.status === 'running' && job.startedAt) return true;
+    job.status = 'canceled';
+    job.finishedAt = now;
+    job.request = undefined;
+    const agent = state.agents[job.agentId];
+    if (agent?.activeJobId === job.id) {
+      agent.activeJobId = undefined;
+      if (agent.status !== 'stopped') agent.status = agent.nativeSessionId ? 'idle' : 'error';
+      agent.updatedAt = now;
+    }
+    appendEvent(state, {
+      type: 'job.canceled', createdAt: now, teamId: agent?.teamId,
+      agentId: job.agentId, actorAgentId: this.callerAgentId,
+      jobId: job.id, detail: { reason },
+    });
+    return false;
   }
 
   private normalizeBatchWorkspaces(options: SpawnOptions[]): SpawnOptions[] {
@@ -1286,6 +1254,11 @@ export class AgentManager {
       .slice(0, limit);
   }
 
+  private async notifyJob(job: AgentJob): Promise<void> {
+    if (!job.request) throw new Error('Queued job has no persisted request');
+    await this.dispatch({ agentId: job.agentId, jobId: job.id, ...job.request });
+  }
+
   private async dispatch(request: {
     agentId: string;
     jobId: string;
@@ -1295,38 +1268,22 @@ export class AgentManager {
     try {
       await this.execution.submit(request);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      // A lost IPC reply does not mean a durable request was not accepted.
+      // Keep its original job ID; the scheduler will reconcile unstarted work.
       await this.store.transaction((state) => {
         const job = state.jobs[request.jobId];
-        const agent = state.agents[request.agentId];
-        if (!job || !agent || job.status !== 'running') return;
-        const now = new Date().toISOString();
-        job.status = 'failed';
-        job.finishedAt = now;
-        job.error = 'Failed to dispatch provider job: ' + message;
-        agent.status = 'error';
-        agent.activeJobId = undefined;
-        agent.updatedAt = now;
-        agent.error = job.error;
-        appendEvent(state, {
-          type: 'job.failed',
-          createdAt: now,
-          teamId: agent.teamId,
-          agentId: agent.id,
-          jobId: job.id,
-          detail: { error: job.error.slice(0, 2048) },
-        });
+        if (job?.status === 'queued') {
+          job.error = 'Broker notification failed; queued for reconciliation: ' +
+            (error instanceof Error ? error.message : String(error));
+        }
       });
-      throw error;
     }
   }
 
-  private newJob(agentId: string, now: string): AgentJob {
+  private newJob(agentId: string, now: string, prompt: string, firstRun: boolean): AgentJob {
     return {
-      id: this.id('j'),
-      agentId,
-      status: 'running',
-      createdAt: now,
+      id: this.id('j'), agentId, status: 'queued', createdAt: now,
+      request: { prompt, firstRun },
       ownerPid: this.execution.owner.pid,
       ownerInstanceId: this.execution.owner.instanceId,
       ownerMode: this.execution.owner.mode,
@@ -1393,4 +1350,12 @@ function isProcessAlive(pid: number): boolean {
 function assertAccessCeiling(parent: AccessMode, child: AccessMode): void {
   const rank: Record<AccessMode, number> = { 'read-only': 0, 'workspace-write': 1, full: 2 };
   if (rank[child] > rank[parent]) throw new Error('Delegated access exceeds caller permission: ' + parent + ' -> ' + child);
+}
+
+function publicJob(job: AgentJob): AgentJob {
+  const copy = structuredClone(job);
+  delete copy.request;
+  delete copy.waitingFor;
+  delete copy.waitUntil;
+  return copy;
 }

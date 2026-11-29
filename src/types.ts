@@ -9,7 +9,11 @@ export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
 export type ResolvedWorkspaceMode = Exclude<WorkspaceMode, 'auto'>;
 
 export type AgentStatus = 'idle' | 'running' | 'stopped' | 'error';
-export type JobStatus = 'running' | 'succeeded' | 'failed' | 'canceled';
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'unknown';
+
+export function isPendingJob(job: { status: JobStatus }): boolean {
+  return job.status === 'queued' || job.status === 'running';
+}
 
 export const EVENT_TYPES = [
   'team.created',
@@ -20,6 +24,7 @@ export const EVENT_TYPES = [
   'job.succeeded',
   'job.failed',
   'job.canceled',
+  'job.unknown',
   'message.sent',
   'message.woken',
   'message.wake_failed',
@@ -71,6 +76,8 @@ export interface AgentSession {
   parentAgentId?: string;
   status: AgentStatus;
   activeJobId?: string;
+  /** A previous execution may still have side effects; do not resume automatically. */
+  recoveryRequired?: boolean;
   latestJobId?: string;
   createdAt: string;
   updatedAt: string;
@@ -91,6 +98,13 @@ export interface AgentJob {
   ownerPid?: number;
   ownerInstanceId?: string;
   ownerMode?: ExecutionOwner['mode'];
+  /** Persisted before dispatch; removed on confirmed terminal completion. */
+  request?: { prompt: string; firstRun: boolean };
+  messageId?: string;
+  delegationId?: string;
+  cancelRequestedAt?: string;
+  waitingFor?: string[];
+  waitUntil?: number;
 }
 
 export interface AgentMessage {
@@ -101,6 +115,7 @@ export interface AgentMessage {
   body: string;
   createdAt: string;
   readAt?: string;
+  wakeRequested?: boolean;
   wokenAt?: string;
   wakeJobId?: string;
 }

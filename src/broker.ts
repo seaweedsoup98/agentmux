@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, rm } from 'node:fs/promises';
 import net from 'node:net';
-import { brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
+import { BROKER_PROTOCOL, brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
 import { JobRuntime } from './runtime.js';
 import { StateStore } from './state.js';
 import type { ExecutionOwner } from './types.js';
@@ -60,6 +60,8 @@ if (process.platform !== 'win32') {
   await chmod(endpoint, 0o600).catch(() => undefined);
 }
 
+runtime.startScheduler();
+
 const idleTimer = setInterval(() => {
   if (runtime.activeCount() > 0) return;
   if (Date.now() - lastRequestAt < IDLE_MS) return;
@@ -84,7 +86,7 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
 
   try {
     if (request.type === 'hello') {
-      reply(socket, { id: request.id, ok: true, owner });
+      reply(socket, { id: request.id, ok: true, owner, protocol: BROKER_PROTOCOL });
       return;
     }
     if (request.type === 'status') {
@@ -102,8 +104,8 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
       return;
     }
     if (request.type === 'run') {
+      await runtime.submit(request.request);
       reply(socket, { id: request.id, ok: true, owner });
-      void runtime.execute(request.request);
       return;
     }
   } catch (error) {

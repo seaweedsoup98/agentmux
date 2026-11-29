@@ -23,7 +23,7 @@ export class LocalExecutionController implements ExecutionController {
   }
 
   async submit(request: ExecutionRequest): Promise<void> {
-    void this.runtime.execute(request);
+    await this.runtime.submit(request);
   }
 
   async cancel(jobId: string): Promise<void> {

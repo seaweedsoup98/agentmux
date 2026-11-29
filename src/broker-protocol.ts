@@ -5,6 +5,8 @@ import { dirname, resolve } from 'node:path';
 import { join } from 'node:path';
 import type { ExecutionOwner, ExecutionRequest } from './types.js';
 
+export const BROKER_PROTOCOL = 2;
+
 export type BrokerRequest =
   | { id: string; token: string; type: 'hello' }
   | { id: string; token: string; type: 'run'; request: ExecutionRequest }
@@ -15,6 +17,7 @@ export interface BrokerResponse {
   id: string;
   ok: boolean;
   owner?: ExecutionOwner;
+  protocol?: number;
   activeJobs?: number;
   canceled?: boolean;
   error?: string;

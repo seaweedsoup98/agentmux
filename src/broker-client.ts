@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import lockfile from 'proper-lockfile';
 import {
+  BROKER_PROTOCOL,
   brokerEndpoint,
   brokerTokenPath,
   ensureBrokerToken,
@@ -80,7 +81,7 @@ async function ensureBroker(
   token: string,
 ): Promise<ExecutionOwner> {
   const existing = await hello(endpoint, token).catch(() => undefined);
-  if (existing?.owner) return existing.owner;
+  if (existing?.owner) return compatibleOwner(existing);
 
   await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
   const release = await lockfile.lock(statePath, {
@@ -98,7 +99,7 @@ async function ensureBroker(
 
   try {
     const second = await hello(endpoint, token).catch(() => undefined);
-    if (second?.owner) return second.owner;
+    if (second?.owner) return compatibleOwner(second);
 
     const launch = await brokerLaunchSpec();
     const child = spawn(process.execPath, [...launch.nodeArgs, launch.script], {
@@ -117,13 +118,20 @@ async function ensureBroker(
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (Date.now() < deadline) {
       const response = await hello(endpoint, token).catch(() => undefined);
-      if (response?.owner) return response.owner;
+      if (response?.owner) return compatibleOwner(response);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     throw new Error('Timed out starting detached agentmux broker');
   } finally {
     await release();
   }
+}
+
+function compatibleOwner(response: BrokerResponse): ExecutionOwner {
+  if (!response.owner || response.protocol !== BROKER_PROTOCOL) {
+    throw new Error('Incompatible agentmux broker protocol; close old agentmux sessions and let the old broker exit before upgrading');
+  }
+  return response.owner;
 }
 
 async function brokerLaunchSpec(): Promise<{

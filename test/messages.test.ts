@@ -100,6 +100,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     assert.ok(woken.wakeJob);
     assert.equal(woken.wakeError, undefined);
     assert.equal(woken.message.readAt, undefined);
+    assert.equal(woken.wakeJob?.status, 'queued');
     assert.equal(woken.message.wakeJobId, woken.wakeJob?.id);
 
     const wakeResult = await waitOne(external, woken.wakeJob!.id);

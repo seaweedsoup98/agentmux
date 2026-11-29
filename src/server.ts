@@ -25,7 +25,7 @@ export function buildServer(manager: AgentManager): McpServer {
       instructions:
         'Use agentmux as a delegation runtime while the current MCP host remains the default supervisor. ' +
         'Managed child agents should call whoami to discover their identity and team. Prefer message_send for attributed ' +
-        'agent-to-agent communication; wake=true starts a new turn only when the recipient is idle and resumable. ' +
+        'agent-to-agent communication; wake=true queues a turn; acknowledge received messages explicitly. ' +
         'When a managed agent wakes a peer and needs that work to finish, it should wait for the returned wakeJob before ending its own turn. ' +
         'Use inbox/message_ack for persisted messages. Use doctor before assuming every worker provider is installed or authenticated. ' +
         'When the user names an Antigravity model informally, agentmux resolves it dynamically against "agy models"; use the models tool when you need to inspect or disambiguate the installed model catalog. ' +
@@ -130,7 +130,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'send',
     {
       description:
-        'Continue an existing idle provider-native session. Managed callers are limited to their team.',
+        'Queue a follow-up on an existing provider-native session. Managed callers may control descendants; peers use message_send or delegate.',
       inputSchema: z.object({
         agent_id: z.string().min(1),
         prompt: z.string().min(1),
@@ -149,7 +149,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'message_send',
     {
       description:
-        'Persist an attributed message to another agent. With wake=true, also start a new turn if the recipient is idle and resumable.',
+        'Persist an attributed message. wake=true queues the next safe turn, even when busy; receipt requires message_ack.',
       inputSchema: z.object({
         to_agent_id: z.string().min(1),
         message: z.string().min(1).max(65_536),
@@ -212,7 +212,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'delegate',
     {
       description:
-        'Create a tracked delegation to an accessible agent. The task is persisted as a message; wake=true resumes the recipient immediately when possible.',
+        'Create a tracked delegation to an accessible agent. The task is persisted atomically with a message; wake=true queues a tracked turn. Read receipts require acknowledgement.',
       inputSchema: z.object({
         to_agent_id: z.string().min(1),
         task: z.string().min(1).max(65_536),
@@ -375,7 +375,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'wait',
     {
       description:
-        'Wait for one or more jobs to finish, returning early when all are terminal. Timeout is capped at 60 seconds.',
+        'Wait for one or more queued/running jobs to become terminal. Circular blocking waits are rejected. Timeout is capped at 60 seconds.',
       inputSchema: z.object({
         job_ids: z.array(z.string().min(1)).min(1).max(32),
         timeout_ms: z.number().int().min(0).max(60_000).default(30_000),
@@ -434,7 +434,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'kill',
     {
       description:
-        'Cancel an active job and stop a session. Managed callers may stop only themselves or their descendants.',
+        'Request cancellation of running work, cancel queued work and stop a session. Managed callers may stop only themselves or their descendants.',
       inputSchema: z.object({ agent_id: z.string().min(1) }),
     },
     async ({ agent_id }) => {
