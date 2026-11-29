@@ -3,8 +3,17 @@ import { getProvider } from './providers.js';
 import { appendEvent } from './events.js';
 import { StateStore } from './state.js';
 import { isPendingJob } from './types.js';
+import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observeProviderLine, redactDiagnostic, recoveryPrompt } from './compatibility.js';
+import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
+import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import type {
   AgentSession,
+  AgentJob,
+  AgentmuxState,
+  JobCheckpoint,
+  ProviderFailure,
+  ProviderName,
   ExecutionOwner,
   ExecutionRequest,
   RunRequest,
@@ -15,12 +24,23 @@ export class JobRuntime {
   private closing = false;
   private scanTimer?: ReturnType<typeof setInterval>;
   private readonly scheduled = new Set<string>();
+  private readonly registry = new ProviderRegistry();
 
   constructor(
     private readonly store: StateStore,
     readonly owner: ExecutionOwner,
     private readonly runner = new ProcessRunner(),
   ) {}
+
+  async providers(options: ProviderHealthOptions = {}) {
+    return this.registry.all(await this.store.load(), options);
+  }
+
+  async models(provider: ProviderName, query?: string) {
+    const health = await this.registry.inspect(provider);
+    if (!health.executable) throw new Error('Provider executable is unavailable: ' + provider);
+    return inspectProviderModels(provider, query, health.executable);
+  }
 
   activeCount(): number {
     return Math.max(this.runner.activeCount(), this.scheduled.size);
@@ -72,7 +92,7 @@ export class JobRuntime {
         if (job.status !== 'queued' || seen.has(job.agentId)) continue;
         seen.add(job.agentId);
         const agent = state.agents[job.agentId];
-        if (!agent || agent.status === 'stopped' || agent.recoveryRequired || !job.request ||
+        if (!agent || agent.status === 'stopped' || agent.recoveryRequired || agent.blockedByJobId || !job.request ||
             !this.ownsQueued(job) || this.scheduled.has(job.id) ||
             (agent.activeJobId && agent.activeJobId !== job.id)) continue;
         this.scheduled.add(job.id);
@@ -93,26 +113,20 @@ export class JobRuntime {
     const { agentId, jobId, prompt, firstRun } = request;
     let cancelMonitor: ReturnType<typeof setInterval> | undefined;
     let failureProvider: AgentSession['provider'] | undefined;
+    let checkpoint: JobCheckpoint = { launchAttempted: false, updatedAt: new Date().toISOString() };
 
     try {
-      const prepared = await this.store.transaction((state) => {
+      let prepared = await this.store.transaction((state) => {
         const agent = state.agents[agentId];
         const job = state.jobs[jobId];
-        if (!agent || !job || agent.status === 'stopped' || agent.recoveryRequired || !isPendingJob(job) || job.startedAt || this.closing) return undefined;
+        if (!agent || !job || agent.status === 'stopped' || agent.recoveryRequired || agent.blockedByJobId || !isPendingJob(job) || job.startedAt || this.closing) return undefined;
         if (job.agentId !== agent.id || (agent.activeJobId && agent.activeJobId !== job.id)) return undefined;
         if (job.status === 'queued') {
           if (!job.request || !this.ownsQueued(job)) return undefined;
           const head = Object.values(state.jobs).find((other) => other.agentId === agentId && other.status === 'queued');
           if (head?.id !== job.id) return undefined;
           if (!firstRun && !agent.nativeSessionId) {
-            job.status = 'failed';
-            job.finishedAt = new Date().toISOString();
-            job.error = 'Previous turn did not produce a resumable session';
-            job.request = undefined;
-            if (agent.activeJobId === job.id) agent.activeJobId = undefined;
-            agent.status = 'error';
-            agent.error = job.error;
-            appendEvent(state, { type: 'job.failed', createdAt: job.finishedAt, teamId: agent.teamId, agentId, jobId, detail: { error: job.error } });
+            finishFailedJob(state,agent,job,makeFailure('SESSION_NOT_FOUND','preflight','runtime','Previous turn did not produce a resumable session'),prompt,checkpoint);
             return undefined;
           }
         }
@@ -125,6 +139,8 @@ export class JobRuntime {
         job.ownerInstanceId = this.owner.instanceId;
         job.ownerMode = this.owner.mode;
         job.startedAt = new Date().toISOString();
+        job.provider = agent.provider;
+        job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
         appendEvent(state, {
           type: 'job.started',
           createdAt: job.startedAt,
@@ -175,158 +191,219 @@ export class JobRuntime {
       }, 250);
       cancelMonitor?.unref();
 
-      const provider = getProvider(prepared.provider);
+      const initial = (await this.store.load()).jobs[jobId];
+      let probe = await this.preflight(prepared, Boolean(initial?.refreshAuth), jobId);
+      const attempts: NonNullable<AgentJob['preflightAttempts']> = [{ provider: prepared.provider, code: probe.failure?.code }];
+
+      // Automatic fallback is intentionally restricted to a never-launched
+      // first turn, an explicit allowlist, and a confirmed subscription login.
+      if (probe.failure && firstRun && !prepared.nativeSessionId &&
+          prepared.fallbackPolicy === 'auto' && !prepared.model && !prepared.effort) {
+        for (const candidate of [...new Set(prepared.fallbackProviders ?? [])]) {
+          if (candidate === prepared.provider) continue;
+          const alternate = { ...prepared, provider: candidate };
+          const other = await this.preflight(alternate,false,jobId);
+          attempts.push({ provider: candidate, code: other.failure?.code });
+          if (!other.failure && other.authMethod === 'subscription') {
+            const oldProvider = prepared.provider;
+            prepared = alternate;
+            probe = other;
+            failureProvider = candidate;
+            await this.store.transaction(state => {
+              const agent = state.agents[agentId], job = state.jobs[jobId];
+              if (job?.status !== 'running' || agent?.activeJobId !== jobId || job.cancelRequestedAt || agent.status === 'stopped') return;
+              agent.requestedProvider ??= oldProvider;
+              agent.provider = candidate;
+              job.provider = candidate;
+              appendEvent(state,{ type:'provider.fallback',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId,jobId,detail:{from:oldProvider,to:candidate,phase:'preflight'} });
+            });
+            break;
+          }
+        }
+      }
+      await this.store.transaction(state => {
+        const job = state.jobs[jobId];
+        if (job?.status === 'running') job.preflightAttempts = attempts;
+      });
+      if (probe.failure) {
+        await this.recordFailure(agentId,jobId,probe.failure,prompt,checkpoint);
+        return;
+      }
+      const selected = prepared;
+      const provider = getProvider(selected.provider);
+      checkpoint = { ...checkpoint, ...(selected.nativeSessionId ? {nativeSessionId:selected.nativeSessionId} : {}) };
       const runRequest: RunRequest = {
-        prompt,
-        cwd: prepared.cwd,
-        model: prepared.model,
-        effort: prepared.effort,
-        access: prepared.access,
+        prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
       };
-      const command = firstRun
-        ? provider.start(runRequest)
-        : provider.resume(runRequest, prepared.nativeSessionId as string);
-      command.env = agentEnvironment(prepared);
-      // Nested MCP hosts must use the same state, even with a custom StateStore.
+      const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
+      command.command = probe.executable!;
+      command.env = agentEnvironment(selected);
       command.env.AGENTMUX_STATE_PATH = this.store.path;
 
+      // Persist a launch barrier before starting the provider. A crash after
+      // this barrier is ambiguous and must never trigger an automatic replay.
+      const canLaunch = await this.store.transaction(state => {
+        const agent = state.agents[agentId], job = state.jobs[jobId];
+        if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId ||
+            agent.activeJobId !== jobId || job.cancelRequestedAt || agent.status === 'stopped' || this.closing) return false;
+        const block = activeBlock(state,selected.provider,probe.model);
+        const permittedAuthRecovery = initial?.refreshAuth && block && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code);
+        if (block && !permittedAuthRecovery) {
+          finishFailedJob(state,agent,job,blockAsPreflight(block),prompt,checkpoint);
+          return false;
+        }
+        checkpoint = { ...checkpoint, launchAttempted:true, updatedAt:new Date().toISOString() };
+        job.checkpoint = checkpoint;
+        agent.model = probe.model;
+        return true;
+      });
+      if (!canLaunch) {
+        await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_FAILED','preflight','runtime','Execution canceled or blocked before launch'),prompt,checkpoint);
+        return;
+      }
+
       const recentProgress = new Map<string, number>();
-      const processResult = await this.runner.run(
-        jobId,
-        command,
-        provider.parseProgressLine
-          ? async (line) => {
-              const updates = provider.parseProgressLine?.(line) ?? [];
-              for (const update of updates) {
-                const key = JSON.stringify([
-                  update.kind,
-                  update.label,
-                  update.state,
-                  update.detail,
-                ]);
-                const nowMs = Date.now();
-                const previous = recentProgress.get(key) ?? 0;
-                if (nowMs - previous < 1000) continue;
-                recentProgress.set(key, nowMs);
-
-                await this.store.transaction((state) => {
-                  const liveAgent = state.agents[agentId];
-                  const liveJob = state.jobs[jobId];
-                  if (
-                    !liveAgent ||
-                    !liveJob ||
-                    liveJob.status !== 'running' ||
-                    liveJob.ownerInstanceId !== this.owner.instanceId
-                  ) {
-                    return;
-                  }
-
-                  const detail = {
-                    provider: prepared.provider,
-                    ...(update.label ? { label: update.label } : {}),
-                    ...(update.state ? { state: update.state } : {}),
-                    ...(update.detail ?? {}),
-                  };
-                  appendEvent(state, {
-                    type:
-                      update.kind === 'tool_started'
-                        ? 'provider.tool_started'
-                        : update.kind === 'tool_completed'
-                          ? 'provider.tool_completed'
-                          : 'provider.progress',
-                    createdAt: new Date().toISOString(),
-                    teamId: liveAgent.teamId,
-                    agentId: liveAgent.id,
-                    jobId: liveJob.id,
-                    detail,
-                  });
-                });
-              }
-            }
-          : undefined,
-        prepared.timeoutMs,
-      );
-      const parsed = provider.parse(processResult.stdout);
-
-      await this.store.transaction((state) => {
-        const agent = state.agents[agentId];
-        const job = state.jobs[jobId];
-        if (!agent || !job) return;
-        if (job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
-        const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
-
-        if (parsed.nativeSessionId) agent.nativeSessionId = parsed.nativeSessionId;
-        job.nativeSessionId = parsed.nativeSessionId;
-        const ok = !canceled && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success;
-        job.exitCode = processResult.exitCode;
-        job.response = parsed.response;
-        job.stderr = tail(processResult.stderr, 8192);
-        job.finishedAt = new Date().toISOString();
-        job.status = canceled ? 'canceled' : ok ? 'succeeded' : 'failed';
-        job.request = undefined;
-        job.waitingFor = undefined;
-        job.waitUntil = undefined;
-        job.error = canceled ? (job.error ?? 'Canceled by agentmux') : ok
-          ? undefined
-          : processResult.timedOut
-            ? 'Provider execution deadline exceeded'
-            : processResult.failure ?? parsed.error ??
-            tail(processResult.stderr, 2048) ??
-            'Provider exited without a successful terminal result';
-
-        if (agent.status !== 'stopped') agent.status = ok || (canceled && agent.nativeSessionId) ? 'idle' : 'error';
-        agent.activeJobId = undefined;
-        agent.updatedAt = job.finishedAt;
-        agent.error = job.error;
-        appendEvent(state, {
-          type: canceled ? 'job.canceled' : ok ? 'job.succeeded' : 'job.failed',
-          createdAt: job.finishedAt,
-          teamId: agent.teamId,
-          agentId: agent.id,
-          jobId: job.id,
-          detail: ok
-            ? { exitCode: processResult.exitCode ?? 0 }
-            : { error: (job.error ?? 'unknown').slice(0, 2048) },
+      let lastCheckpointWrite = 0;
+      let sessionMismatch = false;
+      const processResult = await this.runner.run(jobId,command,async line => {
+        const observed = observeProviderLine(selected.provider,line);
+        const previous = checkpoint;
+        checkpoint = mergeCheckpoint(checkpoint,observed);
+        if (!firstRun && observed.sessionId && selected.nativeSessionId && observed.sessionId !== selected.nativeSessionId) {
+          sessionMismatch = true;
+          this.runner.cancel(jobId);
+        }
+        const nowMs = Date.now();
+        const checkpointChanged = previous.nativeSessionId !== checkpoint.nativeSessionId ||
+          previous.toolActivity !== checkpoint.toolActivity ||
+          (observed.response !== undefined && nowMs - lastCheckpointWrite >= 750);
+        const updates = (provider.parseProgressLine?.(line) ?? []).filter(update => {
+          const k = JSON.stringify([update.kind,update.label,update.state,update.detail]);
+          if (nowMs - (recentProgress.get(k) ?? 0) < 1000) return false;
+          recentProgress.set(k,nowMs);
+          return true;
         });
+        if (!checkpointChanged && !observed.usage && updates.length === 0) return;
+        await this.store.transaction(state => {
+          const liveAgent = state.agents[agentId], liveJob = state.jobs[jobId];
+          if (!liveAgent || !liveJob || liveJob.status !== 'running' || liveJob.ownerInstanceId !== this.owner.instanceId) return;
+          liveJob.checkpoint = checkpoint;
+          if (checkpoint.nativeSessionId && !sessionMismatch) {
+            liveJob.nativeSessionId = checkpoint.nativeSessionId;
+            liveAgent.nativeSessionId = checkpoint.nativeSessionId;
+          }
+          lastCheckpointWrite = nowMs;
+          if (observed.usage) rememberUsage(state,observed.usage);
+          for (const update of updates) {
+            appendEvent(state,{
+              type:update.kind === 'tool_started' ? 'provider.tool_started' : update.kind === 'tool_completed' ? 'provider.tool_completed' : 'provider.progress',
+              createdAt:new Date().toISOString(),teamId:liveAgent.teamId,agentId,jobId,
+              detail:{provider:selected.provider,...(update.label?{label:update.label}:{}),...(update.state?{state:update.state}:{}),...(update.detail??{})},
+            });
+          }
+        });
+      },selected.timeoutMs);
+      const parsed = provider.parse(processResult.stdout);
+      if (!firstRun && parsed.nativeSessionId && selected.nativeSessionId && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;
+      if (parsed.nativeSessionId) checkpoint = { ...checkpoint, nativeSessionId:parsed.nativeSessionId };
+      const ok = !sessionMismatch && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success &&
+        (!firstRun || Boolean(checkpoint.nativeSessionId));
+      const failure = ok ? undefined : sessionMismatch
+        ? makeFailure('PROTOCOL_MISMATCH','execution','runtime','Provider returned a different native session ID during resume')
+        : classifyFailure({ provider:selected.provider, stdout:processResult.stdout, stderr:processResult.stderr,
+            parsedError:parsed.error ?? (processResult.exitCode === 0 ? 'Provider exited without a successful terminal result or native session ID' : undefined),
+            processFailure:processResult.failure, timedOut:processResult.timedOut,exitCode:processResult.exitCode });
+      if (failure) this.invalidateAfterFailure(selected.provider,failure);
+      await this.store.transaction(state => {
+        const agent = state.agents[agentId], job = state.jobs[jobId];
+        if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
+        const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
+        job.exitCode = processResult.exitCode;
+        job.response = parsed.response ?? checkpoint.partialResponse;
+        job.stderr = processResult.stderr.trim() ? redactDiagnostic(processResult.stderr,8192) : undefined;
+        if (!sessionMismatch && checkpoint.nativeSessionId) {
+          job.nativeSessionId = checkpoint.nativeSessionId;
+          agent.nativeSessionId = checkpoint.nativeSessionId;
+        }
+        if (failure && !canceled) {
+          finishFailedJob(state,agent,job,failure,prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+          rememberFailure(state,agent.provider,agent.model,failure);
+          return;
+        }
+        job.finishedAt = new Date().toISOString();
+        job.status = canceled ? 'canceled' : 'succeeded';
+        job.request = undefined; job.waitingFor = undefined; job.waitUntil = undefined;
+        job.error = canceled ? job.error ?? 'Canceled by agentmux' : undefined;
+        job.checkpoint = canceled ? checkpoint : undefined;
+        job.recoveryPrompt = canceled && checkpoint.launchAttempted ? recoveryPrompt(prompt) : undefined;
+        if (!canceled) clearAuthBlock(state,agent.provider);
+        if (agent.status !== 'stopped') agent.status = canceled && !agent.nativeSessionId ? 'error' : 'idle';
+        agent.activeJobId = undefined; agent.updatedAt = job.finishedAt; agent.error = job.error;
+        appendEvent(state,{type:canceled?'job.canceled':'job.succeeded',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,detail:canceled?{error:job.error!}:{exitCode:processResult.exitCode??0}});
       });
     } catch (error) {
-      const raw = error instanceof Error ? error.message : String(error);
-      const message = providerFailureMessage(failureProvider, raw);
-      await this.recordFailure(agentId, jobId, message).catch(() => undefined);
+      if (failureProvider) {
+        const message = error instanceof Error ? error.message : String(error);
+        const failure = classifyFailure({provider:failureProvider,exception:message,phase:checkpoint.launchAttempted?'execution':'preflight'});
+        this.invalidateAfterFailure(failureProvider,failure);
+        await this.recordFailure(agentId,jobId,failure,prompt,checkpoint).catch(() => undefined);
+      }
     } finally {
       if (cancelMonitor) clearInterval(cancelMonitor);
     }
   }
 
-  private async recordFailure(
-    agentId: string,
-    jobId: string,
-    message: string,
-  ): Promise<void> {
-    await this.store.transaction((state) => {
-      const agent = state.agents[agentId];
-      const job = state.jobs[jobId];
-      if (!agent || !job) return;
-      if (job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
-      const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
-      job.status = canceled ? 'canceled' : 'failed';
-      job.error = canceled ? (job.error ?? 'Canceled by agentmux') : message;
-      job.request = undefined;
-      job.waitingFor = undefined;
-      job.waitUntil = undefined;
-      job.finishedAt = new Date().toISOString();
-      if (agent.status !== 'stopped') agent.status = canceled && agent.nativeSessionId ? 'idle' : 'error';
-      agent.activeJobId = undefined;
-      agent.updatedAt = job.finishedAt;
-      agent.error = job.error;
-      appendEvent(state, {
-        type: canceled ? 'job.canceled' : 'job.failed',
-        createdAt: job.finishedAt,
-        teamId: agent.teamId,
-        agentId: agent.id,
-        jobId: job.id,
-        detail: { error: message.slice(0, 2048) },
-      });
+  private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
+    executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
+  }> {
+    const existing = activeBlock(await this.store.load(),agent.provider,agent.model);
+    const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
+    if (existing && !authOverride) return {failure:blockAsPreflight(existing)};
+    const deadline = Date.now() + 30_000;
+    let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth});
+    // Only read-only probes may retry; a native model turn is never replayed.
+    for (let i=0; probe.failure?.retryable && i<2; i++) {
+      const sleep = Math.max(1000 * 2**i, probe.failure.retryAt ? Date.parse(probe.failure.retryAt)-Date.now() : 0);
+      if (Date.now()+sleep+9000 > deadline) break;
+      const live = (await this.store.load()).jobs[jobId];
+      if (!live || live.cancelRequestedAt || live.status !== 'running') break;
+      await delay(sleep);
+      probe = await this.registry.preflight(agent.provider,{refresh:true});
+    }
+    if (probe.failure) return {failure:probe.failure};
+    let model = agent.model;
+    try {
+      model = await resolveProviderModel(agent.provider,agent.model,probe.health.executable);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});
+      return {failure:diagnosed.code === 'PROVIDER_FAILED' ? makeFailure('MODEL_UNAVAILABLE','preflight','probe',message) : diagnosed};
+    }
+    const block = activeBlock(await this.store.load(),agent.provider,model);
+    if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code))) return {failure:blockAsPreflight(block)};
+    return { executable:probe.health.executable,model,authMethod:probe.health.authMethod };
+  }
+
+  private invalidateAfterFailure(provider: ProviderName, failure: ProviderFailure) {
+    this.registry.invalidate(provider);
+    if (failure.code === 'MODEL_UNAVAILABLE' && provider === 'antigravity') invalidateModelCatalog();
+  }
+
+  private async recordFailure(agentId: string,jobId: string,failure: ProviderFailure,prompt: string,checkpoint: JobCheckpoint): Promise<void> {
+    await this.store.transaction(state => {
+      const agent = state.agents[agentId],job = state.jobs[jobId];
+      if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
+      if (job.cancelRequestedAt || agent.status === 'stopped') {
+        job.status='canceled'; job.finishedAt=new Date().toISOString(); job.error ??='Canceled by agentmux';
+        job.request=undefined; job.waitingFor=undefined; job.waitUntil=undefined;
+        job.checkpoint=checkpoint; agent.activeJobId=undefined; agent.updatedAt=job.finishedAt;
+        if (agent.status !== 'stopped') agent.status=agent.nativeSessionId?'idle':'error';
+        appendEvent(state,{type:'job.canceled',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,detail:{reason:job.error}});
+        return;
+      }
+      finishFailedJob(state,agent,job,failure,prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+      // Do not extend a cooldown merely by encountering the same cached block.
+      if (!activeBlock(state,agent.provider,agent.model)) rememberFailure(state,agent.provider,agent.model,failure);
     });
   }
 
@@ -345,6 +422,8 @@ export class JobRuntime {
         }
         job.status = job.startedAt ? 'unknown' : 'canceled';
         job.finishedAt = now;
+        if (job.request) job.recoveryPrompt = recoveryPrompt(job.request.prompt);
+        if (job.status === 'unknown') job.failure = makeFailure('EXECUTION_UNKNOWN','recovery','runtime',reason);
         job.request = undefined;
         job.error = job.startedAt ? reason + '; process termination not confirmed' : reason;
         const agent = state.agents[job.agentId];
@@ -357,7 +436,7 @@ export class JobRuntime {
           detail: { reason: 'owner_shutdown' },
         });
         if (!agent || agent.activeJobId !== job.id) continue;
-        if (job.status === 'unknown') agent.recoveryRequired = true;
+        if (job.status === 'unknown') { agent.recoveryRequired = true; agent.blockedByJobId = job.id; }
         if (agent.status !== 'stopped') agent.status = agent.recoveryRequired || !agent.nativeSessionId ? 'error' : 'idle';
         agent.activeJobId = undefined;
         agent.updatedAt = now;
@@ -381,37 +460,30 @@ function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {
   return env;
 }
 
-function tail(value: string, max: number): string | undefined {
-  const trimmed = value.trim();
-  return trimmed ? trimmed.slice(-max) : undefined;
-}
 
-
-function providerFailureMessage(
-  provider: AgentSession['provider'] | undefined,
-  message: string,
-): string {
-  if (!provider) return message;
-
-  if (/ENOENT|not found|not recognized as an internal or external command/i.test(message)) {
-    const name =
-      provider === 'claude'
-        ? 'Claude Code'
-        : provider === 'antigravity'
-          ? 'Antigravity'
-          : 'Codex';
-    return name + ' CLI is not available on PATH. Run "agentmux doctor" and install or select another provider. Original error: ' + message;
+/** One failed turn is a dependency boundary; never execute later queued turns
+ * against an uncertain or incomplete conversation. */
+function finishFailedJob(
+  state: AgentmuxState,agent: AgentSession,job: AgentJob,failure: ProviderFailure,
+  prompt: string,checkpoint: JobCheckpoint,alternatives: ProviderName[] = [],
+): void {
+  const now = new Date().toISOString();
+  job.status = isBlockedFailure(failure) ? 'blocked' : 'failed';
+  job.failure=failure; job.error=failure.message; job.finishedAt=now;
+  job.checkpoint=checkpoint; job.recoveryPrompt=recoveryPrompt(prompt);
+  job.response ??= checkpoint.partialResponse;
+  job.request=undefined; job.waitingFor=undefined; job.waitUntil=undefined;
+  if (agent.fallbackPolicy !== 'strict' && alternatives.length) job.alternatives=alternatives;
+  agent.status='error'; agent.activeJobId=undefined; agent.blockedByJobId=job.id;
+  agent.updatedAt=now; agent.error=job.error;
+  appendEvent(state,{type:job.status==='blocked'?'job.blocked':'job.failed',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:job.id,detail:{code:failure.code,error:failure.message}});
+  for (const queued of Object.values(state.jobs)) {
+    if (queued.agentId !== agent.id || queued.status !== 'queued') continue;
+    queued.status='blocked'; queued.finishedAt=now;
+    queued.failure=makeFailure('DEPENDENCY_BLOCKED','preflight','runtime','Earlier turn blocked: '+job.id);
+    queued.error=queued.failure.message;
+    if (queued.request) queued.recoveryPrompt=recoveryPrompt(queued.request.prompt);
+    queued.request=undefined;
+    appendEvent(state,{type:'job.blocked',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:queued.id,detail:{code:'DEPENDENCY_BLOCKED',blockedBy:job.id}});
   }
-
-  if (/auth|login|log in|sign in|unauthorized|401|credential/i.test(message)) {
-    const hint =
-      provider === 'claude'
-        ? 'claude auth login'
-        : provider === 'codex'
-          ? 'codex login'
-          : 'run agy interactively once to sign in';
-    return message + ' Authentication may be required; try: ' + hint;
-  }
-
-  return message;
 }

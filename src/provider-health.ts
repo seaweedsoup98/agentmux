@@ -1,6 +1,6 @@
 import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
 import { discoverExecutable, profileKey } from './discovery.js';
-import { makeFailure } from './compatibility.js';
+import { classifyFailure, makeFailure } from './compatibility.js';
 import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
 
 export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
@@ -21,6 +21,11 @@ export class ProviderRegistry {
   private readonly pending = new Map<ProviderName, Promise<ProviderHealth>>();
 
   invalidate(provider: ProviderName) { this.cache.delete(provider); }
+
+  knownAlternatives(state: AgentmuxState, excluded: ProviderName): ProviderName[] {
+    return PROVIDERS.filter(p => p !== excluded && this.cache.get(p)?.health.auth === 'ready' &&
+      this.cache.get(p)!.expires > Date.now() && !activeBlock(state,p));
+  }
 
   async inspect(provider: ProviderName, options: ProviderHealthOptions = {}): Promise<ProviderHealth> {
     const resolved = await discoverExecutable(provider);
@@ -48,7 +53,10 @@ export class ProviderRegistry {
   async preflight(provider: ProviderName, options: { refresh?: boolean } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
     const health = await this.inspect(provider, { ...options, details: true });
     if (health.installation === 'missing') return { health, failure: makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe', health.error ?? 'CLI not found') };
-    if (health.installation === 'broken') return { health, failure: makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','probe', health.error ?? 'CLI version probe failed') };
+    if (health.installation === 'broken') {
+      const diagnosed = classifyFailure({ provider, exception: health.error, phase: 'preflight' });
+      return { health, failure: diagnosed.retryable ? diagnosed : makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','probe',health.error ?? 'CLI version probe failed') };
+    }
     if (health.auth === 'required') return { health, failure: { ...makeFailure('AUTH_REQUIRED','preflight','probe','Native login is required'), action: loginHint(provider) } };
     // Help is evidence of advertised flags, not proof that they actually work.
     // Do not reject when help itself is unavailable. Do reject missing required

@@ -50,6 +50,8 @@ export function buildServer(manager: AgentManager): McpServer {
         'Spawn a coding-agent session asynchronously. Managed children inherit the caller cwd, access and team by default. Specify read-only for reviews, and timeout_ms to bound execution (default 30 minutes).',
       inputSchema: z.object({
         provider: z.enum(PROVIDERS),
+        fallbackPolicy: z.enum(['strict','suggest','auto']).optional(),
+        fallbackProviders: z.array(z.enum(PROVIDERS)).max(3).optional(),
         prompt: z.string().min(1),
         cwd: z.string().optional(),
         name: z.string().min(1).max(80).optional(),
@@ -89,6 +91,8 @@ export function buildServer(manager: AgentManager): McpServer {
           .array(
             z.object({
               provider: z.enum(PROVIDERS),
+              fallbackPolicy: z.enum(['strict','suggest','auto']).optional(),
+              fallbackProviders: z.array(z.enum(PROVIDERS)).max(3).optional(),
               prompt: z.string().min(1),
               cwd: z.string().optional(),
               name: z.string().min(1).max(80).optional(),
@@ -574,10 +578,10 @@ export function buildServer(manager: AgentManager): McpServer {
   server.registerTool(
     'providers',
     {
-      description: 'List provider adapters and the local CLI command each adapter expects.',
-      inputSchema: z.object({}),
+      description: 'Inspect actual native provider availability, auth, cooldown and advertised capabilities. No inference requests.',
+      inputSchema: z.object({refresh:z.boolean().optional(),details:z.boolean().optional(),usage:z.boolean().optional()}),
     },
-    async () => text(manager.providers()),
+    async options => { try { return text(await manager.providers(options)); } catch(error) { return failure(error); } },
   );
 
   server.registerTool(
@@ -609,7 +613,7 @@ export function buildServer(manager: AgentManager): McpServer {
     async () => {
       const providers = await doctorProviders();
       return text({
-        providers,
+        providers: await manager.providers({refresh:true,details:true}),
         hosts: await doctorHosts(providers),
       });
     },

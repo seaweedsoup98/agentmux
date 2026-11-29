@@ -3,8 +3,9 @@ import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { appendEvent } from './events.js';
 import { LocalExecutionController } from './execution.js';
-import { inspectProviderModels, resolveProviderModel } from './models.js';
-import { listProviders } from './providers.js';
+import { inspectProviderModels } from './models.js';
+import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
+import { makeFailure, recoveryPrompt } from './compatibility.js';
 import { StateStore } from './state.js';
 import {
   applyWorktree,
@@ -26,6 +27,7 @@ import type {
   AgentTeam,
   AgentmuxState,
   ExecutionController,
+  FallbackPolicy,
   ProviderName,
   WorkspaceMode,
 } from './types.js';
@@ -43,6 +45,8 @@ export interface SpawnOptions {
   teamId?: string;
   parentAgentId?: string;
   workspace?: WorkspaceMode;
+  fallbackPolicy?: FallbackPolicy;
+  fallbackProviders?: ProviderName[];
 }
 
 export interface TeamCreateOptions {
@@ -110,10 +114,14 @@ export class AgentManager {
           continue;
         }
 
-        const uncertain = job.status === 'running' && Boolean(job.request && job.startedAt);
-        job.status = uncertain ? 'unknown' : 'failed';
+        const preLaunch = job.checkpoint?.launchAttempted === false;
+        const uncertain = job.status === 'running' && Boolean(job.request && job.startedAt) && !preLaunch;
+        job.status = uncertain ? 'unknown' : preLaunch ? 'blocked' : 'failed';
         job.finishedAt = now;
         job.error = uncertain ? 'Previous execution outcome is unknown; inspect effects before starting a new session' : 'Owning agentmux process is no longer running';
+        if (job.request) job.recoveryPrompt = recoveryPrompt(job.request.prompt);
+        if (uncertain) job.failure = makeFailure('EXECUTION_UNKNOWN','recovery','runtime',job.error);
+        else if (preLaunch) job.failure = makeFailure('PROVIDER_FAILED','preflight','runtime','Execution owner stopped before launch');
         job.request = undefined;
         job.waitingFor = undefined;
         job.waitUntil = undefined;
@@ -125,7 +133,8 @@ export class AgentManager {
         const agent = state.agents[job.agentId];
         if (!agent || agent.activeJobId !== job.id) continue;
         agent.recoveryRequired = uncertain || agent.recoveryRequired;
-        if (agent.status !== 'stopped') agent.status = uncertain || !agent.nativeSessionId ? 'error' : 'idle';
+        if (uncertain || preLaunch) agent.blockedByJobId = job.id;
+        if (agent.status !== 'stopped') agent.status = uncertain || preLaunch || !agent.nativeSessionId ? 'error' : 'idle';
         agent.activeJobId = undefined;
         agent.updatedAt = now;
         agent.error = uncertain ? job.error : agent.nativeSessionId
@@ -151,10 +160,12 @@ export class AgentManager {
       for (const job of Object.values(state.jobs)) {
         if (job.status !== 'queued') continue;
         const agent = state.agents[job.agentId];
-        if (!agent?.recoveryRequired && agent?.status !== 'stopped') continue;
+        if (!agent?.recoveryRequired && !agent?.blockedByJobId && agent?.status !== 'stopped') continue;
         job.status = 'failed';
         job.error = 'Queued turn blocked by stopped session or unknown previous execution';
         job.finishedAt = now;
+        job.failure = makeFailure('DEPENDENCY_BLOCKED','preflight','runtime',job.error);
+        if (job.request) job.recoveryPrompt = recoveryPrompt(job.request.prompt);
         job.request = undefined;
         appendEvent(state, { type: 'job.failed', createdAt: now, agentId: job.agentId, teamId: agent?.teamId, jobId: job.id, detail: { error: job.error } });
         if (agent?.activeJobId === job.id) agent.activeJobId = undefined;
@@ -168,12 +179,12 @@ export class AgentManager {
     return new AgentManager(store, controller, callerAgentId);
   }
 
-  providers() {
-    return listProviders();
+  async providers(options: ProviderHealthOptions = {}) {
+    return this.execution.providers ? this.execution.providers(options) : new ProviderRegistry().all(await this.store.load(),options);
   }
 
   async models(provider: ProviderName, query?: string) {
-    return inspectProviderModels(provider, query);
+    return this.execution.models ? this.execution.models(provider,query) : inspectProviderModels(provider, query);
   }
 
   async whoami(): Promise<
@@ -264,10 +275,9 @@ export class AgentManager {
   }
 
   async spawn(options: SpawnOptions): Promise<{ agent: AgentSession; job: AgentJob }> {
-    const resolvedModel = await resolveProviderModel(
-      options.provider,
-      options.model,
-    );
+    if (options.fallbackPolicy === 'auto' && (!options.fallbackProviders?.length || options.model || options.effort)) {
+      throw new Error('Auto fallback requires an explicit provider allowlist and no provider-specific model or effort');
+    }
     const spawned = await this.store.transaction(async (state) => {
       const now = new Date().toISOString();
       const agentId = this.id('a');
@@ -367,7 +377,9 @@ export class AgentManager {
         name: options.name,
         provider: options.provider,
         cwd,
-        model: resolvedModel,
+        model: options.model,
+        fallbackPolicy: options.fallbackPolicy ?? 'suggest',
+        fallbackProviders: options.fallbackProviders,
         effort: options.effort,
         role: options.role,
         access,
@@ -500,6 +512,7 @@ export class AgentManager {
   ): AgentJob {
     if (agent.status === 'stopped') throw new Error('Agent is stopped');
     if (agent.recoveryRequired) throw new Error('Previous execution outcome unknown; start a new session after checking its effects');
+    if (agent.blockedByJobId) throw new Error('Session requires explicit recovery of job ' + agent.blockedByJobId);
     if (!agent.nativeSessionId && !agent.activeJobId) {
       throw new Error('Agent has no resumable native session ID');
     }
@@ -1357,6 +1370,8 @@ function assertAccessCeiling(parent: AccessMode, child: AccessMode): void {
 function publicJob(job: AgentJob): AgentJob {
   const copy = structuredClone(job);
   delete copy.request;
+  delete copy.recoveryPrompt;
+  delete copy.refreshAuth;
   delete copy.waitingFor;
   delete copy.waitUntil;
   return copy;

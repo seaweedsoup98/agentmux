@@ -1,5 +1,6 @@
 export const PROVIDERS = ['codex', 'claude', 'antigravity'] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
+export type FallbackPolicy = 'strict' | 'suggest' | 'auto';
 
 export const ACCESS_MODES = ['read-only', 'workspace-write', 'full'] as const;
 export type AccessMode = (typeof ACCESS_MODES)[number];
@@ -38,6 +39,7 @@ export const EVENT_TYPES = [
   'workspace.applied',
   'workspace.cleaned',
   'provider.progress',
+  'provider.fallback',
   'provider.tool_started',
   'provider.tool_completed',
 ] as const;
@@ -59,6 +61,9 @@ export interface AgentSession {
   id: string;
   name?: string;
   provider: ProviderName;
+  requestedProvider?: ProviderName;
+  fallbackPolicy?: FallbackPolicy;
+  fallbackProviders?: ProviderName[];
   nativeSessionId?: string;
   cwd: string;
   model?: string;
@@ -104,6 +109,10 @@ export interface AgentJob {
   recoveryPrompt?: string;
   recoveryOf?: string;
   recoveryJobId?: string;
+  provider?: ProviderName;
+  preflightAttempts?: { provider: ProviderName; code?: ProviderFailureCode }[];
+  alternatives?: ProviderName[];
+  refreshAuth?: boolean;
   exitCode?: number | null;
   ownerPid?: number;
   ownerInstanceId?: string;
@@ -208,6 +217,8 @@ export interface ExecutionController {
   cancel(jobId: string): Promise<void>;
   status(): Promise<ExecutionStatus>;
   shutdown(): Promise<void>;
+  providers?(options?: import('./provider-health.js').ProviderHealthOptions): Promise<import('./provider-health.js').RuntimeProviderHealth[]>;
+  models?(provider: ProviderName, query?: string): Promise<import('./models.js').ProviderModelCatalog>;
 }
 
 export interface CommandSpec {
