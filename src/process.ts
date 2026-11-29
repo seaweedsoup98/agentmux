@@ -11,12 +11,16 @@ export class ProcessRunner {
     jobId: string,
     spec: CommandSpec,
     onStdoutLine?: (line: string) => void | Promise<void>,
+    timeoutMs = 30 * 60_000,
   ): Promise<ProcessResult> {
     return new Promise((resolve, reject) => {
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
         env: spec.env ?? process.env,
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        // A private POSIX process group lets cancellation include descendants.
+        detached: process.platform !== 'win32',
       });
       const stdoutStream = child.stdout;
       const stderrStream = child.stderr;
@@ -35,6 +39,12 @@ export class ProcessRunner {
       let settled = false;
       let lineBuffer = '';
       let lineQueue: Promise<void> = Promise.resolve();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        terminateTree(child);
+      }, timeoutMs);
+      timer.unref();
 
       const enqueueLine = (line: string): void => {
         if (!onStdoutLine || !line.trim()) return;
@@ -44,9 +54,8 @@ export class ProcessRunner {
           .catch(() => undefined);
       };
 
-      const collect = (target: 'stdout' | 'stderr', chunk: Buffer): void => {
+      const collect = (target: 'stdout' | 'stderr', text: string): void => {
         if (overflow) return;
-        const text = chunk.toString('utf8');
         if (target === 'stdout') {
           stdout += text;
           if (onStdoutLine) {
@@ -64,16 +73,20 @@ export class ProcessRunner {
         }
         if (stdout.length + stderr.length > MAX_OUTPUT_CHARS) {
           overflow = 'Provider output exceeded 4 MiB';
-          child.kill();
+          terminateTree(child);
         }
       };
 
-      stdoutStream.on('data', (chunk: Buffer) => collect('stdout', chunk));
-      stderrStream.on('data', (chunk: Buffer) => collect('stderr', chunk));
+      // Stream decoders preserve multibyte UTF-8 characters across chunks.
+      stdoutStream.setEncoding('utf8');
+      stderrStream.setEncoding('utf8');
+      stdoutStream.on('data', (chunk: string) => collect('stdout', chunk));
+      stderrStream.on('data', (chunk: string) => collect('stderr', chunk));
 
       child.once('error', (error) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         this.active.delete(jobId);
         reject(error);
       });
@@ -81,13 +94,14 @@ export class ProcessRunner {
       child.once('close', (exitCode, signal) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         this.active.delete(jobId);
         if (lineBuffer) {
           enqueueLine(lineBuffer.replace(/\r$/, ''));
           lineBuffer = '';
         }
         if (overflow) stderr = (stderr + '\n' + overflow).trim();
-        void lineQueue.then(() => resolve({ exitCode, signal, stdout, stderr }));
+        void lineQueue.then(() => resolve({ exitCode, signal, stdout, stderr, timedOut }));
       });
     });
   }
@@ -99,12 +113,32 @@ export class ProcessRunner {
   cancel(jobId: string): boolean {
     const child = this.active.get(jobId);
     if (!child) return false;
-    return child.kill();
+    return terminateTree(child);
   }
 
   cancelAll(): void {
     for (const child of this.active.values()) {
-      child.kill();
+      terminateTree(child);
     }
+  }
+}
+
+// A successful return means cancellation was requested, not that every child
+// has exited. The runner still waits for the provider's close event.
+function terminateTree(child: ChildProcess): boolean {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false;
+  if (process.platform === 'win32') {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      stdio: 'ignore', windowsHide: true,
+    });
+    killer.once('error', () => { child.kill(); });
+    killer.once('exit', (code) => { if (code !== 0) child.kill(); });
+    return true;
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+    return true;
+  } catch {
+    return child.kill('SIGKILL');
   }
 }

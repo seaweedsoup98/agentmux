@@ -99,7 +99,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     );
     assert.ok(woken.wakeJob);
     assert.equal(woken.wakeError, undefined);
-    assert.ok(woken.message.readAt);
+    assert.equal(woken.message.readAt, undefined);
     assert.equal(woken.message.wakeJobId, woken.wakeJob?.id);
 
     const wakeResult = await waitOne(external, woken.wakeJob!.id);
@@ -107,6 +107,9 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     assert.match(wakeResult.response ?? '', /^resume:/);
     assert.match(wakeResult.response ?? '', new RegExp(b.agent.id));
     assert.match(wakeResult.response ?? '', new RegExp(team.id));
+    assert.ok((await managerB.inbox()).some((message) => message.id === woken.message.id));
+    await managerB.acknowledgeMessages([woken.message.id]);
+    assert.equal((await managerB.inbox()).length, 0);
 
     const secondTeam = await external.createTeam({ name: 'beta' });
     const c = await external.spawn({
@@ -185,12 +188,18 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
       new StateStore(statePath),
       parent.agent.id,
     );
+    await assert.rejects(() => parentManager.spawn({
+      provider: 'codex', prompt: 'escalate', cwd, access: 'full',
+    }), /exceeds caller permission/);
+    await assert.rejects(() => parentManager.spawn({
+      provider: 'codex', prompt: 'escape', cwd: root,
+    }), /inside its parent workspace/);
     const child = await parentManager.spawn({
       provider: 'codex',
       prompt: 'child',
-      cwd,
-      access: 'read-only',
     });
+    assert.equal(child.agent.access, 'read-only');
+    assert.equal(child.agent.cwd, parent.agent.cwd);
     await waitOne(external, child.job.id);
 
     assert.equal(child.agent.parentAgentId, parent.agent.id);

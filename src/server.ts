@@ -49,7 +49,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'spawn',
     {
       description:
-        'Spawn a coding-agent session and start its first job asynchronously. Managed callers automatically create children in their own team.',
+        'Spawn a coding-agent session asynchronously. Managed children inherit the caller cwd, access and team by default. Specify read-only for reviews, and timeout_ms to bound execution (default 30 minutes).',
       inputSchema: z.object({
         provider: z.enum(PROVIDERS),
         prompt: z.string().min(1),
@@ -58,17 +58,19 @@ export function buildServer(manager: AgentManager): McpServer {
         role: z.string().min(1).max(200).optional(),
         model: z.string().min(1).optional(),
         effort: z.string().min(1).optional(),
-        access: z.enum(ACCESS_MODES).default('workspace-write'),
+        access: z.enum(ACCESS_MODES).optional(),
+        timeout_ms: z.number().int().min(1000).max(7_200_000).optional(),
         workspace: z.enum(WORKSPACE_MODES).default('auto'),
         team_id: z.string().min(1).optional(),
         parent_agent_id: z.string().min(1).optional(),
       }),
     },
-    async ({ team_id, parent_agent_id, ...input }) => {
+    async ({ team_id, parent_agent_id, timeout_ms, ...input }) => {
       try {
         return text(
           await manager.spawn({
             ...input,
+            timeoutMs: timeout_ms,
             teamId: team_id,
             parentAgentId: parent_agent_id,
           }),
@@ -95,7 +97,8 @@ export function buildServer(manager: AgentManager): McpServer {
               role: z.string().min(1).max(200).optional(),
               model: z.string().min(1).optional(),
               effort: z.string().min(1).optional(),
-              access: z.enum(ACCESS_MODES).default('workspace-write'),
+              access: z.enum(ACCESS_MODES).optional(),
+              timeout_ms: z.number().int().min(1000).max(7_200_000).optional(),
               workspace: z.enum(WORKSPACE_MODES).default('auto'),
               team_id: z.string().min(1).optional(),
               parent_agent_id: z.string().min(1).optional(),
@@ -109,8 +112,9 @@ export function buildServer(manager: AgentManager): McpServer {
       try {
         return text(
           await manager.spawnMany(
-            agents.map(({ team_id, parent_agent_id, ...input }) => ({
+            agents.map(({ team_id, parent_agent_id, timeout_ms, ...input }) => ({
               ...input,
+              timeoutMs: timeout_ms,
               teamId: team_id,
               parentAgentId: parent_agent_id,
             })),

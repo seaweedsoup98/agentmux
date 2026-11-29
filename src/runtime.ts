@@ -84,6 +84,8 @@ export class JobRuntime {
         ? provider.start(runRequest)
         : provider.resume(runRequest, prepared.nativeSessionId as string);
       command.env = agentEnvironment(prepared);
+      // Nested MCP hosts must use the same state, even with a custom StateStore.
+      command.env.AGENTMUX_STATE_PATH = this.store.path;
 
       const recentProgress = new Map<string, number>();
       const processResult = await this.runner.run(
@@ -139,6 +141,7 @@ export class JobRuntime {
               }
             }
           : undefined,
+        prepared.timeoutMs,
       );
       const parsed = provider.parse(processResult.stdout);
 
@@ -150,7 +153,7 @@ export class JobRuntime {
         if (job.ownerInstanceId !== this.owner.instanceId) return;
 
         if (parsed.nativeSessionId) agent.nativeSessionId = parsed.nativeSessionId;
-        const ok = processResult.exitCode === 0 && parsed.success;
+        const ok = !processResult.timedOut && processResult.exitCode === 0 && parsed.success;
         job.exitCode = processResult.exitCode;
         job.response = parsed.response;
         job.stderr = tail(processResult.stderr, 8192);
@@ -158,7 +161,9 @@ export class JobRuntime {
         job.status = ok ? 'succeeded' : 'failed';
         job.error = ok
           ? undefined
-          : parsed.error ??
+          : processResult.timedOut
+            ? 'Provider execution deadline exceeded'
+            : parsed.error ??
             tail(processResult.stderr, 2048) ??
             'Provider exited without a successful terminal result';
 

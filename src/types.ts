@@ -58,6 +58,7 @@ export interface AgentSession {
   effort?: string;
   role?: string;
   access: AccessMode;
+  timeoutMs?: number;
   baseCwd?: string;
   requestedWorkspace?: WorkspaceMode;
   workspace?: ResolvedWorkspaceMode;
@@ -216,4 +217,5 @@ export interface ProcessResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }

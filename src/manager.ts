@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { appendEvent } from './events.js';
 import { LocalExecutionController } from './execution.js';
 import { inspectProviderModels, resolveProviderModel } from './models.js';
@@ -38,6 +38,7 @@ export interface SpawnOptions {
   model?: string;
   effort?: string;
   access?: AccessMode;
+  timeoutMs?: number;
   teamId?: string;
   parentAgentId?: string;
   workspace?: WorkspaceMode;
@@ -243,14 +244,9 @@ export class AgentManager {
       options.provider,
       options.model,
     );
-    const baseCwd = resolve(options.cwd ?? process.cwd());
-    const info = await stat(baseCwd);
-    if (!info.isDirectory()) throw new Error('cwd is not a directory: ' + baseCwd);
-
     const spawned = await this.store.transaction(async (state) => {
       const now = new Date().toISOString();
       const agentId = this.id('a');
-      const access = options.access ?? 'workspace-write';
       const requestedWorkspace = options.workspace ?? 'auto';
       const caller = this.caller(state);
       let teamId = options.teamId;
@@ -279,6 +275,30 @@ export class AgentManager {
           throw new Error('Parent belongs to a different team: ' + parent.teamId);
         }
         teamId ??= parent.teamId;
+      }
+
+      const access = options.access ?? parent?.access ?? 'workspace-write';
+      const timeoutMs = options.timeoutMs ?? parent?.timeoutMs ?? 30 * 60_000;
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 2 * 60 * 60_000) {
+        throw new Error('timeoutMs must be between 1000 and 7200000');
+      }
+      const baseCwd = await realpath(resolve(parent?.cwd ?? process.cwd(), options.cwd ?? '.'));
+      const info = await stat(baseCwd);
+      if (!info.isDirectory()) throw new Error('cwd is not a directory: ' + baseCwd);
+      if (parent) {
+        assertAccessCeiling(parent.access, access);
+        const root = await realpath(parent.cwd);
+        const rel = relative(root, baseCwd);
+        if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+          throw new Error('Child cwd must be inside its parent workspace');
+        }
+        let depth = 1;
+        let ancestor = parent;
+        while (ancestor.parentAgentId) {
+          depth += 1;
+          if (depth > 4) throw new Error('Maximum nested delegation depth is 4');
+          ancestor = this.requireAgent(state, ancestor.parentAgentId);
+        }
       }
 
       const workspace = chooseWorkspace(
@@ -326,6 +346,7 @@ export class AgentManager {
         effort: options.effort,
         role: options.role,
         access,
+        timeoutMs,
         baseCwd,
         requestedWorkspace,
         workspace,
@@ -384,7 +405,17 @@ export class AgentManager {
   }
 
   async spawnMany(options: SpawnOptions[]): Promise<SpawnManyResult[]> {
-    const normalized = this.normalizeBatchWorkspaces(options);
+    const state = await this.store.load();
+    const caller = this.caller(state);
+    const effective = options.map((option) => {
+      const parent = caller ?? (option.parentAgentId ? this.requireAgent(state, option.parentAgentId) : undefined);
+      return parent ? {
+        ...option,
+        cwd: resolve(parent.cwd, option.cwd ?? '.'),
+        access: option.access ?? parent.access,
+      } : option;
+    });
+    const normalized = this.normalizeBatchWorkspaces(effective);
     const order = normalized
       .map((option, index) => ({ option, index }))
       .sort((a, b) => {
@@ -429,6 +460,7 @@ export class AgentManager {
         );
       }
 
+      if (caller && caller.id !== agent.id) assertAccessCeiling(caller.access, agent.access);
       if (agent.status === 'running') {
         throw new Error('Agent already has a running job: ' + agent.activeJobId);
       }
@@ -523,7 +555,6 @@ export class AgentManager {
         const now = new Date().toISOString();
         stored.wokenAt = now;
         stored.wakeJobId = wakeJob.id;
-        stored.readAt ??= now;
         appendEvent(state, {
           type: 'message.woken',
           createdAt: now,
@@ -633,6 +664,7 @@ export class AgentManager {
       this.assertCallerCanAccessAgent(state, target);
       const caller = this.caller(state);
       const now = new Date().toISOString();
+      if (caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
       const next: AgentDelegation = {
         id: this.id('d'),
         teamId: target.teamId ?? caller?.teamId,
@@ -666,7 +698,7 @@ export class AgentManager {
       if (!stored) throw new Error('Delegation disappeared: ' + delegation.id);
       stored.messageId = delivery.message.id;
       stored.wakeJobId = delivery.wakeJob?.id;
-      if (delivery.wakeJob) {
+      if (delivery.wakeJob && stored.status === 'pending') {
         stored.status = 'active';
         stored.acceptedAt = new Date().toISOString();
         stored.updatedAt = stored.acceptedAt;
@@ -1018,6 +1050,13 @@ export class AgentManager {
         if (!job) throw new Error('Unknown job: ' + jobId);
         const agent = this.requireAgent(state, job.agentId);
         this.assertCallerCanAccessAgent(state, agent);
+        if (job.status === 'running') {
+          let caller = this.caller(state);
+          while (caller) {
+            if (caller.id === agent.id) throw new Error('Cannot wait on an active job of self or an ancestor');
+            caller = caller.parentAgentId ? this.requireAgent(state, caller.parentAgentId) : undefined;
+          }
+        }
         return structuredClone(job);
       });
 
@@ -1349,4 +1388,9 @@ function isProcessAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== 'ESRCH';
   }
+}
+
+function assertAccessCeiling(parent: AccessMode, child: AccessMode): void {
+  const rank: Record<AccessMode, number> = { 'read-only': 0, 'workspace-write': 1, full: 2 };
+  if (rank[child] > rank[parent]) throw new Error('Delegated access exceeds caller permission: ' + parent + ' -> ' + child);
 }
