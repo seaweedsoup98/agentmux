@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Keep MCP, native CLIs, the detached local broker and JSON state; add no runtime dependencies.
+- Persist per-session FIFO turns before dispatch; support busy-session follow-ups, explicit message acknowledgement, atomic delegation links and conservative unknown-execution recovery.
+- Bound execution time, pending turns and nesting; inherit access/workspace ceilings; reject circular blocking waits.
+- Transport prompts over stdin, preserve UTF-8 across chunks, and request process-tree cancellation across platforms.
+- Simplify ordinary orchestration: spawn or spawn_many, then wait; teams are automatic for independent batches.
+- Add deterministic runtime regressions and an opt-in live cross-provider MCP round-trip harness. Live provider validation is a release gate, not asserted by fake-CLI CI.
+- Broker protocol 2 requires closing old sessions and allowing the previous broker to exit before upgrading.
+
 ## 0.1.4
 
 ### Antigravity read-only execution

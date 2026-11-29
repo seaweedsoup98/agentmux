@@ -142,9 +142,9 @@ MCP server는 provider-neutral session API를 제공합니다.
 
 | Provider | CLI | Native session ID |
 | --- | --- | --- |
-| Codex | `codex exec --json` | `thread_id` |
+| Codex | `codex exec --json ... -` | `thread_id` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | `session_id` |
-| Antigravity | `agy -p --output-format stream-json` | `conversation_id` |
+| Antigravity | `agy --input-format stream-json --output-format stream-json` | `conversation_id` |
 
 ## Main agent와 subagent
 
@@ -357,7 +357,7 @@ message_send(
 )
 ```
 
-message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. `wake=true`면 peer가 idle이고 resume 가능한 경우 해당 provider-native session을 추가로 깨웁니다. peer가 busy이면 wake는 실패하지만 message 자체는 inbox에 남습니다.
+message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. `wake=true`면 busy 상태여도 다음 turn을 FIFO 대기열에 등록합니다. 등록이나 실행 시작은 읽음 확인과 다릅니다. `message_ack` 또는 `inbox(mark_read=true)`로 확인합니다.
 
 wake job은 detached broker가 소유하므로 이를 시작한 MCP host보다 오래 실행될 수 있습니다. 현재 turn이 결과에 의존한다면 `wait`를 호출하고, 그렇지 않다면 위임된 작업을 계속 실행시킨 뒤 job status나 durable event stream으로 나중에 확인할 수 있습니다.
 
@@ -380,7 +380,7 @@ delegate(
 )
 ```
 
-delegation은 target이 수락하기 전 `pending`, 작업 중에는 `active`, 완료되면 `completed` 또는 `canceled`가 됩니다. `wake=true`이고 target이 idle/resumable이면 즉시 wake되고 delegation도 자동으로 active가 됩니다. target이 busy여서 wake가 실패하면 task는 pending delegation과 inbox message로 그대로 저장됩니다.
+delegation은 target이 수락하기 전 `pending`, 작업 중에는 `active`, 완료되면 `completed` 또는 `canceled`가 됩니다. `wake=true`면 message, delegation, queued turn을 하나의 transaction에서 연결합니다. turn이 실행 대상으로 확정되거나 명시적으로 수락되면 delegation이 active가 됩니다.
 
 managed agent는 같은 team 안에서만 delegation할 수 있습니다. assigned agent가 명시적으로 accept/complete할 수 있고, sender 또는 receiver는 terminal state가 아닌 delegation을 cancel할 수 있습니다. delegation transition은 durable event stream에도 기록됩니다.
 
@@ -433,6 +433,15 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 
 이 구조는 parallel writer의 작업을 재현 가능하게 유지하면서 최종 integration 권한은 interactive control tower에 남깁니다.
 
+## 경량 runtime 및 실행 제한
+
+- 일반 작업은 `spawn` 또는 `spawn_many` 후 `wait`로 처리합니다. 독립 병렬 작업은 자동으로 team을 구성합니다.
+- turn별 실행 기한 기본 30분, 최대 중첩 깊이 4, agent별 pending turn 최대 16개, 전체 pending job 기본 32개(`AGENTMUX_MAX_PENDING_JOBS`로 변경 가능).
+- UTF-8 stdin으로 prompt를 전달하며, 단일 broker scheduler와 기존 JSON state를 사용합니다.
+- `queued`는 저장되었으나 미실행, `running`은 실행 대상으로 확정된 상태, `unknown`은 장애 이전 실행 결과가 불확실한 상태입니다. 불확실한 작업을 자동 재실행하지 않습니다.
+- `wait`의 timeout은 실행을 취소하지 않습니다. `kill`로 취소를 요청하고 실행 종료를 확인한 뒤 workspace를 정리합니다.
+- 0.1.x에서 업데이트할 때는 기존 host를 닫고 이전 broker가 종료된 뒤 0.2.0을 시작합니다. 비호환 broker protocol은 거부됩니다.
+
 ## Access mode
 
 `spawn`은 provider-neutral access mode를 받습니다. adapter는 각 provider의 가장 가까운 native 동작으로 매핑합니다.
@@ -443,7 +452,7 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 | `workspace-write` | `workspace-write` sandbox | `acceptEdits` | `accept-edits` + terminal sandbox |
 | `full` | `danger-full-access` | permission prompt 생략 | `accept-edits` + permission prompt 생략 |
 
-Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 사용합니다. 이 profile에는 repository를 읽기 위한 native tool(`view_file`, `list_dir`, `find_by_name`, `grep_search`)만 노출되고, `run_command`와 모든 파일 쓰기 tool은 제외됩니다. 따라서 headless 환경에서 단순 파일 읽기를 위해 shell command 승인을 요구하는 경로를 피하면서 실제 read-only 검토를 유지합니다.
+Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 사용합니다. 이 profile의 native tool allowlist에는 repository 읽기 도구(`view_file`, `list_dir`, `find_by_name`, `grep_search`)만 포함되고, `run_command`와 native 파일 쓰기 도구는 제외됩니다. AgentMux MCP 호출을 위해 MCP를 상속하므로 provider 권한 정책에서 AgentMux만 허용하고 기타 쓰기 가능 MCP 도구는 차단해야 합니다. 따라서 headless 환경에서 단순 파일 읽기를 위해 shell command 승인을 요구하는 경로를 피하면서 실제 read-only 검토를 유지합니다.
 
 이 매핑은 의도적으로 보수적으로 설계되어 있으며 provider 간 security model이 완전히 동일하다는 뜻은 아닙니다.
 
@@ -491,7 +500,7 @@ npm run e2e:real -- --providers codex,claude
 npm run e2e:real:matrix
 ```
 
-matrix mode는 선택된 모든 cross-provider parent → child 조합, nested managed identity, wake/resume delegation, delegation completion을 검증합니다. 결과는 stdout에 machine-readable JSON 하나로 출력되며 disposable local state/workspace를 사용합니다. `full` access는 요청하지 않습니다.
+matrix mode는 test harness에서 cross-provider parent → child 조합을 검증합니다. 실제 모델의 MCP 호출과 양방향 통신은 candidate MCP를 설정한 뒤 `npm run e2e:real:mcp -- --providers codex,antigravity`로 검증합니다. [검증 안내](docs/VALIDATION.md)를 참고하세요. 결과는 stdout에 machine-readable JSON 하나로 출력되며 disposable local state/workspace를 사용합니다. `full` access는 요청하지 않습니다.
 
 요청 간격과 timeout은 `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS`로 조정할 수 있습니다.
 

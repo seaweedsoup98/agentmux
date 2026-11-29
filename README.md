@@ -142,9 +142,9 @@ Provider sessions are preserved using their native IDs:
 
 | Provider | CLI | Native session ID |
 | --- | --- | --- |
-| Codex | `codex exec --json` | `thread_id` |
+| Codex | `codex exec --json ... -` | `thread_id` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | `session_id` |
-| Antigravity | `agy -p --output-format stream-json` | `conversation_id` |
+| Antigravity | `agy --input-format stream-json --output-format stream-json` | `conversation_id` |
 
 ## Main vs subagent
 
@@ -165,7 +165,7 @@ agentmux team
 
 A managed agent can also supervise children. Provider subprocesses inherit `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID`, and `AGENTMUX_ROLE`. If that coding agent starts its configured agentmux MCP server, `whoami` resolves the inherited identity and nested `spawn` automatically creates children inside the same team.
 
-Managed agents are team-scoped: they can inspect and send work within their team, read only their own inbox, and stop only themselves or descendants. An external Codex/Claude Code/Antigravity UI has no inherited agent ID and remains the unrestricted control tower. This is a coordination boundary, not an OS-level security sandbox.
+Managed agents are team-scoped: they can inspect and send work within their team, read only their own inbox, and stop only themselves or descendants. An external Codex/Claude Code/Antigravity UI has no inherited agent ID and remains the unrestricted control tower. Managed children inherit cwd and an access ceiling. The resolved requested cwd must remain within the parent's authorized workspace. This is a coordination boundary, not an OS-level security sandbox.
 
 Multiple agentmux MCP processes on the same machine can share this state safely. State mutations are serialized with an inter-process filesystem lock and committed by atomic replacement.
 
@@ -341,7 +341,7 @@ The host remains the control tower. `agentmux` provides the runtime/session laye
 
 ### Agent-to-agent messaging
 
-A managed child can discover itself and its team with `whoami`, then inspect peers with `team_status`. Direct `send` is reserved for resuming your own managed session (or for an external control tower); peer-to-peer work must use attributed messages or tracked delegations.
+A managed child can discover itself and its team with `whoami`, then inspect peers with `team_status`. Direct `send` is available to the external control tower and managed agents for their descendants or their own session; peers use attributed messages or tracked delegations. A managed agent must not wait on its own turn or an ancestor.
 
 ```text
 message_send(
@@ -351,7 +351,7 @@ message_send(
 )
 ```
 
-Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox. `wake=true` additionally resumes the peer's provider-native session when that peer is idle and resumable; if it is busy, the wake fails but the message remains in the inbox.
+Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox. `wake=true` queues the next turn in the recipient's native session even when it is busy. Receipt is not inferred from queueing or execution: acknowledge messages with `message_ack` or `inbox(mark_read=true)`.
 
 A wake job is owned by the detached broker, so it can outlive the MCP host that launched it. Call `wait` when the current turn depends on the result; otherwise the delegated work may continue independently and can be observed later through job status or the durable event stream.
 
@@ -374,7 +374,7 @@ delegate(
 )
 ```
 
-A delegation is `pending` until accepted, `active` while owned by the target, then `completed` or `canceled`. With `wake=true`, an idle resumable target is woken immediately and the delegation becomes active automatically. If wake fails because the target is busy, the task remains persisted as a pending delegation plus an inbox message.
+A delegation is `pending` until accepted, `active` while owned by the target, then `completed` or `canceled`. With `wake=true`, the message, delegation and queued turn are linked in one transaction. The delegation becomes active when the turn is claimed, or when explicitly accepted. A busy recipient processes queued turns in FIFO order.
 
 Managed agents can delegate only within their team. The assigned agent can explicitly accept and complete the work, while the sender or receiver can cancel a non-terminal delegation. Delegation transitions are also emitted into the durable event stream.
 
@@ -422,6 +422,15 @@ workspace_cleanup(agent_id="<agent>", force=true)
 
 This keeps parallel writers reproducible while leaving integration authority with the interactive control tower.
 
+## Lightweight runtime limits
+
+- Normal delegation: use `spawn` or `spawn_many`, then `wait`. Independent batches automatically get a team.
+- Defaults: 30-minute execution deadline per turn, nesting depth at most 4, at most 16 pending turns per agent and 32 pending jobs across the state (`AGENTMUX_MAX_PENDING_JOBS` overrides the last).
+- Prompts travel over UTF-8 stdin, not command-line arguments; the broker uses one shared scheduler and persistent JSON state.
+- `queued` is persisted but not started, `running` is claimed, and `unknown` means execution may have had side effects before the broker disappeared. Never blindly replay unknown work.
+- A `wait` timeout does not cancel the job. Use `kill` to request termination and cancel queued turns, then verify completion before workspace cleanup.
+- Upgrade from 0.1.x: close old hosts and let their broker exit before starting 0.2.0. The new runtime refuses incompatible broker protocols.
+
 ## Access modes
 
 `spawn` accepts a provider-neutral access mode. Adapters map it to the nearest native behavior:
@@ -432,7 +441,7 @@ This keeps parallel writers reproducible while leaving integration authority wit
 | `workspace-write` | `workspace-write` sandbox | `acceptEdits` | `accept-edits` + terminal sandbox |
 | `full` | `danger-full-access` | skip permission prompts | `accept-edits` + skip permission prompts |
 
-For Antigravity, `read-only` uses the bundled `agentmux-readonly` custom agent. It exposes only native repository-reading tools (`view_file`, `list_dir`, `find_by_name`, and `grep_search`) and excludes `run_command` plus all file-writing tools. This avoids headless permission prompts for shell-based reads while preserving a true read-only review surface.
+For Antigravity, `read-only` uses the bundled `agentmux-readonly` custom agent. Its native tool allowlist includes only repository-reading tools (`view_file`, `list_dir`, `find_by_name`, and `grep_search`) and excludes `run_command` and native file-writing tools. MCP inheritance permits AgentMux delegation; explicitly allow AgentMux tools and deny unrelated write-capable MCP tools through the provider's permission policy. This avoids headless permission prompts for shell-based reads while preserving a native read-only review surface. Provider permission enforcement must be checked separately.
 
 These mappings are intentionally conservative and are not identical security models.
 
@@ -476,7 +485,7 @@ Run the full heterogeneous parent/child matrix only when desired:
 npm run e2e:real:matrix
 ```
 
-Matrix mode exercises every selected cross-provider parent -> child pair, nested managed identity, wake/resume delegation, and delegation completion. It writes one machine-readable JSON report to stdout and uses a disposable local state/workspace. It never requests `full` access.
+Matrix mode uses the test harness to exercise every selected cross-provider parent -> child pair. To verify the models themselves invoke MCP tools and exchange attributed messages, run `npm run e2e:real:mcp -- --providers codex,antigravity` after configuring the candidate MCP server. See [validation instructions](docs/VALIDATION.md). It writes one machine-readable JSON report to stdout and uses a disposable local state/workspace. It never requests `full` access.
 
 Tune pacing and timeout with `AGENTMUX_E2E_DELAY_MS` and `AGENTMUX_E2E_TIMEOUT_MS`.
 
