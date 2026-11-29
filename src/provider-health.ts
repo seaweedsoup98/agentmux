@@ -1,0 +1,134 @@
+import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
+import { discoverExecutable, profileKey } from './discovery.js';
+import { makeFailure } from './compatibility.js';
+import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
+
+export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
+export interface RuntimeProviderHealth extends ProviderHealth {
+  profile: string;
+  blocks: ProviderBlock[];
+  usage?: UsageSnapshot;
+  usageHint?: string;
+}
+const HEALTH_TTL = 30_000;
+const MISSING_TTL = 5_000;
+const key = (provider: ProviderName, profile: string, model?: string) => JSON.stringify([provider,profile,model ?? null]);
+export const usageKey = (provider: ProviderName) => key(provider, profileKey(provider));
+
+/** One instance per execution owner. No polling, no credentials or inference. */
+export class ProviderRegistry {
+  private readonly cache = new Map<ProviderName, { executable?: string; profile: string; expires: number; details: boolean; health: ProviderHealth }>();
+  private readonly pending = new Map<ProviderName, Promise<ProviderHealth>>();
+
+  invalidate(provider: ProviderName) { this.cache.delete(provider); }
+
+  async inspect(provider: ProviderName, options: ProviderHealthOptions = {}): Promise<ProviderHealth> {
+    const resolved = await discoverExecutable(provider);
+    const profile = profileKey(provider);
+    const hit = this.cache.get(provider);
+    if (!options.refresh && hit && hit.executable === resolved.executable &&
+        hit.profile === profile && hit.expires > Date.now() && (!options.details || hit.details)) return hit.health;
+    const pending = this.pending.get(provider);
+    if (pending) {
+      const value = await pending;
+      if (!options.details || value.capabilities) return value;
+    }
+    const probe = checkProvider(provider, resolved.command, options.details === true);
+    this.pending.set(provider, probe);
+    try {
+      const health = await probe;
+      this.cache.set(provider, { executable: resolved.executable, profile, details: options.details === true,
+        expires: Date.now() + (health.installation === 'installed' ? HEALTH_TTL : MISSING_TTL), health });
+      return health;
+    } finally {
+      if (this.pending.get(provider) === probe) this.pending.delete(provider);
+    }
+  }
+
+  async preflight(provider: ProviderName, options: { refresh?: boolean } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
+    const health = await this.inspect(provider, { ...options, details: true });
+    if (health.installation === 'missing') return { health, failure: makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe', health.error ?? 'CLI not found') };
+    if (health.installation === 'broken') return { health, failure: makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','probe', health.error ?? 'CLI version probe failed') };
+    if (health.auth === 'required') return { health, failure: { ...makeFailure('AUTH_REQUIRED','preflight','probe','Native login is required'), action: loginHint(provider) } };
+    // Help is evidence of advertised flags, not proof that they actually work.
+    // Do not reject when help itself is unavailable. Do reject missing required
+    // advertised flags instead of silently stripping the sandbox policy.
+    const required = provider === 'antigravity' ? ['stdin_prompt','stream_json','sandbox','resume']
+      : ['stream_json','sandbox','resume'];
+    const absent = required.filter(flag => health.capabilities?.[flag] === 'not_advertised');
+    if (absent.length) return { health, failure: makeFailure('VERSION_UNSUPPORTED','preflight','probe','Required CLI capabilities not advertised: ' + absent.join(', ')) };
+    return { health };
+  }
+
+  async all(state: AgentmuxState, options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
+    return Promise.all(PROVIDERS.map(async provider => {
+      const health = await this.inspect(provider, options);
+      const profile = profileKey(provider);
+      const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
+      const usage = state.providerUsage?.[usageKey(provider)];
+      return { ...health, profile, blocks, usage,
+        availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
+        available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
+        usageHint: provider === 'codex' ? 'Use providers(usage=true) for the native App Server rate limits.'
+          : provider === 'claude' ? 'Observed stream events only; use the native statusline for any unavailable percentage.'
+          : 'Use /usage in the native CLI; no machine-readable percentage is assumed.',
+      };
+    }));
+  }
+}
+
+export function activeBlock(state: AgentmuxState, provider: ProviderName, model?: string, now = Date.now()): ProviderBlock | undefined {
+  const profile = profileKey(provider);
+  for (const k of [key(provider,profile), key(provider,profile,model ?? '@default')]) {
+    const block = state.providerBlocks?.[k];
+    if (block && Date.parse(block.until) > now) return block;
+  }
+  return undefined;
+}
+
+export function rememberFailure(state: AgentmuxState, provider: ProviderName, model: string | undefined, failure: ProviderFailure, now = Date.now()): void {
+  let delay: number;
+  switch (failure.code) {
+    case 'AUTH_REQUIRED': case 'AUTH_EXPIRED': delay = 60_000; break;
+    case 'QUOTA_EXHAUSTED': delay = 5 * 60_000; break;
+    case 'RATE_LIMITED': delay = 15_000; break;
+    case 'PROVIDER_OVERLOADED': delay = 10_000; break;
+    case 'BILLING_ERROR': delay = 60_000; break;
+    default: return;
+  }
+  const hinted = failure.retryAt ? Date.parse(failure.retryAt) : NaN;
+  const until = new Date(Number.isFinite(hinted) && hinted > now ? hinted : now + delay).toISOString();
+  const profile = profileKey(provider);
+  // When pool membership is unknown, block only this requested model/default.
+  const scopeModel = failure.scope === 'model' ? model ?? '@default' : undefined;
+  const k = key(provider,profile,scopeModel);
+  const blocks = state.providerBlocks ??= {};
+  for (const [id,b] of Object.entries(blocks)) if (Date.parse(b.until) <= now) delete blocks[id];
+  blocks[k] = { provider, profile, model: scopeModel, observedAt: new Date(now).toISOString(), until, failure };
+  // Keep a small bounded observation store.
+  const ids = Object.keys(blocks).sort((a,b) => blocks[a].observedAt.localeCompare(blocks[b].observedAt));
+  for (const id of ids.slice(0, Math.max(0, ids.length - 64))) delete blocks[id];
+}
+
+export function clearAuthBlock(state: AgentmuxState, provider: ProviderName): void {
+  const k = key(provider,profileKey(provider));
+  const old = state.providerBlocks?.[k];
+  if (old && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(old.failure.code)) delete state.providerBlocks![k];
+}
+export function blockAsPreflight(block: ProviderBlock): ProviderFailure {
+  return { ...block.failure, phase: 'preflight', safeToRetry: true, retryAt: block.until,
+    message: 'Provider temporarily blocked: ' + block.failure.code + '. ' + block.failure.message };
+}
+export function rememberUsage(state: AgentmuxState, snapshot: UsageSnapshot): void {
+  const store = state.providerUsage ??= {};
+  const k = usageKey(snapshot.provider);
+  const previous = store[k];
+  const windows = new Map<string, UsageSnapshot['windows'][number]>();
+  if (snapshot.source === 'claude-stream' && previous?.source === snapshot.source) {
+    for (const w of previous.windows) if (!w.resetsAt || Date.parse(w.resetsAt) > Date.now()) windows.set(w.pool + ':' + w.window, w);
+  }
+  for (const w of snapshot.windows) windows.set(w.pool + ':' + w.window, w);
+  store[k] = { ...snapshot, windows: [...windows.values()].slice(-16) };
+  const ids = Object.keys(store).sort((a,b) => store[a].observedAt.localeCompare(store[b].observedAt));
+  for (const id of ids.slice(0, Math.max(0,ids.length - 24))) delete store[id];
+}

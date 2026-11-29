@@ -1,4 +1,5 @@
 import { runCommand } from './command.js';
+import { discoverExecutable } from './discovery.js';
 import type { ProviderName } from './types.js';
 
 export interface ProviderModel {
@@ -20,12 +21,13 @@ const MODEL_LIST_TIMEOUT_MS = 5_000;
 const MODEL_CACHE_TTL_MS = 60_000;
 
 let antigravityCache:
-  | { expiresAt: number; models: ProviderModel[] }
+  | { expiresAt: number; models: ProviderModel[]; executable: string }
   | undefined;
 
 export async function inspectProviderModels(
   provider: ProviderName,
   query?: string,
+  executable?: string,
 ): Promise<ProviderModelCatalog> {
   if (provider !== 'antigravity') {
     return {
@@ -40,7 +42,7 @@ export async function inspectProviderModels(
     };
   }
 
-  const models = await listAntigravityModels();
+  const models = await listAntigravityModels(executable);
   if (!query) {
     return {
       provider,
@@ -63,11 +65,12 @@ export async function inspectProviderModels(
 export async function resolveProviderModel(
   provider: ProviderName,
   requested?: string,
+  executable?: string,
 ): Promise<string | undefined> {
   if (!requested) return undefined;
   if (provider !== 'antigravity') return requested;
 
-  const catalog = await inspectProviderModels(provider, requested);
+  const catalog = await inspectProviderModels(provider, requested, executable);
   if (catalog.resolved) return catalog.resolved.id;
 
   if (catalog.ambiguous && catalog.ambiguous.length > 0) {
@@ -160,12 +163,16 @@ export function resolveModelFromCatalog(
   return {};
 }
 
-async function listAntigravityModels(): Promise<ProviderModel[]> {
-  if (antigravityCache && antigravityCache.expiresAt > Date.now()) {
+export function invalidateModelCatalog(): void { antigravityCache = undefined; }
+
+async function listAntigravityModels(executable?: string): Promise<ProviderModel[]> {
+  const command = executable ?? (await discoverExecutable('antigravity')).executable;
+  if (!command) throw new Error('Antigravity CLI executable not found');
+  if (antigravityCache && antigravityCache.executable === command && antigravityCache.expiresAt > Date.now()) {
     return antigravityCache.models.map((model) => ({ ...model }));
   }
 
-  const result = await runCommand('agy', ['models'], {
+  const result = await runCommand(command, ['models'], {
     timeoutMs: MODEL_LIST_TIMEOUT_MS,
     maxOutput: 128 * 1024,
   });
@@ -189,6 +196,7 @@ async function listAntigravityModels(): Promise<ProviderModel[]> {
 
   antigravityCache = {
     expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+    executable: command,
     models,
   };
   return models.map((model) => ({ ...model }));

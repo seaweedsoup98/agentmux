@@ -96,7 +96,7 @@ function identify(s: string): ProviderFailureCode | undefined {
   if (/\bENOENT\b|not recognized as an internal or external command|(?:command|executable|cli) (?:was )?not found/i.test(s)) return 'PROVIDER_NOT_INSTALLED';
   if (/\bEACCES\b|\bENOEXEC\b|exec format error|cannot execute/i.test(s)) return 'PROVIDER_NOT_EXECUTABLE';
   if (/unknown (?:option|flag|argument|subcommand)|unexpected argument|unrecognized (?:option|argument)|unsupported (?:flag|option)/i.test(s)) return 'VERSION_UNSUPPORTED';
-  if (/token[_ -]expired|expired (?:access|refresh|oauth|authentication|login|token|credential)|invalid_grant|token has expired|session expired|credentials? (?:have )?expired|refresh token.*(?:invalid|revoked|expired)/i.test(s)) return 'AUTH_EXPIRED';
+  if (/token[_ -]expired|expired (?:access|refresh|oauth|authentication|login|token|credential)|invalid_grant|token has expired|credentials? (?:have )?expired|refresh token.*(?:invalid|revoked|expired)/i.test(s)) return 'AUTH_EXPIRED';
   if (/authentication[_ -]failed|authentication required|auth(?:entication)?[_ -]required|not logged in|not authenticated|unauthenticated|unauthorized|invalid[_ -]api[_ -]key|(?:HTTP|status(?: code)?|error code)\s*[:=]?\s*401\b|\b401\b(?=\s*$)/i.test(s)) return 'AUTH_REQUIRED';
   if (/insufficient_quota|quota[_ -](?:exhausted|exceeded|depleted)|(?:weekly|daily|subscription|usage|plan|five.hour|5.hour|seven.day|7.day) (?:usage )?(?:quota|limit).*(?:reached|exhausted|exceeded)|(?:hit|reached) (?:your |the )?(?:usage|weekly|daily|subscription|plan) limit|usage_limit_reached|usage limit reached|out of (?:credits|quota)/i.test(s)) return 'QUOTA_EXHAUSTED';
   if (/billing[_ -]error|payment[_ -]required|credit balance|insufficient (?:credits|balance)/i.test(s)) return 'BILLING_ERROR';
@@ -136,6 +136,17 @@ export function classifyFailure(input: {
   const structuredText = structured.join('\n');
   const fallback = [input.exception, input.processFailure, input.stderr, input.parsedError].filter(Boolean).join('\n');
   let code = identify(structuredText);
+  if (!code) {
+    // Codes may be followed by additional fields, so do not depend on the
+    // position of a numeric status in a flattened diagnostic string.
+    const statuses = details.flatMap(d => [
+      d.code, d.status, d.http_status, d.httpStatus, d.httpCode,
+      d.statusCode, d.status_code, d.errorCode,
+    ]).map(String);
+    if (statuses.includes('401')) code = 'AUTH_REQUIRED';
+    else if (statuses.includes('429')) code = 'RATE_LIMITED';
+    else if (statuses.some(s => ['500','502','503','504','529'].includes(s))) code = 'PROVIDER_OVERLOADED';
+  }
   let source: ProviderFailure['source'] = code ? 'structured' : 'diagnostic';
   if (!code || code === 'RATE_LIMITED') {
     const c = identify(fallback);

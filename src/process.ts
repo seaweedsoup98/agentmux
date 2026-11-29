@@ -131,7 +131,7 @@ export class ProcessRunner {
 // A successful return means cancellation was requested, not that every child
 // has exited. The runner still waits for the provider's close event.
 const terminating = new WeakSet<ChildProcess>();
-function terminateTree(child: ChildProcess): boolean {
+export function terminateTree(child: ChildProcess): boolean {
   if (!child.pid) return false;
   if (terminating.has(child)) return true;
   if (process.platform === 'win32' && (child.exitCode !== null || child.signalCode !== null)) return false;
