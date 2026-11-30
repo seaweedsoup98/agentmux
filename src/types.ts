@@ -62,6 +62,8 @@ export interface AgentSession {
   name?: string;
   provider: ProviderName;
   requestedProvider?: ProviderName;
+  /** Profile used by the last launched native turn; never a credential. */
+  executionProfile?: string;
   fallbackPolicy?: FallbackPolicy;
   fallbackProviders?: ProviderName[];
   nativeSessionId?: string;
@@ -109,7 +111,9 @@ export interface AgentJob {
   recoveryPrompt?: string;
   recoveryOf?: string;
   recoveryJobId?: string;
+  blockedByJobId?: string;
   provider?: ProviderName;
+  executionProfile?: string;
   preflightAttempts?: { provider: ProviderName; code?: ProviderFailureCode }[];
   alternatives?: ProviderName[];
   refreshAuth?: boolean;

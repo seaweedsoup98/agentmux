@@ -7,6 +7,8 @@ import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observ
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { profileKey } from './discovery.js';
+import { loginHint } from './doctor.js';
 import type {
   AgentSession,
   AgentJob,
@@ -191,20 +193,21 @@ export class JobRuntime {
       }, 250);
       cancelMonitor?.unref();
 
-      const initial = (await this.store.load()).jobs[jobId];
+      const initial = (await this.readBeforeLaunch()).jobs[jobId];
+      if (!initial || initial.status !== 'running') return;
       let probe = await this.preflight(prepared, Boolean(initial?.refreshAuth), jobId);
       const attempts: NonNullable<AgentJob['preflightAttempts']> = [{ provider: prepared.provider, code: probe.failure?.code }];
 
       // Automatic fallback is intentionally restricted to a never-launched
       // first turn, an explicit allowlist, and a confirmed subscription login.
-      if (probe.failure && firstRun && !prepared.nativeSessionId &&
+      if (probe.failure && firstRun && !initial.recoveryOf && !prepared.nativeSessionId &&
           prepared.fallbackPolicy === 'auto' && !prepared.model && !prepared.effort) {
         for (const candidate of [...new Set(prepared.fallbackProviders ?? [])]) {
           if (candidate === prepared.provider) continue;
           const alternate = { ...prepared, provider: candidate };
           const other = await this.preflight(alternate,false,jobId);
           attempts.push({ provider: candidate, code: other.failure?.code });
-          if (!other.failure && other.authMethod === 'subscription') {
+          if (!other.failure && other.authMethod === 'subscription' && automaticSubscriptionSafe(candidate)) {
             const oldProvider = prepared.provider;
             prepared = alternate;
             probe = other;
@@ -255,6 +258,8 @@ export class JobRuntime {
         checkpoint = { ...checkpoint, launchAttempted:true, updatedAt:new Date().toISOString() };
         job.checkpoint = checkpoint;
         agent.model = probe.model;
+        agent.executionProfile = profileKey(agent.provider);
+        job.executionProfile = agent.executionProfile;
         return true;
       });
       if (!canLaunch) {
@@ -326,7 +331,7 @@ export class JobRuntime {
           agent.nativeSessionId = checkpoint.nativeSessionId;
         }
         if (failure && !canceled) {
-          finishFailedJob(state,agent,job,failure,prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+          finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
           rememberFailure(state,agent.provider,agent.model,failure);
           return;
         }
@@ -356,8 +361,11 @@ export class JobRuntime {
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
     executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
   }> {
-    const existing = activeBlock(await this.store.load(),agent.provider,agent.model);
+    const existing = activeBlock(await this.readBeforeLaunch(),agent.provider,agent.model);
     const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
+    if (agent.nativeSessionId && agent.executionProfile && agent.executionProfile !== profileKey(agent.provider)) {
+      return {failure:makeFailure('SESSION_NOT_FOUND','preflight','runtime','Execution profile changed; inspect old session and explicitly start a new native session')};
+    }
     if (existing && !authOverride) return {failure:blockAsPreflight(existing)};
     const deadline = Date.now() + 30_000;
     let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth});
@@ -365,7 +373,7 @@ export class JobRuntime {
     for (let i=0; probe.failure?.retryable && i<2; i++) {
       const sleep = Math.max(1000 * 2**i, probe.failure.retryAt ? Date.parse(probe.failure.retryAt)-Date.now() : 0);
       if (Date.now()+sleep+9000 > deadline) break;
-      const live = (await this.store.load()).jobs[jobId];
+      const live = (await this.readBeforeLaunch()).jobs[jobId];
       if (!live || live.cancelRequestedAt || live.status !== 'running') break;
       await delay(sleep);
       probe = await this.registry.preflight(agent.provider,{refresh:true});
@@ -379,9 +387,20 @@ export class JobRuntime {
       const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});
       return {failure:diagnosed.code === 'PROVIDER_FAILED' ? makeFailure('MODEL_UNAVAILABLE','preflight','probe',message) : diagnosed};
     }
-    const block = activeBlock(await this.store.load(),agent.provider,model);
-    if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code))) return {failure:blockAsPreflight(block)};
+    const block = activeBlock(await this.readBeforeLaunch(),agent.provider,model);
+    if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code) && (probe.health.auth === 'ready' || agent.provider === 'antigravity'))) return {failure:blockAsPreflight(block)};
     return { executable:probe.health.executable,model,authMethod:probe.health.authMethod };
+  }
+
+  /** Only retry state reads before launch, never a model turn. */
+  private async readBeforeLaunch(): Promise<AgentmuxState> {
+    for (let attempt=0;;attempt++) {
+      try { return await this.store.load(); }
+      catch (error) {
+        if (attempt >= 2) throw error;
+        await delay(25 * (attempt+1));
+      }
+    }
   }
 
   private invalidateAfterFailure(provider: ProviderName, failure: ProviderFailure) {
@@ -401,7 +420,7 @@ export class JobRuntime {
         appendEvent(state,{type:'job.canceled',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,detail:{reason:job.error}});
         return;
       }
-      finishFailedJob(state,agent,job,failure,prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+      finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
       // Do not extend a cooldown merely by encountering the same cached block.
       if (!activeBlock(state,agent.provider,agent.model)) rememberFailure(state,agent.provider,agent.model,failure);
     });
@@ -471,6 +490,7 @@ function finishFailedJob(
   job.status = isBlockedFailure(failure) ? 'blocked' : 'failed';
   job.failure=failure; job.error=failure.message; job.finishedAt=now;
   job.checkpoint=checkpoint; job.recoveryPrompt=recoveryPrompt(prompt);
+  if (failure.code === 'PROTOCOL_MISMATCH' && checkpoint.launchAttempted) agent.recoveryRequired=true;
   job.response ??= checkpoint.partialResponse;
   job.request=undefined; job.waitingFor=undefined; job.waitUntil=undefined;
   if (agent.fallbackPolicy !== 'strict' && alternatives.length) job.alternatives=alternatives;
@@ -479,11 +499,24 @@ function finishFailedJob(
   appendEvent(state,{type:job.status==='blocked'?'job.blocked':'job.failed',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:job.id,detail:{code:failure.code,error:failure.message}});
   for (const queued of Object.values(state.jobs)) {
     if (queued.agentId !== agent.id || queued.status !== 'queued') continue;
-    queued.status='blocked'; queued.finishedAt=now;
+    queued.status='blocked'; queued.finishedAt=now; queued.blockedByJobId=job.id;
     queued.failure=makeFailure('DEPENDENCY_BLOCKED','preflight','runtime','Earlier turn blocked: '+job.id);
     queued.error=queued.failure.message;
     if (queued.request) queued.recoveryPrompt=recoveryPrompt(queued.request.prompt);
     queued.request=undefined;
     appendEvent(state,{type:'job.blocked',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:queued.id,detail:{code:'DEPENDENCY_BLOCKED',blockedBy:job.id}});
   }
+}
+
+function withProviderAction(provider: ProviderName, failure: ProviderFailure): ProviderFailure {
+  return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
+    ? {...failure,action:loginHint(provider)+'; then use recover with refresh_auth=true.'} : failure;
+}
+function automaticSubscriptionSafe(provider: ProviderName): boolean {
+  const forbidden = provider === 'codex'
+    ? ['OPENAI_API_KEY','OPENAI_BASE_URL','AZURE_OPENAI_API_KEY','CODEX_API_KEY']
+    : provider === 'claude'
+      ? ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY']
+      : ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GENAI_USE_VERTEXAI'];
+  return !forbidden.some(key=>Boolean(process.env[key]));
 }
