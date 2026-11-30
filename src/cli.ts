@@ -291,7 +291,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'Antigravity: ' + antigravityPath,
         '  agy plugin install ' + JSON.stringify(antigravityPath),
         '',
-        'Plugin MCP bundles launch: npx -y "@jiho.ko/agentmux@latest"',
+        'Plugin MCP bundles use their exact package version. For local candidates, use setup instead of marketplace installation.',
         '',
       ].join('\n'),
     );

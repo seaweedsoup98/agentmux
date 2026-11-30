@@ -1,13 +1,14 @@
 import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { runCommand } from './command.js';
 import { installPersonalAssets, updatePersonalFile } from './personal-assets.js';
-import { ensureCodexForwarding } from './setup-codex.js';
+import { ensureCodexForwarding,updateExistingCodexLaunch } from './setup-codex.js';
+import { discoverExecutable } from './discovery.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
 export interface RuntimeSpec {
@@ -80,6 +81,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
         runtime,
         Boolean(options.dryRun),
         homeDir,
+        health.executable,
       );
       actions.push(action);
     } catch (error) {
@@ -105,32 +107,31 @@ export async function resolveRuntimeSpec(): Promise<RuntimeSpec> {
   const entry = join(packageRoot, 'dist', 'index.js');
   const packageJson = JSON.parse(
     await readFile(join(packageRoot, 'package.json'), 'utf8'),
-  ) as { name?: string };
-  const publishedSpec = (packageJson.name ?? "@jiho.ko/agentmux") + '@latest';
+  ) as { name?: string; version?: string };
+  if(!packageJson.version||!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(packageJson.version))throw new Error('Invalid AgentMux package version');
+  const publishedSpec = (packageJson.name ?? '@jiho.ko/agentmux') + '@' + packageJson.version;
   const npxLike = /[\\/]_npx[\\/]/i.test(packageRoot);
 
   if (npxLike) {
-    return {
-      command: process.platform === 'win32' ? 'npx.cmd' : 'npx',
-      args: ['-y', publishedSpec],
-      source: 'npx',
-    };
+    if(process.platform==='win32'){
+      // Native MCP clients may not launch .cmd shims consistently. Prefer
+      // the stable npm JavaScript entry, never an ephemeral npx package path.
+      const npmEntry=process.env.npm_execpath;
+      const candidates=[
+        ...(npmEntry&&isAbsolute(npmEntry)?[join(dirname(npmEntry),'npx-cli.js')]:[]),
+        join(dirname(process.execPath),'node_modules','npm','bin','npx-cli.js'),
+      ];
+      for(const candidate of candidates){
+        if(/[\\/]_npx[\\/]/i.test(candidate))continue;
+        try{await access(candidate);return {command:process.execPath,args:[candidate,'-y',publishedSpec],source:'npx'};}
+        catch{/* try the next native npm installation path */}
+      }
+      throw new Error('Cannot resolve a stable Windows npx entry. Install AgentMux globally with npm install -g '+publishedSpec+' and run agentmux setup');
+    }
+    return {command:'npx',args:['-y',publishedSpec],source:'npx'};
   }
-
-  try {
-    await access(entry);
-    return {
-      command: process.execPath,
-      args: [entry],
-      source: 'local',
-    };
-  } catch {
-    return {
-      command: process.platform === 'win32' ? 'npx.cmd' : 'npx',
-      args: ['-y', publishedSpec],
-      source: 'npx',
-    };
-  }
+  try{await access(entry);return {command:process.execPath,args:[entry],source:'local'};}
+  catch{throw new Error('Local AgentMux build missing. Run npm run build instead of silently registering a published version.');}
 }
 
 export function parseHostList(raw: string): ProviderName[] {
@@ -181,7 +182,10 @@ export async function configureHost(
   runtime: RuntimeSpec,
   dryRun: boolean,
   homeDir: string,
+  executable?:string,
 ): Promise<SetupAction> {
+  const native=executable??(await discoverExecutable(host)).executable;
+  if(!native)throw new Error('Native provider executable unavailable: '+host);
   if (host === 'codex') {
     const rendered = ['codex', 'mcp', 'add', 'agentmux', '--', runtime.command, ...runtime.args];
     if (dryRun) {
@@ -193,12 +197,11 @@ export async function configureHost(
       };
     }
 
-    await upsertCliMcp(
-      'codex',
-      ['mcp', 'add', 'agentmux', '--', runtime.command, ...runtime.args],
-      ['mcp', 'remove', 'agentmux'],
-      'codex mcp add',
-    );
+    const updated=await updateExistingCodexLaunch(homeDir,runtime.command,runtime.args);
+    if(!updated){
+      const result=await runCommand(native,['mcp','add','agentmux','--',runtime.command,...runtime.args],{timeoutMs:15000});
+      assertSuccess(result,'codex mcp add (existing ambiguous registrations must be edited explicitly)');
+    }
     await installPersonalAssets(host,homeDir);
     const forwarding=await ensureCodexForwarding(homeDir);
     return {
@@ -231,7 +234,7 @@ export async function configureHost(
     }
 
     await upsertCliMcp(
-      'claude',
+      native,
       [
         'mcp',
         'add',
@@ -287,8 +290,10 @@ async function mergeJsonMcpConfig(
   server: { command: string; args: string[] },
 ): Promise<void> {
   let value: Record<string, unknown> = {};
+  let before:string|undefined;
   try {
-    const raw = (await readFile(path, 'utf8')).replace(/^\uFEFF/, '');
+    before=await readFile(path,'utf8');
+    const raw = before.replace(/^\uFEFF/, '');
     if (raw.trim()) {
       const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -324,7 +329,7 @@ async function mergeJsonMcpConfig(
   // remote transport fields when explicitly installing this local server.
   const { url:_url,httpUrl:_httpUrl,serverUrl:_serverUrl,headers:_headers,type:_type,...preserved }=metadata;
   value.mcpServers = {...existing,agentmux:{...preserved,...server}};
-  await updatePersonalFile(path,JSON.stringify(value,null,2)+'\n');
+  await updatePersonalFile(path,JSON.stringify(value,null,2)+'\n',{before});
 }
 
 export async function removeAntigravityMcpEntry(

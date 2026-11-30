@@ -7,6 +7,7 @@ export interface ProviderModel {
   id: string;
   displayName: string;
   isDefault?: boolean;
+}
 
 export interface ProviderModelCatalog {
   provider: ProviderName;

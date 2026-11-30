@@ -27,7 +27,7 @@ export class ProviderRegistry {
 
   knownAlternatives(state: AgentmuxState, excluded: ProviderName): ProviderName[] {
     return PROVIDERS.filter(p => p !== excluded && this.cache.get(p)?.health.auth === 'ready' && this.cache.get(p)?.health.authMethod === 'subscription' && this.cache.get(p)?.health.available === true &&
-      this.cache.get(p)!.expires > Date.now() && !activeBlock(state,p));
+      this.cache.get(p)!.expires > Date.now() && !activeBlock(state,p,state.providerDefaults?.[p]));
   }
 
   async inspect(provider: ProviderName, options: ProviderHealthOptions = {}): Promise<ProviderHealth> {

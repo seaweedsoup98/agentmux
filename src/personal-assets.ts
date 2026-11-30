@@ -4,10 +4,11 @@ import { randomUUID } from 'node:crypto';
 import type { ProviderName } from './types.js';
 
 /** Only AgentMux-owned filenames are refreshed; preserve previous contents. */
-export async function updatePersonalFile(path:string,contents:string):Promise<void>{
+export async function updatePersonalFile(path:string,contents:string,expected?:{before?:string}):Promise<void>{
   let before:string|undefined;
   try{before=await readFile(path,'utf8');}
   catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  if(expected&&before!==expected.before)throw new Error('Configuration changed during setup: '+path);
   if(before===contents)return;
   await mkdir(dirname(path),{recursive:true});
   const suffix=randomUUID();

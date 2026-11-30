@@ -81,11 +81,13 @@ export async function installNativePlugins(
       // after a successful fresh listing confirms there is no such plugin.
       // Never remove or disable a plugin based on ambiguous output.
       try{
-        if(options.dryRun||host==='codex')throw new Error('Use setup for direct MCP after disabling any old AgentMux plugin');
+        if(options.dryRun)throw new Error('Use setup for direct MCP after disabling any old AgentMux plugin');
         const listing=await runCommand(provider.executable??provider.command,['plugin','list'],{timeoutMs:10000});
         if(listing.exitCode!==0||listing.error||listing.timedOut||/\bagentmux\b/i.test(listing.stdout+'\n'+listing.stderr))
           throw new Error('Plugin state could not be confirmed absent; disable/remove only the old AgentMux plugin, then run setup');
-        const direct=await configureHost(host,await resolveRuntimeSpec(),false,homeDir);
+        const current=(await doctorHosts([provider],homeDir))[0];
+        if(current?.pluginConfigured)throw new Error('AgentMux plugin remains configured; avoid duplicate registration');
+        const direct=await configureHost(host,await resolveRuntimeSpec(),false,homeDir,provider.executable);
         actions.push({host,status:'installed',method:'direct',commands:[],directMcpRemoved:false,
           detail:'Native plugin failed; direct MCP and personal assets configured. '+direct.detail+' | '+original});
       }catch(fallbackError){
@@ -345,7 +347,7 @@ async function installOne(
       commands,
       detail: pluginConfigured
         ? 'Plugin is already installed; only requested migration actions would run.'
-        : 'Native plugin would be installed. Claude/AGY may fall back to direct MCP if a failed installation leaves no plugin.',
+        : 'Native plugin would be installed. Direct MCP fallback is possible if a failed installation leaves no plugin.',
       directMcpRemoved: options.replaceMcp && directMcpConfigured,
     };
   }

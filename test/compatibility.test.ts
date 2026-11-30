@@ -48,3 +48,10 @@ test('Claude quota telemetry leaves absent utilization unknown', () => {
   assert.equal(o.usage?.windows[0].status, 'rejected');
   assert.equal(o.usage?.windows[0].usedPercent, undefined);
 });
+
+
+test('Claude native nested-session restriction is actionable rather than bypassed',()=>{
+  const failure=classifyFailure({provider:'claude',stderr:'Claude Code cannot be launched inside another Claude Code session.'});
+  assert.equal(failure.code,'MCP_UNAVAILABLE');
+  assert.equal(failure.safeToRetry,false);
+});

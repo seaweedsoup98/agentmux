@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp,mkdir,readFile,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,delimiter,dirname } from 'node:path';
-import { addCodexForwarding,FORWARDED_ENV } from '../src/setup-codex.js';
+import { addCodexForwarding,replaceCodexLaunch,FORWARDED_ENV } from '../src/setup-codex.js';
 import { runSetup } from '../src/setup.js';
 import { installNativePlugins } from '../src/plugin-install.js';
 import { writeFakeCommand } from './helpers.js';
@@ -74,4 +74,18 @@ test('direct setup supports Claude without login and installs its personal orche
     process.env.PATH=previous;if(previousConfig===undefined)delete process.env.CLAUDE_CONFIG_DIR;else process.env.CLAUDE_CONFIG_DIR=previousConfig;
     await rm(root,{recursive:true,force:true}).catch(()=>undefined);
   }
+});
+
+
+test('Codex direct upgrade preserves per-tool approvals and unrelated entries',()=>{
+  const old='model = "custom"\n[mcp_servers.agentmux]\ncommand = "old"\nargs = [\n "old.js",\n]\nenv_vars = ["PATH"]\n[mcp_servers.agentmux.tools.spawn]\napproval_mode = "approve"\n[mcp_servers.other]\ncommand = "other"\n';
+  const updated=replaceCodexLaunch(old,'C:\\Program Files\\nodejs\\node.exe',['C:\\AgentMux\\dist\\index.js'])!;
+  assert.ok(updated);
+  assert.match(updated,/approval_mode = "approve"/);
+  assert.match(updated,/command = "other"/);
+  assert.match(updated,/model = "custom"/);
+  assert.ok(updated.includes(JSON.stringify('C:\\AgentMux\\dist\\index.js')));
+  assert.ok(!updated.includes('old.js'));
+  assert.equal(replaceCodexLaunch(updated,'C:\\Program Files\\nodejs\\node.exe',['C:\\AgentMux\\dist\\index.js']),updated);
+  assert.equal(replaceCodexLaunch('[mcp_servers.agentmux]\nurl="https://example.invalid"\n','node',['x']),undefined);
 });
