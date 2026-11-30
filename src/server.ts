@@ -25,7 +25,7 @@ export function buildServer(manager: AgentManager): McpServer {
     { name: 'agentmux', version },
     {
       instructions:
-        'The current coding agent is the control tower. Use spawn or spawn_many then wait for ordinary delegation; no manual team creation is needed for an independent batch. ' +
+        'The current coding agent is the control tower. When a user names Codex, Claude Code, AGY or Antigravity as a subagent, reviewer or worker, use AgentMux spawn or spawn_many and wait, not a native same-provider subagent or an improvised shell command. No manual team setup is needed. ' +
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
         'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +

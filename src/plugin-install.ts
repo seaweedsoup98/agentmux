@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { runCommand, type CommandResult } from './command.js';
-import { removeAntigravityMcpEntry } from './setup.js';
+import { configureHost, resolveRuntimeSpec, removeAntigravityMcpEntry } from './setup.js';
 import type { ProviderName } from './types.js';
 
 const MARKETPLACE_REPO = 'seaweedsoup98/agentmux';
@@ -25,6 +25,7 @@ export interface PluginInstallAction {
   commands: string[];
   detail?: string;
   directMcpRemoved?: boolean;
+  method?: 'plugin' | 'direct';
 }
 
 export interface PluginInstallResult {
@@ -75,12 +76,21 @@ export async function installNativePlugins(
       );
       actions.push(action);
     } catch (error) {
-      actions.push({
-        host,
-        status: 'failed',
-        commands: [],
-        detail: error instanceof Error ? error.message : String(error),
-      });
+      const original=error instanceof Error?error.message:String(error);
+      // A failed install may still have left a plugin behind. Only fall back
+      // after a successful fresh listing confirms there is no such plugin.
+      // Never remove or disable a plugin based on ambiguous output.
+      try{
+        if(options.dryRun||host==='codex')throw new Error('Use setup for direct MCP after disabling any old AgentMux plugin');
+        const listing=await runCommand(provider.executable??provider.command,['plugin','list'],{timeoutMs:10000});
+        if(listing.exitCode!==0||listing.error||listing.timedOut||/\bagentmux\b/i.test(listing.stdout+'\n'+listing.stderr))
+          throw new Error('Plugin state could not be confirmed absent; disable/remove only the old AgentMux plugin, then run setup');
+        const direct=await configureHost(host,await resolveRuntimeSpec(),false,homeDir);
+        actions.push({host,status:'installed',method:'direct',commands:[],directMcpRemoved:false,
+          detail:'Native plugin failed; direct MCP and personal assets configured. '+direct.detail+' | '+original});
+      }catch(fallbackError){
+        actions.push({host,status:'failed',commands:[],detail:original+' | '+(fallbackError instanceof Error?fallbackError.message:String(fallbackError))});
+      }
     }
   }
 
@@ -335,7 +345,7 @@ async function installOne(
       commands,
       detail: pluginConfigured
         ? 'Plugin is already installed; only requested migration actions would run.'
-        : 'Native plugin would be installed.',
+        : 'Native plugin would be installed. Claude/AGY may fall back to direct MCP if a failed installation leaves no plugin.',
       directMcpRemoved: options.replaceMcp && directMcpConfigured,
     };
   }

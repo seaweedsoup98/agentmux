@@ -6,6 +6,8 @@ import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { runCommand } from './command.js';
+import { installPersonalAssets, updatePersonalFile } from './personal-assets.js';
+import { ensureCodexForwarding } from './setup-codex.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
 export interface RuntimeSpec {
@@ -174,7 +176,7 @@ async function selectHosts(
   return selected;
 }
 
-async function configureHost(
+export async function configureHost(
   host: ProviderName,
   runtime: RuntimeSpec,
   dryRun: boolean,
@@ -187,7 +189,7 @@ async function configureHost(
         host,
         status: 'planned',
         method: 'cli',
-        detail: renderCommand(rendered),
+        detail: renderCommand(rendered)+' | install personal AgentMux skill; preserve native permission settings',
       };
     }
 
@@ -197,11 +199,13 @@ async function configureHost(
       ['mcp', 'remove', 'agentmux'],
       'codex mcp add',
     );
+    await installPersonalAssets(host,homeDir);
+    const forwarding=await ensureCodexForwarding(homeDir);
     return {
       host,
       status: 'configured',
       method: 'cli',
-      detail: renderCommand(rendered),
+      detail: renderCommand(rendered)+' | '+forwarding,
     };
   }
 
@@ -222,7 +226,7 @@ async function configureHost(
         host,
         status: 'planned',
         method: 'cli',
-        detail: renderCommand(rendered),
+        detail: renderCommand(rendered)+' | install personal AgentMux skill; preserve native permission settings',
       };
     }
 
@@ -241,6 +245,7 @@ async function configureHost(
       ['mcp', 'remove', 'agentmux', '--scope', 'user'],
       'claude mcp add',
     );
+    await installPersonalAssets(host,homeDir);
     return {
       host,
       status: 'configured',
@@ -263,11 +268,12 @@ async function configureHost(
       detail:
         configPath +
         ' -> mcpServers.agentmux = ' +
-        JSON.stringify(server),
+        JSON.stringify(server)+' | install personal AgentMux skill and read-only agent',
     };
   }
 
   await mergeJsonMcpConfig(configPath, server);
+  await installPersonalAssets(host,homeDir);
   return {
     host,
     status: 'configured',
@@ -312,19 +318,13 @@ async function mergeJsonMcpConfig(
 
   const existing = (value.mcpServers as Record<string, unknown> | undefined) ?? {};
 
-  value.mcpServers = {
-    ...existing,
-    agentmux: server,
-  };
-
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = path + '.' + process.pid + '.tmp';
-  try {
-    await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', 'utf8');
-    await replaceFile(temporary, path);
-  } finally {
-    await rm(temporary, { force: true }).catch(() => undefined);
-  }
+  const old = existing.agentmux;
+  const metadata = old && typeof old==='object' && !Array.isArray(old) ? old as Record<string,unknown> : {};
+  // Keep native tool restrictions and environment configuration, but replace
+  // remote transport fields when explicitly installing this local server.
+  const { url:_url,httpUrl:_httpUrl,serverUrl:_serverUrl,headers:_headers,type:_type,...preserved }=metadata;
+  value.mcpServers = {...existing,agentmux:{...preserved,...server}};
+  await updatePersonalFile(path,JSON.stringify(value,null,2)+'\n');
 }
 
 export async function removeAntigravityMcpEntry(

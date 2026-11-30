@@ -1,11 +1,11 @@
 ---
 name: orchestrate
-description: Delegate to any installed coding agent from the current native control tower.
+description: Use when the user asks to spawn, delegate to, discuss with, or get independent review from Codex, Claude Code, AGY (Antigravity), or another coding agent, including requests that omit the AgentMux name.
 ---
 
 # agentmux orchestration
 
-Use only when delegation adds value. Keep the current agent in charge of decisions and synthesis.
+Use AgentMux MCP for explicitly named coding-agent subagents, including same-provider requests, unless the user explicitly asks for the host's own built-in subagent. Do not substitute an ordinary built-in agent or launch an improvised shell process. Keep the current agent in charge of decisions and synthesis.
 
 - Ordinary tasks: call `spawn` (one) or `spawn_many` (independent parallel work), then `wait` on the returned job IDs. A batch creates its team automatically; no team setup or separate result call is required.
 - Specify `read-only` for review/research, `workspace-write` only for requested edits. Keep `workspace=auto`. Managed workers inherit the parent's cwd, team, and access ceiling.
