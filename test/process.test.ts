@@ -65,7 +65,8 @@ test('Windows cancellation terminates the command shim and its descendants', {
     for (const pid of pids) {
       try { process.kill(pid); } catch { /* Already terminated. */ }
     }
-    await rm(root, { recursive: true, force: true });
+    // Windows can retain the fixture directory briefly after process exit.
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
