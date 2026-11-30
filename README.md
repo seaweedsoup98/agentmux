@@ -89,13 +89,7 @@ If a request matches multiple installed models, agentmux returns the candidates 
 
 ### Optional persistent worker defaults
 
-```bash
-agentmux models codex
-agentmux model-default codex <native-model-id>
-agentmux model-default
-```
-
-The same setting works for Claude and Antigravity. Set a verified native ID once when the native default is stale; use `--clear` to restore native defaults. Explicit model requests override the setting. Existing sessions retain their recorded model. The setting is scoped to the shared AgentMux state, not the interactive host's model configuration. A native catalog entry does not guarantee inference entitlement. Failed launched turns are not silently replayed using another model.
+If a native default is stale, ask your control tower to inspect the available models and remember a verified worker model once. It uses the MCP `models` tool with `default_model` only on explicit user request (null restores the native default). The same setting works for Codex, Claude and Antigravity. Explicit requests override it; existing sessions retain their recorded model. Native catalogs do not guarantee inference entitlement.
 
 ## Supported providers
 
@@ -129,8 +123,9 @@ The MCP server exposes a provider-neutral session API:
 
 - `spawn` / `spawn_many` — create one or many agent sessions and start their jobs asynchronously
 - `send` — continue the same provider-native conversation
-- `whoami` — identify a managed child agent from inherited runtime context
-- `message_send`, `inbox`, `message_ack` — persisted, attributed agent-to-agent messaging
+- `whoami` — identify the current managed worker or independent MCP mailbox
+- `session_register` — optionally name an independently opened host for messaging
+- `message_send`, `inbox`, `message_ack` — attributed worker/host messaging, bounded inbox waiting, and explicit receipts
 - `delegate`, `delegation_list`, `delegation_accept`, `delegation_complete`, `delegation_cancel` — explicit tracked work handoff
 - `events` / `events_wait` — durable, ordered orchestration history shared across MCP hosts
 - `status` — inspect an agent and its latest job
@@ -296,11 +291,10 @@ The first call after login/install can retry only if launch was confirmed not to
 ```sh
 agentmux doctor --json
 agentmux doctor --usage
-agentmux status --json
 agentmux broker stop
 ```
 
-The last command refuses to stop a busy broker. If CLI installation, PATH or environment configuration changed, finish/cancel active work, close old native hosts, stop the idle broker, and reopen a host from the updated shell. No credentials or arbitrary environment variables are transferred from host to broker. Explicit absolute executable overrides: `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`. The status command reads persisted state; it does not certify that an orphaned native process has terminated. Quota observations are profile-scoped and may be stale if the native account changes within a profile.
+The last command refuses to stop a busy broker. If CLI installation, PATH or environment configuration changed, finish/cancel active work, close old native hosts, stop the idle broker, and reopen a host from the updated shell. No credentials or arbitrary environment variables are transferred from host to broker. Explicit absolute executable overrides: `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`. Quota observations are profile-scoped and may be stale if the native account changes within a profile.
 
 Optional Claude statusline integration: pipe the original native statusline JSON to `agentmux usage capture-claude` from your existing statusline script. It stores only supported rate-limit fields; it does not read authentication files or overwrite the statusline configuration. If no events/feed are available, Claude's usage remains unknown. 
 
@@ -392,7 +386,7 @@ message_send(
 )
 ```
 
-Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox. `wake=true` queues the next turn in the recipient's native session even when it is busy. Receipt is not inferred from queueing or execution: acknowledge messages with `message_ack` or `inbox(mark_read=true)`.
+Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox. For a managed worker only, `wake=true` queues the next turn even when busy. Independent external hosts use inbox delivery without a new turn. Receipt is not inferred from queueing or execution: acknowledge messages with `message_ack` or `inbox(mark_read=true)`.
 
 A wake job is owned by the detached broker, so it can outlive the MCP host that launched it. Call `wait` when the current turn depends on the result; otherwise the delegated work may continue independently and can be observed later through job status or the durable event stream.
 
@@ -439,22 +433,26 @@ Provider adapters normalize only useful structured progress:
 
 These become `provider.progress`, `provider.tool_started`, and `provider.tool_completed` events. Exact duplicates within one second are coalesced, and the durable event journal is bounded rather than growing indefinitely.
 
-## Live activity and native sessions
+## Completion and communication inside the native harness
 
-The ordinary control tower should report the agent/job ID on delegation, observed tool activity and partial public output while waiting, then the actual terminal result. `wait` returns current progress on timeout and emits standard MCP progress notifications when the host supplies a progress token. Hosts that do not display these notifications can use 5–10 second waits and report their results. No guessed percentage or hidden reasoning is streamed.
+There is no separate AgentMux user-facing monitor or session UI. Ordinary delegation uses MCP `spawn` / `spawn_many` and `wait`. The control tower receives observed tool activity and partial public output while waiting, then the actual terminal result. Progress notifications require a client progress token. For hosts that do not render those notifications, use short waits and report the returned snapshots.
 
-For a direct, host-independent view in your existing terminal:
+Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID and a bounded result/error preview. It is not a new task and never wakes an agent. Full results remain in `result`; acknowledgement is explicit. If the control tower finishes its turn before the worker, the receipt is still stored for the next inbox call.
 
-```bash
-agentmux status
-agentmux watch
-agentmux watch <agent-id-or-job-id>
-agentmux session <agent-id-or-job-id>
-```
+### Independently opened native hosts
 
-Watch reads the same durable state without starting a broker, model or separate window. Ctrl+C stops only the monitor. A single job watch exits at its terminal state. Session prints the native ID, workspace and (if idle and known) native resume command. To inspect an existing native conversation, follow that command after all work ends; it is an interactive native session, not a read-only attachment. Do not concurrently resume it through AgentMux. Native picker/GUI visibility depends on provider/version; AgentMux does not inject external workers into proprietary subagent panels.
+Open two independent native host processes with the same AgentMux state, for example Codex and AGY. In each host, ask naturally:
 
-On Windows, AgentMux-owned provider/probe/git subprocesses request hidden windows and use redirected stdio; the recommended direct Node registration avoids npm command shims in the host launch path. A native CLI may still create its own windows or an interactive authentication UI. Diagnose actual popup owners rather than suppressing native approval or login.
+- Codex: "Register this session as optimizer for communication with other agents."
+- AGY: "Register this session as reviewer and wait for a message."
+- Codex: "Send reviewer a message asking it to check my formulation."
+- AGY: "Send the counterexample to optimizer."
+
+The harness uses `session_register(name,provider)`, existing `list`, `message_send(to_agent_id,message)` (ID or unique session name) and `inbox(wait_ms,mark_read)`. Registration binds an address to the current MCP connection, not a provider's native conversation ID. A shared MCP connection serving multiple native chats cannot distinguish those chats. Use separate native host processes, verify distinct mailbox IDs, and use explicit session_id to reconnect a mailbox after its previous owner exits. The process-presence hint is not proof of an active model.
+
+An independent host can wait in its MCP inbox for up to 60 seconds per call; a user-authorized bounded receive loop can repeat that wait. Messages remain unread until acknowledged. A disconnected or idle host receives durable mailbox messages on its next MCP request. Standard MCP cannot promise an unsolicited new model turn in every native UI. `wake=true` is available only for managed workers; for independently launched hosts it stores the message and reports that no wake was launched. No native-session takeover, simulated keyboard input, provider-specific private API, background model polling, or automatic reply loop is used.
+
+The MCP `status` / `result` tools retain provider-native IDs, workspace and activity. Use the native provider to inspect a completed conversation if supported; do not resume the same active session from two places. On Windows, AgentMux-owned provider/probe/git subprocesses request hidden windows. Actual native login and approval UI remain under provider control.
 
 ## Workspace isolation
 

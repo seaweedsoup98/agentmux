@@ -89,13 +89,7 @@ gemini-3.8-flash-high
 
 ### Worker 기본 모델 (선택 사항)
 
-```bash
-agentmux models codex
-agentmux model-default codex <native-model-id>
-agentmux model-default
-```
-
-Claude와 Antigravity에도 동일하게 적용됩니다. native 기본 모델이 유효하지 않으면 확인한 모델 ID를 한 번 설정합니다. `--clear`로 native 기본값으로 복귀합니다. 개별 모델 지정과 이미 시작한 session의 기록된 모델이 우선합니다. AgentMux 공유 state에 저장되며 대화형 host 자체의 모델 설정과 별개입니다. catalog 노출만으로 추론 가능성을 보장하지 않으며 실패한 실행을 다른 모델로 자동 재실행하지 않습니다.
+native 기본 모델이 유효하지 않다면 평소 사용하는 host에게 지원 모델을 확인하고 해당 모델을 기본값으로 저장하라고 요청합니다. 사용자 요청에 따라 MCP `models`의 `default_model`을 설정합니다(null은 native 기본값). 세 provider에 공통으로 적용되며 개별 모델 지정과 기존 session의 모델이 우선합니다. 모델 catalog 자체가 실제 추론 권한을 보장하지는 않습니다.
 
 ## 지원 provider
 
@@ -129,8 +123,9 @@ MCP server는 provider-neutral session API를 제공합니다.
 
 - `spawn` / `spawn_many` — 하나 이상의 agent session을 만들고 job을 비동기로 시작
 - `send` — 같은 provider-native conversation을 이어서 실행
-- `whoami` — inherited runtime context를 이용해 현재 managed child agent의 identity 확인
-- `message_send`, `inbox`, `message_ack` — 저장되고 발신자가 기록되는 agent-to-agent messaging
+- `whoami` — managed worker 또는 독립 MCP mailbox identity 확인
+- `session_register` — 직접 연 host를 이름으로 연결(필요한 경우만)
+- `message_send`, `inbox`, `message_ack` — worker 및 독립 host 간 메시지 저장·수신 대기·확인
 - `delegate`, `delegation_list`, `delegation_accept`, `delegation_complete`, `delegation_cancel` — 명시적인 작업 위임과 소유권 추적
 - `events` / `events_wait` — MCP host 간 공유되는 durable ordered orchestration history
 - `status` — agent와 최신 job 상태 확인
@@ -298,11 +293,10 @@ AgentMux는 CLI를 임의로 설치하거나 로그인하지 않으며, OAuth �
 ```sh
 agentmux doctor --json
 agentmux doctor --usage
-agentmux status --json
 agentmux broker stop
 ```
 
-CLI 설치나 PATH 변경 후 기존 broker와 shell 환경이 다를 수 있습니다. 활성 작업을 먼저 완료하거나 취소하고, 이전 host를 닫은 뒤 idle broker를 종료하고 새 shell에서 host를 다시 실행합니다. broker stop은 pending 작업이 있으면 거부합니다. 절대경로 override는 AGENTMUX_CODEX_PATH, AGENTMUX_CLAUDE_PATH, AGENTMUX_AGY_PATH를 사용합니다. status는 저장 상태 조회이며 orphan process 종료를 증명하지 않습니다.
+CLI 설치나 PATH 변경 후 기존 broker와 shell 환경이 다를 수 있습니다. 활성 작업을 먼저 완료하거나 취소하고, 이전 host를 닫은 뒤 idle broker를 종료하고 새 shell에서 host를 다시 실행합니다. broker stop은 pending 작업이 있으면 거부합니다. 절대경로 override는 AGENTMUX_CODEX_PATH, AGENTMUX_CLAUDE_PATH, AGENTMUX_AGY_PATH를 사용합니다. MCP status는 저장 상태 조회이며 orphan process 종료를 증명하지 않습니다.
 
 Claude statusline의 native JSON을 기존 script에서 `agentmux usage capture-claude`에 전달할 수 있습니다. 지원되는 rate-limit 항목만 기록하며 기존 설정을 변경하거나 인증 파일을 읽지 않습니다. 관측값이 없으면 unknown으로 유지합니다.
 
@@ -396,7 +390,7 @@ message_send(
 )
 ```
 
-message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. `wake=true`면 busy 상태여도 다음 turn을 FIFO 대기열에 등록합니다. 등록이나 실행 시작은 읽음 확인과 다릅니다. `message_ack` 또는 `inbox(mark_read=true)`로 확인합니다.
+message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. managed worker의 `wake=true`만 다음 turn을 FIFO 대기열에 등록합니다. 독립 host에는 inbox로 전달합니다. 등록이나 실행 시작은 읽음 확인과 다릅니다. `message_ack` 또는 `inbox(mark_read=true)`로 확인합니다.
 
 wake job은 detached broker가 소유하므로 이를 시작한 MCP host보다 오래 실행될 수 있습니다. 현재 turn이 결과에 의존한다면 `wait`를 호출하고, 그렇지 않다면 위임된 작업을 계속 실행시킨 뒤 job status나 durable event stream으로 나중에 확인할 수 있습니다.
 
@@ -444,22 +438,26 @@ provider adapter는 필요한 structured progress만 정규화합니다.
 
 이들은 `provider.progress`, `provider.tool_started`, `provider.tool_completed` event로 저장됩니다. 1초 이내의 완전히 동일한 중복 event는 합쳐지고, durable event journal은 무한히 커지지 않도록 bounded 상태로 유지됩니다.
 
-## 실시간 진행 및 native session
+## 기존 agent UI 안에서 완료 확인 및 통신
 
-Control Tower는 위임 직후 agent/job ID를 알리고, 대기 중 관측된 도구 활동과 공개 부분 응답, 종료 후 실제 성공/실패 결과를 보여주도록 안내합니다. `wait`는 timeout에도 현재 상태를 반환하며 host가 progress token을 제공하면 표준 MCP 진행 알림을 보냅니다. 화면에서 알림을 지원하지 않는 host는 5–10초 단위 대기 결과를 알려줍니다. 추정 진행률이나 내부 추론 내용을 스트리밍하지 않습니다.
+별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`와 `wait`를 사용합니다. 실제 도구 활동, 공개 부분 응답, 최종 상태를 반환합니다. host가 progress token을 제공하면 MCP 진행 알림을 보내며, 렌더링하지 않는 host는 짧은 wait 결과를 사용자에게 알려줍니다.
 
-기존 터미널에서 독립적으로 확인하려면:
+MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. 전체 결과는 `result`에서 조회하고 수신 확인은 명시적으로 처리합니다. 요청자가 먼저 turn을 끝내도 메시지는 다음 inbox 호출까지 보존됩니다.
 
-```bash
-agentmux status
-agentmux watch
-agentmux watch <agent-id-or-job-id>
-agentmux session <agent-id-or-job-id>
-```
+### 직접 연 독립 agent끼리 소통
 
-Watch는 공유 state만 읽으며 broker나 모델, 별도 창을 새로 실행하지 않습니다. Ctrl+C는 모니터만 종료합니다. 특정 job은 terminal 상태에 도달하면 모니터도 종료합니다. Session 명령은 native ID, workspace 및 안전하게 재개를 안내할 수 있는 경우 native 명령을 출력합니다. 실제 대화 내용을 열려면 실행 종료를 확인한 후 native 명령을 사용합니다. 이는 read-only attach가 아니므로 AgentMux에서 동시에 같은 session을 재개하지 않습니다. 자체 GUI나 native picker에서 보이는지는 provider/version에 따라 다르며 외부 agent를 독점 subagent 패널에 강제로 삽입하지 않습니다.
+동일한 AgentMux state를 사용하는 별도의 native host 프로세스 두 개를 엽니다. 예:
 
-Windows의 AgentMux 소유 provider/probe/git subprocess는 숨김 창 설정 및 redirected stdio를 사용합니다. Direct Node 등록은 host launch 시 npm command shim을 피합니다. provider가 직접 생성한 창, 로그인/승인 UI까지 차단하지는 않으며 실제 팝업 발생 프로세스를 확인해야 합니다.
+- Codex: "이 세션을 optimizer라는 이름으로 등록해."
+- AGY: "이 세션을 reviewer로 등록하고 메시지를 기다려."
+- Codex: "reviewer에게 내 formulation을 검토하라고 메시지를 보내."
+- AGY: "발견한 반례를 optimizer에게 전달해."
+
+host가 `session_register(name,provider)`, 기존 `list`, `message_send(to_agent_id,message)`, `inbox(wait_ms,mark_read)`를 호출합니다. 등록한 이름이나 ID를 주소로 사용합니다. 주소는 MCP 연결에 묶이며 provider-native conversation ID가 아닙니다. 여러 채팅이 동일한 MCP 연결을 공유하면 구분할 수 없으므로 독립 프로세스에서 서로 다른 mailbox ID가 생성되는지 확인합니다. 기존 연결이 종료된 후 명시적 session_id로 재연결할 수 있습니다.
+
+수신 host는 inbox에서 한 번에 최대 60초 대기하고, 사용자가 허용한 범위 안에서 반복합니다. 읽음 확인 전까지 메시지가 남습니다. 종료되거나 대기하지 않는 세션도 다음 MCP inbox 요청에서 메시지를 받습니다. 표준 MCP만으로 모든 native UI에서 새 model turn을 강제 시작할 수는 없습니다. `wake=true`는 managed worker에만 적용되며 독립 host에서는 메시지를 저장하고 wake 미지원 사실을 반환합니다. 세션 강제 인수, 키보드 입력 조작, 비공개 API, 상시 모델 polling, 자동 회신 루프는 사용하지 않습니다.
+
+MCP status/result로 provider-native ID와 workspace, 활동을 확인합니다. 종료된 대화는 지원되는 native UI에서 볼 수 있으며 동시에 같은 세션을 재개하지 않습니다. Windows의 AgentMux 소유 하위 프로세스는 숨김 창 설정을 사용하되 native 로그인·승인 UI는 provider가 관리합니다.
 
 ## Workspace isolation
 
