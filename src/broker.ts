@@ -5,6 +5,8 @@ import net from 'node:net';
 import { BROKER_PROTOCOL, brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
 import { JobRuntime } from './runtime.js';
 import { StateStore } from './state.js';
+import { reconcileExecutionState } from './reconciliation.js';
+import { PROVIDERS } from './types.js';
 import type { ExecutionOwner } from './types.js';
 
 const statePath = process.env.AGENTMUX_STATE_PATH;
@@ -21,6 +23,7 @@ const owner: ExecutionOwner = {
   persistent: true,
   mode: 'broker',
 };
+await reconcileExecutionState(store,owner);
 const runtime = new JobRuntime(store, owner);
 let lastRequestAt = Date.now();
 const IDLE_MS = Math.max(
@@ -65,7 +68,7 @@ runtime.startScheduler();
 const idleTimer = setInterval(() => {
   if (runtime.activeCount() > 0) return;
   if (Date.now() - lastRequestAt < IDLE_MS) return;
-  void shutdown('idle timeout', false);
+  void runtime.prepareIdleStop().then(ok=>{if(ok)void shutdown('idle timeout',false);}).catch(()=>undefined);
 }, 30_000);
 idleTimer.unref();
 
@@ -103,11 +106,27 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
       reply(socket, { id: request.id, ok: true, owner, canceled });
       return;
     }
+    if (request.type === 'providers') {
+      reply(socket,{id:request.id,ok:true,owner,providers:await runtime.providers(request.options??{})});
+      return;
+    }
+    if (request.type === 'models') {
+      if(!PROVIDERS.includes(request.provider))throw new Error('Unsupported provider');
+      reply(socket,{id:request.id,ok:true,owner,models:await runtime.models(request.provider,request.query)});
+      return;
+    }
+    if (request.type === 'stop-idle') {
+      const stopped=await runtime.prepareIdleStop();
+      reply(socket,{id:request.id,ok:true,owner,stopped});
+      if(stopped)void shutdown('user requested idle stop',false);
+      return;
+    }
     if (request.type === 'run') {
       await runtime.submit(request.request);
       reply(socket, { id: request.id, ok: true, owner });
       return;
     }
+    reply(socket,{id:request.id,ok:false,error:'Unsupported broker request'});
   } catch (error) {
     reply(socket, {
       id: request.id,

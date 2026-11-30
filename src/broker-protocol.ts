@@ -3,15 +3,20 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { join } from 'node:path';
-import type { ExecutionOwner, ExecutionRequest } from './types.js';
+import type { ExecutionOwner, ExecutionRequest, ProviderName } from './types.js';
+import type { ProviderHealthOptions, RuntimeProviderHealth } from './provider-health.js';
+import type { ProviderModelCatalog } from './models.js';
 
-export const BROKER_PROTOCOL = 2;
+export const BROKER_PROTOCOL = 3;
 
 export type BrokerRequest =
   | { id: string; token: string; type: 'hello' }
   | { id: string; token: string; type: 'run'; request: ExecutionRequest }
   | { id: string; token: string; type: 'cancel'; jobId: string }
-  | { id: string; token: string; type: 'status' };
+  | { id: string; token: string; type: 'status' }
+  | { id: string; token: string; type: 'providers'; options?: ProviderHealthOptions }
+  | { id: string; token: string; type: 'models'; provider: ProviderName; query?: string }
+  | { id: string; token: string; type: 'stop-idle' };
 
 export interface BrokerResponse {
   id: string;
@@ -20,6 +25,9 @@ export interface BrokerResponse {
   protocol?: number;
   activeJobs?: number;
   canceled?: boolean;
+  stopped?: boolean;
+  providers?: RuntimeProviderHealth[];
+  models?: ProviderModelCatalog;
   error?: string;
 }
 

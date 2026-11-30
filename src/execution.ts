@@ -6,7 +6,9 @@ import type {
   ExecutionOwner,
   ExecutionRequest,
   ExecutionStatus,
+  ProviderName,
 } from './types.js';
+import type { ProviderHealthOptions } from './provider-health.js';
 
 export class LocalExecutionController implements ExecutionController {
   readonly owner: ExecutionOwner;
@@ -37,6 +39,10 @@ export class LocalExecutionController implements ExecutionController {
       activeJobs: this.runtime.activeCount(),
     };
   }
+
+  async providers(options:ProviderHealthOptions={}) { return this.runtime.providers(options); }
+
+  async models(provider:ProviderName,query?:string) { return this.runtime.models(provider,query); }
 
   async shutdown(): Promise<void> {
     await this.runtime.shutdown('Canceled because agentmux MCP host shut down');

@@ -87,6 +87,7 @@ export class JobRuntime {
 
   /** Submission acknowledges a job already stored by the manager, not provider receipt. */
   async submit(request: ExecutionRequest): Promise<void> {
+    if(this.closing)throw new Error('Broker is stopping; the persisted job will be reconciled on restart');
     const job = (await this.store.load()).jobs[request.jobId];
     if (!job || job.agentId !== request.agentId) throw new Error('Job must be persisted before submission');
     if (job.request && (job.request.prompt !== request.prompt || job.request.firstRun !== request.firstRun)) {
@@ -110,6 +111,7 @@ export class JobRuntime {
     this.scanning = true;
     try {
       const state = await this.store.load();
+      if(this.closing)return;
       for (const job of Object.values(state.jobs)) {
         if (job.status === 'running' && job.ownerInstanceId === this.owner.instanceId &&
             (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.runner.cancel(job.id);
@@ -450,6 +452,21 @@ export class JobRuntime {
       // Do not extend a cooldown merely by encountering the same cached block.
       if (!activeBlock(state,agent.provider,agent.model)) rememberFailure(state,agent.provider,agent.model,failure);
     });
+  }
+
+  /** Idle stop is deliberately not a forced cancellation. Queued requests
+   * arriving just after this check stay persisted for the next broker. */
+  async prepareIdleStop():Promise<boolean>{
+    if(this.closing)return false;
+    this.closing=true;
+    try{
+      const state=await this.store.load();
+      if(this.activeCount()>0||this.usageProbes.size>0||Object.values(state.jobs).some(job=>isPendingJob(job)&&this.ownsQueued(job))){
+        this.closing=false;return false;
+      }
+      if(this.scanTimer)clearInterval(this.scanTimer);
+      return true;
+    }catch(error){this.closing=false;throw error;}
   }
 
   async shutdown(reason = 'Execution owner shut down'): Promise<void> {

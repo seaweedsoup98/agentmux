@@ -628,14 +628,14 @@ export function buildServer(manager: AgentManager): McpServer {
     {
       description:
         'Check provider install/auth health and whether agentmux is configured in installed MCP hosts.',
-      inputSchema: z.object({}),
+      inputSchema: z.object({usage:z.boolean().optional()}),
     },
-    async () => {
-      const providers = await doctorProviders();
-      return text({
-        providers: await manager.providers({refresh:true,details:true}),
-        hosts: await doctorHosts(providers),
-      });
+    async ({usage}) => {
+      try {
+        const hostProviders=await doctorProviders();
+        const providers=await manager.providers({refresh:true,details:true,usage});
+        return text({providers,hosts:await doctorHosts(hostProviders),hostProviders,pathDifferences:providers.filter(p=>hostProviders.find(h=>h.provider===p.provider)?.executable!==p.executable).map(p=>p.provider)});
+      }catch(error){return failure(error);}
     },
   );
 

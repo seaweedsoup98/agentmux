@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { access, mkdir } from 'node:fs/promises';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
@@ -18,18 +18,23 @@ import type {
   ExecutionOwner,
   ExecutionRequest,
   ExecutionStatus,
+  ProviderName,
 } from './types.js';
+import type { ProviderHealthOptions } from './provider-health.js';
 
 const CONNECT_TIMEOUT_MS = 2_000;
 const START_TIMEOUT_MS = 8_000;
+type BrokerPayload = BrokerRequest extends infer T ? T extends {id:string;token:string} ? Omit<T,'id'|'token'> : never : never;
 
 export class BrokerExecutionController implements ExecutionController {
   private constructor(
     private readonly statePath: string,
     private readonly endpoint: string,
     private readonly token: string,
-    readonly owner: ExecutionOwner,
+    private currentOwner: ExecutionOwner,
   ) {}
+
+  get owner():ExecutionOwner { return this.currentOwner; }
 
   static async create(statePath: string): Promise<BrokerExecutionController> {
     const endpoint = brokerEndpoint(statePath);
@@ -56,22 +61,34 @@ export class BrokerExecutionController implements ExecutionController {
     };
   }
 
+  async providers(options:ProviderHealthOptions={}) {
+    const r=await this.call({type:'providers',options});
+    if(!r.providers)throw new Error('Broker did not return provider health');
+    return r.providers;
+  }
+
+  async models(provider:ProviderName,query?:string) {
+    const r=await this.call({type:'models',provider,query});
+    if(!r.models)throw new Error('Broker did not return a model catalog');
+    return r.models;
+  }
+
   async shutdown(): Promise<void> {
     // The broker intentionally outlives the MCP stdio client.
   }
 
-  private async call(
-    payload:
-      | { type: 'run'; request: ExecutionRequest }
-      | { type: 'cancel'; jobId: string }
-      | { type: 'status' },
-  ): Promise<BrokerResponse> {
+  private async call(payload:BrokerPayload):Promise<BrokerResponse> {
+    let response:BrokerResponse;
     try {
-      return await requestBroker(this.endpoint, this.token, payload);
-    } catch {
-      await ensureBroker(this.statePath, this.endpoint, this.token);
-      return requestBroker(this.endpoint, this.token, payload);
+      response=await requestBroker(this.endpoint,this.token,payload);
+    } catch(error) {
+      // Application-level rejection is not a disconnected broker.
+      if(error instanceof BrokerRejected)throw error;
+      this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token);
+      response=await requestBroker(this.endpoint,this.token,payload);
     }
+    if(response.owner)this.currentOwner=response.owner;
+    return response;
   }
 }
 
@@ -157,11 +174,7 @@ async function hello(endpoint: string, token: string): Promise<BrokerResponse> {
 function requestBroker(
   endpoint: string,
   token: string,
-  payload:
-    | { type: 'hello' }
-    | { type: 'run'; request: ExecutionRequest }
-    | { type: 'cancel'; jobId: string }
-    | { type: 'status' },
+  payload: BrokerPayload,
 ): Promise<BrokerResponse> {
   const id = 'r_' + randomUUID().replaceAll('-', '').slice(0, 12);
   const request = { id, token, ...payload } as BrokerRequest;
@@ -178,7 +191,7 @@ function requestBroker(
       socket.destroy();
       if (error) reject(error);
       else if (!response) reject(new Error('Broker returned no response'));
-      else if (!response.ok) reject(new Error(response.error ?? 'Broker request failed'));
+      else if (!response.ok) reject(new BrokerRejected(response.error ?? 'Broker request failed'));
       else resolve(response);
     };
 
@@ -206,10 +219,50 @@ function requestBroker(
       }
     });
     socket.once('error', (error) => finish(error));
+    socket.once('end',()=>finish(new Error('AgentMux broker closed without a response')));
     const timer = setTimeout(
       () => finish(new Error('Timed out communicating with agentmux broker')),
-      CONNECT_TIMEOUT_MS,
+      payload.type==='providers' ? 45_000 : payload.type==='models' ? 20_000 : CONNECT_TIMEOUT_MS,
     );
     timer.unref();
   });
+}
+
+
+class BrokerRejected extends Error {}
+
+/** Inspect an existing broker without starting a process or creating a token. */
+export async function existingBroker(statePath:string):Promise<BrokerExecutionController|undefined>{
+  let token:string;
+  try{token=(await readFile(brokerTokenPath(statePath),'utf8')).trim();}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  const endpoint=brokerEndpoint(statePath);
+  let response:BrokerResponse;
+  try{response=await hello(endpoint,token);}
+  catch(error){
+    const code=(error as NodeJS.ErrnoException).code;
+    if(code==='ENOENT'||code==='ECONNREFUSED')return undefined;
+    throw error;
+  }
+  compatibleOwner(response);
+  // create() repeats hello under the normal controller contract; no credential is copied.
+  return BrokerExecutionController.create(statePath);
+}
+
+export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-running'>{
+  if(process.env.AGENTMUX_AGENT_ID)throw new Error('Only the external user may stop the broker');
+  let token:string;
+  try{token=(await readFile(brokerTokenPath(statePath),'utf8')).trim();}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 'not-running';throw error;}
+  const endpoint=brokerEndpoint(statePath);
+  let greeting:BrokerResponse;
+  try{greeting=await hello(endpoint,token);}
+  catch(error){
+    const code=(error as NodeJS.ErrnoException).code;
+    if(code==='ENOENT'||code==='ECONNREFUSED')return 'not-running';throw error;
+  }
+  compatibleOwner(greeting);
+  const r=await requestBroker(endpoint,token,{type:'stop-idle'});
+  if(!r.stopped)throw new Error('Broker still has pending work; wait or explicitly cancel the tasks first');
+  return 'stopped';
 }

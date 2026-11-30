@@ -4,10 +4,18 @@ import { join } from 'node:path';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { installNativePlugins } from './plugin-install.js';
 import { parseHostList, runSetup } from './setup.js';
+import { StateStore } from './state.js';
+import { existingBroker, stopIdleBroker } from './broker-client.js';
+import { JobRuntime } from './runtime.js';
+import { parseClaudeStatusline } from './usage.js';
+import { rememberUsage } from './provider-health.js';
 
 export const CLI_COMMANDS = new Set([
   'setup',
   'doctor',
+  'status',
+  'broker',
+  'usage',
   'plugins',
   'help',
   '--help',
@@ -34,17 +42,80 @@ export async function runCli(argv: string[]): Promise<number> {
 
   if (command === 'doctor') {
     const json = argv.includes('--json');
-    const providers = await doctorProviders();
-    const hosts = await doctorHosts(providers);
-
-    if (json) {
-      process.stdout.write(
-        JSON.stringify({ providers, hosts }, null, 2) + '\n',
-      );
+    const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
+    const localProviders=await doctorProviders();
+    const hosts=await doctorHosts(localProviders);
+    let providers:Awaited<ReturnType<JobRuntime['providers']>>;
+    let executionEnvironment='current-shell';
+    let brokerNote:string|undefined;
+    const options={refresh:true,details:true,usage:argv.includes('--usage')};
+    const local=()=>new JobRuntime(store,{mode:'local',persistent:false,pid:process.pid,instanceId:'doctor'}).providers(options);
+    try{
+      const broker=await existingBroker(store.path);
+      if(broker){
+        providers=await broker.providers(options);executionEnvironment='broker';
+      }else providers=await local();
+    }catch(error){
+      brokerNote=error instanceof Error?error.message:String(error);
+      providers=await local();
+    }
+    const pathDifferences=providers.filter(p=>localProviders.find(x=>x.provider===p.provider)?.executable!==p.executable).map(p=>p.provider);
+    if(json){
+      process.stdout.write(JSON.stringify({providers,hosts,executionEnvironment,localProviders,pathDifferences,brokerNote},null,2)+'\n');
       return 0;
     }
+    printDoctor(providers,hosts);
+    process.stdout.write('\nExecution environment: '+executionEnvironment+'\n');
+    if(brokerNote)process.stdout.write('Broker diagnostic: '+brokerNote+'\n');
+    if(pathDifferences.length)process.stdout.write('CLI paths differ from current shell: '+pathDifferences.join(', ')+'; after active work ends, close old hosts and run agentmux broker stop before reopening a fresh host.\n');
+    for(const p of providers){
+      for(const b of p.blocks)process.stdout.write(p.provider+' blocked ('+(b.model??'profile')+'): '+b.failure.code+' until '+b.until+'\n');
+      if(options.usage){
+        for(const w of p.usage?.windows??[])process.stdout.write(p.provider+' '+w.pool+'/'+w.window+': '+(w.usedPercent===undefined?'unknown':w.usedPercent+'% used')+(w.resetsAt?' resets '+w.resetsAt:'')+'; observed '+(w.observedAt??p.usage?.observedAt)+'\n');
+        if(p.usage?.report)process.stdout.write(p.usage.report+'\n');
+        if(p.usageNote)process.stdout.write(p.provider+': '+p.usageNote+'\n');
+        if(!p.usage)process.stdout.write(p.provider+' quota: unknown\n');
+      }
+    }
+    return 0;
+  }
 
-    printDoctor(providers, hosts);
+  if(command==='status'){
+    const state=await new StateStore(process.env.AGENTMUX_STATE_PATH).load();
+    const caller=process.env.AGENTMUX_AGENT_ID?state.agents[process.env.AGENTMUX_AGENT_ID]:undefined;
+    if(process.env.AGENTMUX_AGENT_ID&&!caller)throw new Error('Unknown managed agent');
+    const sessions=Object.values(state.agents).filter(a=>!caller||a.id===caller.id||Boolean(caller.teamId&&caller.teamId===a.teamId)).map(a=>{
+      const jobs=Object.values(state.jobs).filter(j=>j.agentId===a.id);
+      const compact=(j:typeof jobs[number]|undefined)=>j?{id:j.id,status:j.status,provider:j.provider,code:j.failure?.code,error:j.failure?.message??j.error,action:j.failure?.action,recoveryJobId:j.recoveryJobId}:undefined;
+      return {id:a.id,teamId:a.teamId,provider:a.provider,status:a.status,cwd:a.cwd,access:a.access,
+        latest:compact(jobs.find(j=>j.id===a.latestJobId)),blocked:compact(jobs.find(j=>j.id===a.blockedByJobId)),
+        pending:jobs.filter(j=>j.status==='queued'||j.status==='running').map(compact)};
+    });
+    const report={stateOnly:true,sessions};
+    if(argv.includes('--json'))process.stdout.write(JSON.stringify(report,null,2)+'\n');
+    else{
+      process.stdout.write('AgentMux persisted sessions (not a live-process assertion)\n');
+      for(const a of sessions)process.stdout.write(a.id+' '+a.provider+' '+a.status+' '+a.cwd+(a.blocked?' | '+a.blocked.code+' '+a.blocked.id:'')+'\n');
+    }
+    return 0;
+  }
+  if(command==='broker'){
+    if(argv[1]!=='stop')throw new Error('Use agentmux broker stop');
+    const result=await stopIdleBroker(new StateStore(process.env.AGENTMUX_STATE_PATH).path);
+    process.stdout.write(result==='stopped'?'Idle broker stopping. Reopen a fresh native host after exit.\n':'No running broker found.\n');
+    return 0;
+  }
+  if(command==='usage'){
+    if(argv[1]!=='capture-claude')throw new Error('Use agentmux usage capture-claude with native statusline JSON on stdin');
+    if(process.stdin.isTTY)throw new Error('Claude statusline JSON must be piped on stdin');
+    let input='';
+    process.stdin.setEncoding('utf8');
+    for await(const chunk of process.stdin){input+=chunk;if(input.length>256*1024)throw new Error('Statusline input exceeded limit');}
+    const snapshot=parseClaudeStatusline(JSON.parse(input));
+    if(snapshot){
+      await new StateStore(process.env.AGENTMUX_STATE_PATH).transaction(s=>rememberUsage(s,snapshot));
+      process.stdout.write(snapshot.windows.map(w=>w.window+' '+(w.usedPercent===undefined?'?':w.usedPercent+'%')).join(' | ')+'\n');
+    }
     return 0;
   }
 
@@ -247,7 +318,10 @@ function printHelp(): void {
       'Usage:',
       '  agentmux                 Start the MCP stdio server',
       '  agentmux setup           Configure installed agent UIs',
-      '  agentmux doctor [--json] Check provider install/auth and MCP host status',
+      '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
+      '  agentmux status [--json] Inspect persisted work without a model',
+      '  agentmux broker stop    Stop only an idle broker',
+      '  agentmux usage capture-claude  Optional native statusline stdin feed',
       '  agentmux plugins         Show native plugin installation paths',
       '  agentmux plugins install Install native plugins into supported hosts',
       '  agentmux plugins status  Show native-plugin/direct-MCP status',
