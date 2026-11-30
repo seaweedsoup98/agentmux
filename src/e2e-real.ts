@@ -250,12 +250,18 @@ try {
   let preserveRoot = false;
   if (liveMcp) {
     // The state is disposable; never terminate sessions outside it.
-    for (const agent of await external.list()) await external.kill(agent.id).catch(() => undefined);
+    const beforeCleanup = await store.load();
+    const unknownAgents = new Set(Object.values(beforeCleanup.jobs)
+      .filter((job) => job.status === 'unknown').map((job) => job.agentId));
+    preserveRoot = unknownAgents.size > 0;
+    for (const agent of await external.list()) {
+      if (!unknownAgents.has(agent.id)) await external.kill(agent.id).catch(() => undefined);
+    }
     const state = await store.load();
     const pending = Object.values(state.jobs).filter((job) => job.status === 'running' || job.status === 'queued');
     if (pending.length) {
       const result = await external.wait(pending.map((job) => job.id), 10000).catch(() => undefined);
-      preserveRoot = !result || result.timedOut;
+      preserveRoot ||= !result || result.timedOut;
     }
     if (preserveRoot) console.error('Retaining E2E state for recovery: ' + root);
   }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { access, mkdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
@@ -37,10 +37,11 @@ export class BrokerExecutionController implements ExecutionController {
   get owner():ExecutionOwner { return this.currentOwner; }
 
   static async create(statePath: string): Promise<BrokerExecutionController> {
-    const endpoint = brokerEndpoint(statePath);
     const token = await ensureBrokerToken(brokerTokenPath(statePath));
-    const owner = await ensureBroker(statePath, endpoint, token);
-    return new BrokerExecutionController(statePath, endpoint, token, owner);
+    const canonicalPath = await canonicalBrokerStatePath(statePath);
+    const endpoint = brokerEndpoint(canonicalPath);
+    const owner = await ensureBroker(canonicalPath, endpoint, token);
+    return new BrokerExecutionController(canonicalPath, endpoint, token, owner);
   }
 
   static fromExisting(statePath:string,endpoint:string,token:string,owner:ExecutionOwner):BrokerExecutionController {
@@ -235,12 +236,22 @@ function requestBroker(
 
 class BrokerRejected extends Error {}
 
+async function canonicalBrokerStatePath(statePath: string): Promise<string> {
+  if (process.platform !== 'win32') return statePath;
+  // The token already exists, even when the state file has not been created yet.
+  // Resolve its on-disk spelling so case variants share one pipe and startup lock.
+  const tokenPath = brokerTokenPath(statePath);
+  const suffixLength = tokenPath.length - statePath.length;
+  return (await realpath(tokenPath)).slice(0, -suffixLength);
+}
+
 /** Inspect an existing broker without starting a process or creating a token. */
 export async function existingBroker(statePath:string):Promise<BrokerExecutionController|undefined>{
   let token:string;
   try{token=(await readFile(brokerTokenPath(statePath),'utf8')).trim();}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
-  const endpoint=brokerEndpoint(statePath);
+  const canonicalPath=await canonicalBrokerStatePath(statePath);
+  const endpoint=brokerEndpoint(canonicalPath);
   let response:BrokerResponse;
   try{response=await hello(endpoint,token);}
   catch(error){
@@ -248,7 +259,7 @@ export async function existingBroker(statePath:string):Promise<BrokerExecutionCo
     if(code==='ENOENT'||code==='ECONNREFUSED')return undefined;
     throw error;
   }
-  return BrokerExecutionController.fromExisting(statePath,endpoint,token,compatibleOwner(response));
+  return BrokerExecutionController.fromExisting(canonicalPath,endpoint,token,compatibleOwner(response));
 }
 
 export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-running'>{
@@ -256,7 +267,7 @@ export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-ru
   let token:string;
   try{token=(await readFile(brokerTokenPath(statePath),'utf8')).trim();}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 'not-running';throw error;}
-  const endpoint=brokerEndpoint(statePath);
+  const endpoint=brokerEndpoint(await canonicalBrokerStatePath(statePath));
   let greeting:BrokerResponse;
   try{greeting=await hello(endpoint,token);}
   catch(error){

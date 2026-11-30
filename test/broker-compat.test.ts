@@ -75,3 +75,44 @@ test('broker startup reconciles uncertain running work before accepting new clie
     await untilStopped(statePath);
   }finally{await stopIdleBroker(statePath).catch(()=>undefined);await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
 });
+
+test('Windows state path casing reuses the broker while a provider job is running', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-broker-casing-'));
+  const statePath = join(root, 'state.json');
+  const alias = join(root, 'State.json');
+  const oldPath = process.env.PATH;
+  const store = new StateStore(statePath);
+  try {
+    await writeFakeCommand(root, 'codex', [
+      '#!/usr/bin/env node',
+      "console.log(JSON.stringify({type:'thread.started',thread_id:'native-casing'}));",
+      "setTimeout(() => console.log(JSON.stringify({type:'turn.completed'})), 2500);",
+    ].join('\n'));
+    process.env.PATH = root + delimiter + dirname(process.execPath);
+    const execution = await BrokerExecutionController.create(statePath);
+    const manager = await AgentManager.create(store, undefined, execution);
+    const { job } = await manager.spawn({ provider: 'codex', cwd: root, prompt: 'fixture', access: 'read-only' });
+    const deadline = Date.now() + 5000;
+    while (!(await store.load()).jobs[job.id].nativeSessionId) {
+      assert.ok(Date.now() < deadline, 'Fixture did not start');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    const other = await BrokerExecutionController.create(alias);
+    assert.equal(other.owner.instanceId, execution.owner.instanceId);
+    assert.equal((await existingBroker(alias))?.owner.instanceId, execution.owner.instanceId);
+    await assert.rejects(stopIdleBroker(alias), /pending work/);
+    assert.equal((await manager.wait([job.id], 10000)).jobs[0].status, 'succeeded');
+    assert.equal(await stopIdleBroker(alias), 'stopped');
+    await untilStopped(statePath);
+  } finally {
+    process.env.PATH = oldPath;
+    await stopIdleBroker(statePath).catch(() => undefined);
+    await stopIdleBroker(alias).catch(() => undefined);
+    await untilStopped(statePath).catch(() => undefined);
+    await untilStopped(alias).catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
