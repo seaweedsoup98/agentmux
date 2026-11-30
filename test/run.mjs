@@ -12,10 +12,14 @@ if (files.length === 0) {
   throw new Error('No test files found');
 }
 
+// Test fixtures configure their own provider executables and state.
+const env = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith('AGENTMUX_')),
+);
 const child = spawn(
   process.execPath,
   ['--import', 'tsx', '--test', ...files],
-  { stdio: 'inherit' },
+  { stdio: 'inherit', env },
 );
 
 child.once('error', (error) => {
