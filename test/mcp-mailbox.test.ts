@@ -104,6 +104,7 @@ test('two actual MCP stdio clients exchange named mail and receive terminal resu
     const state=await new StateStore(path).load();
     assert.equal(Object.keys(state.jobs).length,1);
     await a.close();
+    assert.ok((await new StateStore(path).load()).hostSessions?.[x.id].disconnectedAt);
     const offline=await b.call<{message:AgentMessage}>('message_send',{to_agent_id:x.id,message:'offline'});
     const again=new Peer(path,bin,true);peers.push(again);await again.init();
     assert.equal((await again.call<{id:string}>('session_register',{name:'optimizer',provider:'codex',session_id:x.id})).id,x.id);

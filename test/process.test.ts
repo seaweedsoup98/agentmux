@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProcessRunner } from '../src/process.js';
+import { runCommand } from '../src/command.js';
 import { writeFakeCommand } from './helpers.js';
 
 test('streaming decoding preserves split UTF-8 in stdout and stderr', async () => {
@@ -82,4 +83,24 @@ test('stdin transports long multiline prompts with Unicode and shell metacharact
   assert.equal(result.exitCode, 0);
   assert.equal(result.failure, undefined);
   assert.equal(result.stdout, prompt);
+});
+
+test('Windows AGY probes and workers disable only their own updater', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-agy-updater-'));
+  try {
+    await writeFakeCommand(root, 'custom-agy', "console.log(process.env.AGY_CLI_DISABLE_AUTO_UPDATE)");
+    const command = join(root, 'custom-agy.cmd');
+    const env = { ...process.env, AGENTMUX_AGY_PATH: command, agy_cli_disable_auto_update: 'false' };
+    const probe = await runCommand(command, ['models'], { cwd: root, env });
+    const worker = await new ProcessRunner().run('agy', {
+      command, args: ['--input-format', 'stream-json'], cwd: root, env,
+    });
+    assert.equal(probe.stdout.trim(), 'true');
+    assert.equal(worker.stdout.trim(), 'true');
+    assert.equal(env.agy_cli_disable_auto_update, 'false');
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

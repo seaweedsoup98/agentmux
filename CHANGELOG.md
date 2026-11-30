@@ -7,6 +7,7 @@
 - Add persistent per-provider worker model defaults and optional Codex native model catalog; no hard-coded model substitution.
 - Keep all ordinary use inside native harnesses: MCP activity/progress snapshots, automatic durable terminal-result receipts, optional named independent MCP host mailboxes and bounded inbox waiting. Remove standalone watch/status/session/model-management CLI commands. Hide Windows Git subprocesses.
 - Use short observable waits without a progress token, distinguish Codex diagnostics from tool completions, accept AGY as a spawn provider alias, and carry configured provider paths into Codex MCP startup.
+- Prevent the AGY updater console in AgentMux-launched Windows processes and record external mailbox disconnection when the host closes MCP stdin.
 
 - Keep MCP, native CLIs, the detached local broker and JSON state; add no runtime dependencies.
 - Persist per-session FIFO turns before dispatch; support busy-session follow-ups, explicit message acknowledgement, atomic delegation links and conservative unknown-execution recovery.

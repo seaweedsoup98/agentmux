@@ -1,5 +1,6 @@
 import spawn from 'cross-spawn';
 import { terminateTree } from './process.js';
+import { nativeProcessEnvironment } from './provider-env.js';
 
 export interface CommandResult {
   command: string;
@@ -27,7 +28,7 @@ export async function runCommand(
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: options.env ?? process.env,
+      env: nativeProcessEnvironment(command, options.env),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     });

@@ -51,8 +51,11 @@ async function runMcp(): Promise<void> {
 
     let exitCode = 0;
     try {
-      await handle.close();
-      await manager.shutdown();
+      try {
+        await handle.close();
+      } finally {
+        await manager.shutdown();
+      }
     } catch (error) {
       console.error(error);
       exitCode = 1;
@@ -61,6 +64,8 @@ async function runMcp(): Promise<void> {
     process.exit(exitCode);
   }
 
+  process.stdin.once('end', () => void shutdown('stdin EOF'));
+  process.stdin.once('close', () => void shutdown('stdin closed'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }

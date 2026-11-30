@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import spawn from 'cross-spawn';
+import { nativeProcessEnvironment } from './provider-env.js';
 import type { CommandSpec, ProcessResult } from './types.js';
 
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
@@ -16,7 +17,7 @@ export class ProcessRunner {
     return new Promise((resolve, reject) => {
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
-        env: spec.env ?? process.env,
+        env: nativeProcessEnvironment(spec.command, spec.env),
         stdio: [spec.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         windowsHide: true,
         // A private POSIX process group lets cancellation include descendants.
