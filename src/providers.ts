@@ -164,7 +164,7 @@ const codex: ProviderAdapter = {
 };
 
 function claudePermissionArgs(access: AccessMode): string[] {
-  if (access === 'read-only') return ['--permission-mode', 'plan'];
+  if (access === 'read-only') return ['--permission-mode', 'plan', '--tools', 'Read,Glob,Grep'];
   if (access === 'full') return ['--dangerously-skip-permissions'];
   return ['--permission-mode', 'acceptEdits'];
 }

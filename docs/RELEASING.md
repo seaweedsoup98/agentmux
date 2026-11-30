@@ -12,8 +12,9 @@ Run:
 npm run release:check
 ```
 
-The release check also verifies that setup and native plugin bundles use the same
-published package name.
+The release check also verifies the published package name and exact matching
+version in the native plugin launchers. Use the stable direct setup path for
+local candidates; marketplace installation references published releases.
 
 ## Initial publication
 

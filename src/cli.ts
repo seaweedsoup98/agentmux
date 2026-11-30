@@ -17,6 +17,7 @@ export const CLI_COMMANDS = new Set([
   'doctor',
   'status',
   'watch',
+  'session',
   'broker',
   'usage',
   'models',
@@ -114,6 +115,27 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if(command==='session'){
+    if(!argv[1])throw new Error('Use agentmux session <agent-or-job-id>');
+    const state=await new StateStore(process.env.AGENTMUX_STATE_PATH).load();
+    const jobs=visibleJobs(state,process.env.AGENTMUX_AGENT_ID,argv[1]);
+    const job=jobs.find(j=>j.jobId===argv[1])??jobs.at(-1);
+    if(!job)throw new Error('Session has no job history');
+    const agent=state.agents[job.agentId];
+    const busy=Object.values(state.jobs).some(j=>j.agentId===agent.id&&(j.status==='queued'||j.status==='running'));
+    const uncertain=agent.recoveryRequired||job.status==='unknown';
+    const nativeId=job.nativeSessionId;
+    const command=nativeId&&/^[A-Za-z0-9._:-]{1,200}$/.test(nativeId)&&!busy&&!uncertain
+      ? job.provider==='codex'?['codex','resume',nativeId]:job.provider==='claude'?['claude','--resume',nativeId]:['agy','--conversation',nativeId]
+      :undefined;
+    process.stdout.write(JSON.stringify({agentId:agent.id,jobId:job.jobId,provider:job.provider,nativeSessionId:nativeId,
+      cwd:job.cwd,status:job.status,nativeResume:command,
+      note:busy?'AgentMux is still using this session; observe with watch instead.':
+        uncertain?'Execution outcome needs inspection before resuming.':
+        command?'After all AgentMux work ends, run the native command in cwd to inspect/resume. This is interactive, not read-only; do not simultaneously send another AgentMux turn.':
+        'Native session ID is not available for interactive resume.'},null,2)+'\n');
+    return 0;
+  }
   if(command==='watch'){
     const store=new StateStore(process.env.AGENTMUX_STATE_PATH);
     const controller=new AbortController();
@@ -367,6 +389,7 @@ function printHelp(): void {
       '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
       '  agentmux status [--json] Inspect persisted work, progress and native session IDs',
       '  agentmux watch [agent-or-job-id] Read-only live monitor in this terminal',
+      '  agentmux session <agent-or-job-id> Native session ID and safe resume guidance',
       '  agentmux models <provider> Inspect native model catalog where supported',
       '  agentmux model-default [provider] [model|--clear] Set a persistent worker default',
       '  agentmux broker stop    Stop only an idle broker',

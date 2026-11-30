@@ -2,6 +2,11 @@
 
 ## 0.2.0
 
+- Final Windows local validation of Codex/AGY bidirectional and same-provider native MCP round trips (baseline 1ff7c54); Claude login detection only, authenticated live coverage pending.
+- Prefer one direct MCP setup path with personal skills for all three providers, AGY read-only profile, safe plugin fallback and scoped Codex forwarding. Pin plugin/runtime versions; preserve existing configuration and approvals where supported.
+- Add persistent per-provider worker model defaults and optional Codex native model catalog; no hard-coded model substitution.
+- Add observed activity/partial-output snapshots, MCP progress notifications, `watch` and `session` commands. Hide Windows git subprocess windows in addition to existing provider/probe flags.
+
 - Keep MCP, native CLIs, the detached local broker and JSON state; add no runtime dependencies.
 - Persist per-session FIFO turns before dispatch; support busy-session follow-ups, explicit message acknowledgement, atomic delegation links and conservative unknown-execution recovery.
 - Bound execution time, pending turns and nesting; inherit access/workspace ceilings; reject circular blocking waits.

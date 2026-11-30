@@ -274,3 +274,15 @@ test('every provider sends multiline Unicode prompts through stdin rather than a
     }
   }
 });
+
+
+test('Claude read-only retains plan mode and a read-only built-in tool allowlist',()=>{
+  const provider=getProvider('claude');
+  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
+  for(const spec of [provider.start(request),provider.resume(request,'native')]){
+    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'plan');
+    assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
+    assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
+    assert.ok(!spec.args.includes('--strict-mcp-config'));
+  }
+});

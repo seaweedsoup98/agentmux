@@ -14,25 +14,19 @@
 
 **요구사항:** Node.js 20+와 지원하는 provider CLI 중 하나 이상(`codex`, `claude`, `agy`)이 설치되어 있어야 합니다.
 
-현재 PC에 설치된 지원 가능한 coding-agent host에 agentmux를 native plugin으로 설치합니다.
+안정적인 로컬 실행 파일을 한 번 설치하고 사용할 host를 설정합니다.
 
 ```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install
+npm install -g '@jiho.ko/agentmux@latest'
+agentmux setup
+agentmux doctor
 ```
 
-설치 상태를 확인합니다.
+설치된 host 중 선택하거나 `agentmux setup --hosts codex,claude,antigravity`로 지정합니다. 세 provider에 공통인 Direct MCP 경로는 개인 orchestration skill과 AGY read-only agent를 설치합니다. 미로그인 provider도 설정할 수 있지만 실제 추론에는 유효한 인증과 사용량이 필요합니다. 임의의 CLI 설치, 로그인, 결제 방식 변경, 도구 승인 변경은 하지 않습니다.
 
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins status
-```
+기존 AgentMux plugin이 활성화되어 있으면 중복 방지를 위해 해당 host를 건너뜁니다. 전환하려면 기존 AgentMux plugin만 비활성화합니다. Native plugin은 선택 사항이며, 설치 실패 후 충돌할 plugin이 없다고 확인되면 Direct MCP로 전환합니다. Windows 및 로컬 후보판에는 Direct MCP를 권장합니다.
 
-설치 후에는 Codex, Claude Code, Antigravity **프로세스를 완전히 종료한 뒤 다시 실행**해 plugin의 MCP tool과 orchestration skill을 로드하세요. 새 채팅/thread만 여는 것으로는 plugin이 제공하는 MCP server가 다시 로드되지 않을 수 있습니다.
-
-기존에 agentmux를 direct MCP server로 등록해 두었다면, native plugin 설치가 성공한 뒤 중복 MCP 등록까지 안전하게 제거할 수 있습니다.
-
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
-```
+설정 후 native host 프로세스를 완전히 종료하고 다시 실행합니다. 필요 시 native 승인 UI에서 AgentMux의 필요한 도구만 허용합니다. "AGY subagent를 만들어 이 코드를 검토해"와 같이 지시합니다. MCP 등록으로 자동 실행되므로 재부팅 후에도 별도의 AgentMux 시작 명령이나 상시 서비스가 필요하지 않습니다. 중단된 작업을 자동 재실행하지는 않습니다.
 
 ## 왜 agentmux인가?
 
@@ -42,7 +36,7 @@ npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
 - **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, message, delegation, orchestration event는 MCP/UI process가 재시작되어도 유지됩니다.
 - **병렬 작업의 파일 충돌을 줄일 수 있습니다.** 쓰기 권한이 있는 agent들을 Git worktree로 분리하고, 변경사항을 base workspace에 적용하기 전에 diff/apply를 명시적으로 검토할 수 있습니다.
 - **기존 provider 인증을 그대로 사용합니다.** agentmux는 설치된 provider CLI를 호출하며 provider credential 자체를 저장하지 않습니다.
-- **세 환경 모두 native plugin으로 설치할 수 있습니다.** Codex, Claude Code, Antigravity를 하나의 installer 명령으로 지원합니다.
+- **세 환경을 같은 명령으로 설정합니다.** Direct MCP와 개인 skill을 공통 지원하고 native plugin은 선택 사항입니다.
 
 ## 사용 예시
 
@@ -91,7 +85,17 @@ gemini-3.8-flash-high
 gemini-3.8-flash-high
 ```
 
-여러 모델이 동시에 매칭되면 임의로 고르지 않고 후보를 반환합니다. 현재 설치된 모델을 확인하거나 애매한 이름을 해석하려면 MCP `models` tool을 사용할 수 있습니다. Codex와 Claude Code의 모델명은 현재 각 native CLI로 그대로 전달합니다.
+여러 모델이 동시에 매칭되면 임의로 고르지 않고 후보를 반환합니다. 현재 설치된 모델을 확인하거나 애매한 이름을 해석하려면 MCP `models` tool을 사용할 수 있습니다. Codex는 공식 App Server의 native 모델 목록을 조회할 수도 있습니다. Claude 모델 ID 및 alias는 native CLI에 전달하며 확인되지 않은 계정별 목록을 추정하지 않습니다.
+
+### Worker 기본 모델 (선택 사항)
+
+```bash
+agentmux models codex
+agentmux model-default codex <native-model-id>
+agentmux model-default
+```
+
+Claude와 Antigravity에도 동일하게 적용됩니다. native 기본 모델이 유효하지 않으면 확인한 모델 ID를 한 번 설정합니다. `--clear`로 native 기본값으로 복귀합니다. 개별 모델 지정과 이미 시작한 session의 기록된 모델이 우선합니다. AgentMux 공유 state에 저장되며 대화형 host 자체의 모델 설정과 별개입니다. catalog 노출만으로 추론 가능성을 보장하지 않으며 실패한 실행을 다른 모델로 자동 재실행하지 않습니다.
 
 ## 지원 provider
 
@@ -268,7 +272,7 @@ Antigravity: agy를 interactive하게 한 번 실행해 로그인
 
 runtime에서 executable 누락이나 인증 오류로 보이는 실패가 발생하면 대응 방법도 함께 표시합니다.
 
-setup이 npx cache에서 실행되는 경우 ephemeral cache path를 MCP에 고정하지 않고 `npx -y @jiho.ko/agentmux@latest`를 stable MCP launch command로 등록합니다.
+npx cache에서 setup을 실행하면 임시 cache 경로 대신 안정적인 npm launcher와 정확한 package 버전을 등록합니다. 로컬 checkout/전역 설치는 Node와 빌드 entry의 절대경로를 사용합니다. 업데이트 시 기존 host와 idle broker를 종료한 뒤 런타임을 전환합니다.
 
 ## Provider 호환성과 복구
 
@@ -306,7 +310,7 @@ Claude statusline의 native JSON을 기존 script에서 `agentmux usage capture-
 
 ## Native plugin
 
-repository는 Codex/OpenAI, Claude Code, Antigravity용 native plugin bundle을 모두 포함합니다. 권장 installer는 다음입니다.
+repository는 세 provider의 선택적 native plugin bundle을 포함합니다. Direct MCP 대신 native plugin을 선택할 경우:
 
 ```bash
 npx -y '@jiho.ko/agentmux@latest' plugins install
@@ -345,7 +349,7 @@ agy plugin install ./plugins/antigravity
 
 plugin bundle은 `plugins/antigravity`에 있습니다.
 
-세 native plugin 모두 orchestration skill을 포함하고 동일한 published MCP runtime인 `npx -y @jiho.ko/agentmux@latest`를 실행합니다. direct MCP registration과 native plugin 설치는 서로 다른 integration 방식입니다. 기존 direct MCP에서 plugin으로 옮길 때는 `--replace-mcp`를 사용하면 중복 tool 노출을 피할 수 있습니다.
+세 native plugin은 orchestration skill과 동일 버전으로 고정된 published MCP runtime을 실행합니다. direct MCP registration과 native plugin 설치는 서로 다른 integration 방식입니다. 기존 direct MCP에서 plugin으로 옮길 때는 `--replace-mcp`를 사용하면 중복 tool 노출을 피할 수 있습니다.
 
 ## 개발
 
@@ -439,6 +443,23 @@ provider adapter는 필요한 structured progress만 정규화합니다.
 - Antigravity `stream-json`: response 외 step state transition
 
 이들은 `provider.progress`, `provider.tool_started`, `provider.tool_completed` event로 저장됩니다. 1초 이내의 완전히 동일한 중복 event는 합쳐지고, durable event journal은 무한히 커지지 않도록 bounded 상태로 유지됩니다.
+
+## 실시간 진행 및 native session
+
+Control Tower는 위임 직후 agent/job ID를 알리고, 대기 중 관측된 도구 활동과 공개 부분 응답, 종료 후 실제 성공/실패 결과를 보여주도록 안내합니다. `wait`는 timeout에도 현재 상태를 반환하며 host가 progress token을 제공하면 표준 MCP 진행 알림을 보냅니다. 화면에서 알림을 지원하지 않는 host는 5–10초 단위 대기 결과를 알려줍니다. 추정 진행률이나 내부 추론 내용을 스트리밍하지 않습니다.
+
+기존 터미널에서 독립적으로 확인하려면:
+
+```bash
+agentmux status
+agentmux watch
+agentmux watch <agent-id-or-job-id>
+agentmux session <agent-id-or-job-id>
+```
+
+Watch는 공유 state만 읽으며 broker나 모델, 별도 창을 새로 실행하지 않습니다. Ctrl+C는 모니터만 종료합니다. 특정 job은 terminal 상태에 도달하면 모니터도 종료합니다. Session 명령은 native ID, workspace 및 안전하게 재개를 안내할 수 있는 경우 native 명령을 출력합니다. 실제 대화 내용을 열려면 실행 종료를 확인한 후 native 명령을 사용합니다. 이는 read-only attach가 아니므로 AgentMux에서 동시에 같은 session을 재개하지 않습니다. 자체 GUI나 native picker에서 보이는지는 provider/version에 따라 다르며 외부 agent를 독점 subagent 패널에 강제로 삽입하지 않습니다.
+
+Windows의 AgentMux 소유 provider/probe/git subprocess는 숨김 창 설정 및 redirected stdio를 사용합니다. Direct Node 등록은 host launch 시 npm command shim을 피합니다. provider가 직접 생성한 창, 로그인/승인 UI까지 차단하지는 않으며 실제 팝업 발생 프로세스를 확인해야 합니다.
 
 ## Workspace isolation
 

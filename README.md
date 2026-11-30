@@ -14,25 +14,19 @@
 
 **Requirements:** Node.js 20+ and at least one supported provider CLI installed (`codex`, `claude`, or `agy`).
 
-Install agentmux as a native plugin in every supported coding-agent host already installed on your machine:
+Install once using a stable local executable and configure the native hosts you have:
 
 ```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install
+npm install -g '@jiho.ko/agentmux@latest'
+agentmux setup
+agentmux doctor
 ```
 
-Check the result:
+Select installed hosts interactively, or use `agentmux setup --hosts codex,claude,antigravity`. The common direct MCP path installs personal orchestration skills and the AGY read-only agent. A provider can be configured without login; inference still requires valid authentication and usage. Setup does not install provider CLIs, log in, change billing or grant tool approvals.
 
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins status
-```
+If an AgentMux plugin is already active, setup skips that host to prevent duplicate registration. To switch, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows and for local candidate builds.
 
-Then **fully exit and relaunch** Codex, Claude Code, or Antigravity so the plugin's MCP tools and orchestration skill are loaded. Opening only a new chat/thread may not reload plugin-provided MCP servers.
-
-If you previously registered agentmux as a direct MCP server, migrate to the native plugin and remove the duplicate registration only after plugin installation succeeds:
-
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
-```
+Fully restart native hosts. Use their native approval UI to allow only necessary AgentMux tools. Ask a normal question such as "Create an AGY subagent to review this code." AgentMux's MCP server starts on host launch, and the broker starts as needed. No startup service or manual broker launch is required, including after reboot. Interrupted execution is not automatically replayed.
 
 ## Why agentmux?
 
@@ -42,7 +36,7 @@ npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
 - **Delegate durable work.** By default, jobs run through a detached local broker, while messages, delegations, and orchestration events are persisted across MCP/UI process restarts.
 - **Parallelize without immediately colliding on files.** Writable agents can be isolated in Git worktrees, with explicit diff/apply control before changes reach the base workspace.
 - **Reuse provider authentication.** agentmux invokes the installed provider CLIs and does not store provider credentials itself.
-- **Install as native plugins.** Codex, Claude Code, and Antigravity are all supported through one installer command.
+- **Configure all three with one command.** Direct MCP and personal skills are the common path; native plugins are optional.
 
 ## Use cases
 
@@ -91,7 +85,17 @@ gemini-3.8-flash-high
 gemini-3.8-flash-high
 ```
 
-If a request matches multiple installed models, agentmux returns the candidates instead of guessing. The MCP `models` tool can be used to inspect or disambiguate the current catalog. Codex and Claude Code model names currently pass through to their native CLIs.
+If a request matches multiple installed models, agentmux returns the candidates instead of guessing. The MCP `models` tool can be used to inspect or disambiguate the current catalog. Codex can also read its native App Server model catalog on demand. Claude model IDs and aliases are passed through to the native CLI; no unverified account catalog is invented.
+
+### Optional persistent worker defaults
+
+```bash
+agentmux models codex
+agentmux model-default codex <native-model-id>
+agentmux model-default
+```
+
+The same setting works for Claude and Antigravity. Set a verified native ID once when the native default is stale; use `--clear` to restore native defaults. Explicit model requests override the setting. Existing sessions retain their recorded model. The setting is scoped to the shared AgentMux state, not the interactive host's model configuration. A native catalog entry does not guarantee inference entitlement. Failed launched turns are not silently replayed using another model.
 
 ## Supported providers
 
@@ -264,7 +268,7 @@ Antigravity: run agy interactively once and complete sign-in
 
 Runtime failures that look like missing executables or authentication errors include the corresponding remediation hint.
 
-When setup is running from an npx cache, it registers `npx -y @jiho.ko/agentmux@latest` as the stable MCP launch command rather than pinning an ephemeral cache path.
+When setup runs from an npx cache, it pins the exact package version using a stable npm launcher, rather than an ephemeral cache directory. A local checkout/global installation uses the absolute Node and built entry paths. Update deliberately, close old hosts and stop the idle old broker before switching runtimes.
 
 ## Provider compatibility and recovery
 
@@ -304,7 +308,7 @@ See [validation](docs/VALIDATION.md) for live checks and limits.
 
 ## Native plugins
 
-The repository ships native plugin bundles for Codex/OpenAI, Claude Code, and Antigravity. The recommended installer is:
+The repository ships optional native plugin bundles for Codex/OpenAI, Claude Code, and Antigravity. To use a native plugin instead of direct setup:
 
 ```bash
 npx -y '@jiho.ko/agentmux@latest' plugins install
@@ -343,7 +347,7 @@ agy plugin install ./plugins/antigravity
 
 The plugin bundle is `plugins/antigravity`.
 
-All three native plugins bundle the orchestration skill and launch the same published MCP runtime, `npx -y @jiho.ko/agentmux@latest`. Direct MCP registration and native plugin installation are alternative integration methods; use `--replace-mcp` when migrating to avoid duplicate tool surfaces.
+All three native plugins bundle the orchestration skill and pin their matching published MCP runtime version. Direct MCP registration and native plugin installation are alternative integration methods; use `--replace-mcp` when migrating to avoid duplicate tool surfaces.
 
 ## Development
 
@@ -434,6 +438,23 @@ Provider adapters normalize only useful structured progress:
 - Antigravity `stream-json`: non-response step state transitions
 
 These become `provider.progress`, `provider.tool_started`, and `provider.tool_completed` events. Exact duplicates within one second are coalesced, and the durable event journal is bounded rather than growing indefinitely.
+
+## Live activity and native sessions
+
+The ordinary control tower should report the agent/job ID on delegation, observed tool activity and partial public output while waiting, then the actual terminal result. `wait` returns current progress on timeout and emits standard MCP progress notifications when the host supplies a progress token. Hosts that do not display these notifications can use 5–10 second waits and report their results. No guessed percentage or hidden reasoning is streamed.
+
+For a direct, host-independent view in your existing terminal:
+
+```bash
+agentmux status
+agentmux watch
+agentmux watch <agent-id-or-job-id>
+agentmux session <agent-id-or-job-id>
+```
+
+Watch reads the same durable state without starting a broker, model or separate window. Ctrl+C stops only the monitor. A single job watch exits at its terminal state. Session prints the native ID, workspace and (if idle and known) native resume command. To inspect an existing native conversation, follow that command after all work ends; it is an interactive native session, not a read-only attachment. Do not concurrently resume it through AgentMux. Native picker/GUI visibility depends on provider/version; AgentMux does not inject external workers into proprietary subagent panels.
+
+On Windows, AgentMux-owned provider/probe/git subprocesses request hidden windows and use redirected stdio; the recommended direct Node registration avoids npm command shims in the host launch path. A native CLI may still create its own windows or an interactive authentication UI. Diagnose actual popup owners rather than suppressing native approval or login.
 
 ## Workspace isolation
 
