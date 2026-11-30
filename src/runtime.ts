@@ -150,22 +150,6 @@ export class JobRuntime {
           agentId: agent.id,
           jobId: job.id,
         });
-        if (job.messageId) {
-          const message = state.messages[job.messageId];
-          if (message) {
-            message.wokenAt = job.startedAt;
-            appendEvent(state, { type: 'message.woken', createdAt: job.startedAt, teamId: agent.teamId, agentId, actorAgentId: message.fromAgentId, jobId, messageId: message.id });
-          }
-        }
-        if (job.delegationId) {
-          const delegation = state.delegations[job.delegationId];
-          if (delegation?.status === 'pending') {
-            delegation.status = 'active';
-            delegation.acceptedAt = job.startedAt;
-            delegation.updatedAt = job.startedAt;
-            appendEvent(state, { type: 'delegation.accepted', createdAt: job.startedAt, teamId: agent.teamId, agentId, actorAgentId: delegation.fromAgentId, jobId, messageId: job.messageId, detail: { delegationId: delegation.id, automatic: true } });
-          }
-        }
         return structuredClone(agent);
       });
       if (!prepared) return;
@@ -257,6 +241,22 @@ export class JobRuntime {
         }
         checkpoint = { ...checkpoint, launchAttempted:true, updatedAt:new Date().toISOString() };
         job.checkpoint = checkpoint;
+        if (job.messageId) {
+          const message = state.messages[job.messageId];
+          if (message) {
+            message.wokenAt = checkpoint.updatedAt;
+            appendEvent(state, { type: 'message.woken', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: message.fromAgentId, jobId, messageId: message.id });
+          }
+        }
+        if (job.delegationId) {
+          const delegation = state.delegations[job.delegationId];
+          if (delegation?.status === 'pending') {
+            delegation.status = 'active';
+            delegation.acceptedAt = checkpoint.updatedAt;
+            delegation.updatedAt = checkpoint.updatedAt;
+            appendEvent(state, { type: 'delegation.accepted', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: delegation.fromAgentId, jobId, messageId: job.messageId, detail: { delegationId: delegation.id, automatic: true } });
+          }
+        }
         agent.model = probe.model;
         agent.executionProfile = profileKey(agent.provider);
         job.executionProfile = agent.executionProfile;
@@ -497,9 +497,11 @@ function finishFailedJob(
   agent.status='error'; agent.activeJobId=undefined; agent.blockedByJobId=job.id;
   agent.updatedAt=now; agent.error=job.error;
   appendEvent(state,{type:job.status==='blocked'?'job.blocked':'job.failed',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:job.id,detail:{code:failure.code,error:failure.message}});
+  let previousBlockedId=job.id;
   for (const queued of Object.values(state.jobs)) {
     if (queued.agentId !== agent.id || queued.status !== 'queued') continue;
-    queued.status='blocked'; queued.finishedAt=now; queued.blockedByJobId=job.id;
+    queued.status='blocked'; queued.finishedAt=now; queued.blockedByJobId=previousBlockedId;
+    previousBlockedId=queued.id;
     queued.failure=makeFailure('DEPENDENCY_BLOCKED','preflight','runtime','Earlier turn blocked: '+job.id);
     queued.error=queued.failure.message;
     if (queued.request) queued.recoveryPrompt=recoveryPrompt(queued.request.prompt);

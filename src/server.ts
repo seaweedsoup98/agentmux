@@ -29,7 +29,7 @@ export function buildServer(manager: AgentManager): McpServer {
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
         'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
-        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Check doctor if a provider fails; do not blindly retry unknown executions.',
+        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Use providers for health/cooldowns; recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
     },
   );
 
@@ -144,6 +144,26 @@ export function buildServer(manager: AgentManager): McpServer {
       } catch (error) {
         return failure(error);
       }
+    },
+  );
+
+  server.registerTool(
+    'recover',
+    {
+      description:'Explicitly recover an interrupted job. retry is only for confirmed pre-launch failures; resume requires a remaining-work prompt; handoff starts a new native session in the same authorized workspace. Unknown execution requires external confirmation. Never blindly replay or change providers.',
+      inputSchema:z.object({
+        job_id:z.string().min(1),
+        mode:z.enum(['retry','resume','handoff']),
+        prompt:z.string().min(1).max(65536).optional(),
+        provider:z.enum(PROVIDERS).optional(),
+        model:z.string().min(1).optional(),
+        refresh_auth:z.boolean().default(true),
+        effects_checked:z.boolean().default(false),
+      }),
+    },
+    async ({job_id,mode,prompt,provider,model,refresh_auth,effects_checked})=>{
+      try{return text(await manager.recover({jobId:job_id,mode,prompt,provider,model,refreshAuth:refresh_auth,effectsChecked:effects_checked}));}
+      catch(error){return failure(error);}
     },
   );
 
