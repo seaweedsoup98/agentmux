@@ -18,7 +18,7 @@
 - Add explicit retry/resume/handoff with linked job IDs and workspace/access retention. Permit opt-in pre-launch fallback only to explicitly allowed, confirmed subscription candidates without known API overrides.
 - Add on-demand native Codex quota RPC, Claude stream/statusline observations and guarded AGY /usage reports. Label unavailable/stale usage; never read provider OAuth credentials.
 - Add local status, optional usage capture, broker-aware doctor, and idle-only broker stop. Reconcile interrupted execution on broker startup.
-- Broker protocol 3 requires closing old sessions and allowing the previous broker to exit before upgrading.
+- Broker protocol 4 requires closing old sessions and allowing the previous broker to exit before upgrading.
 
 ## 0.1.4
 

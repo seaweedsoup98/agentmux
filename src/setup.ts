@@ -405,7 +405,7 @@ async function replaceFile(source: string, destination: string): Promise<void> {
 async function upsertCliMcp(
   command: string,
   addArgs: string[],
-  removeArgs: string[],
+  _removeArgs: string[],
   label: string,
 ): Promise<void> {
   const first = await runCommand(command, addArgs, { timeoutMs: 15_000 });
@@ -424,20 +424,22 @@ async function upsertCliMcp(
     return;
   }
 
-  const removed = await runCommand(command, removeArgs, { timeoutMs: 10_000 });
-  if (removed.exitCode !== 0) {
-    throw new Error(
-      label +
-        ' found an existing entry but could not remove it safely: ' +
-        (removed.error ||
-          removed.stderr ||
-          removed.stdout ||
-          'exit code ' + removed.exitCode),
-    );
-  }
-
-  const retry = await runCommand(command, addArgs, { timeoutMs: 15_000 });
-  assertSuccess(retry, label);
+  // Claude manages its user MCP configuration (which can also contain
+  // unrelated account/project data). Do not delete it and hope a re-add works.
+  // A repeated setup may be left unchanged only after a native get confirms the
+  // exact launch command and arguments; otherwise require scoped migration.
+  const current=await runCommand(command,['mcp','get','agentmux'],{timeoutMs:10000});
+  const expected=addArgs.slice(addArgs.indexOf('--')+1);
+  const lines=current.stdout.split(/\r?\n/);
+  const commandLine=lines.find(l=>/^\s*Command:\s*/i.test(l))?.replace(/^\s*Command:\s*/i,'').trim();
+  const argsLine=lines.find(l=>/^\s*Args:\s*/i.test(l))?.replace(/^\s*Args:\s*/i,'').trim();
+  // Compare only unambiguous renderings, not a substring match.
+  const sameCommand=commandLine===expected[0]||commandLine===JSON.stringify(expected[0]);
+  const expectedArgs=expected.slice(1);
+  const sameArgs=argsLine===JSON.stringify(expectedArgs)||argsLine===renderCommand(expectedArgs)||
+    (expectedArgs.every(a=>!/\s|"/.test(a))&&argsLine===expectedArgs.join(' '));
+  if(current.exitCode===0&&sameCommand&&sameArgs)return;
+  throw new Error(label+' found an existing AgentMux entry; preserve it and update only that entry using the native user-scope MCP configuration, then rerun setup');
 }
 
 function assertSuccess(

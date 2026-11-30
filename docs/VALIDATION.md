@@ -55,6 +55,6 @@ Prior Windows evidence at commit 1ff7c54: 83/83 tests, four authenticated Codex/
 
 ## Release gate
 
-Keep the PR as a draft until CI and actual provider round trips pass. Merging the version bump into main triggers npm publishing. Close old AgentMux hosts and let the previous broker exit before upgrading; protocol 3 refuses incompatible brokers.
+Keep the PR as a draft until CI and actual provider round trips pass. Merging the version bump into main triggers npm publishing. Close old AgentMux hosts and let the previous broker exit before upgrading; protocol 4 refuses incompatible brokers. Earlier v0.2 test candidates also need to stop their old broker using the old checkout (or allow it to exit) before starting this build.
 
 No new runtime dependency, dashboard, tmux, database, or standalone model API is required. Benchmark real cold/warm latency and RSS/CPU before considering more infrastructure or replacing MCP.

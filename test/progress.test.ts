@@ -40,3 +40,19 @@ test('wait exposes actual activity and terminal output, with monotone live updat
     assert.equal(scoped.some(p=>p.agentId===other.agent.id),false);
   }finally{await manager.shutdown();process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
 });
+
+
+test('watch retains a previously observed job through completion even when a later job becomes latest',async()=>{
+  const now=new Date().toISOString();
+  const state={version:5 as const,agents:{a:{id:'a',provider:'codex' as const,cwd:process.cwd(),access:'read-only' as const,status:'running' as const,latestJobId:'j_one',createdAt:now,updatedAt:now}},jobs:{j_one:{id:'j_one',agentId:'a',status:'running' as const,createdAt:now,startedAt:now}},teams:{},messages:{},delegations:{},events:[],nextEventSeq:1};
+  const next=structuredClone(state) as import('../src/types.js').AgentmuxState;
+  next.jobs.j_one.status='succeeded';next.jobs.j_one.finishedAt=now;next.jobs.j_one.response='first completed';
+  next.jobs.j_two={id:'j_two',agentId:'a',status:'succeeded',createdAt:now,finishedAt:now,response:'second completed'};
+  next.agents.a.latestJobId='j_two';next.agents.a.status='idle';
+  const stop=new AbortController(),lines:string[]=[];
+  let reads=0;
+  await watchJobs(async()=>reads++===0?state:next,{intervalMs:1,signal:stop.signal,emit:line=>{lines.push(line);if(line.includes('second completed'))stop.abort();}});
+  assert.ok(lines.some(l=>l.includes('j_one')&&l.includes('running')));
+  assert.ok(lines.some(l=>l.includes('j_one')&&l.includes('succeeded')&&l.includes('first completed')));
+  assert.ok(lines.some(l=>l.includes('j_two')&&l.includes('succeeded')));
+});
