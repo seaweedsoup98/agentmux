@@ -170,6 +170,7 @@ export class JobRuntime {
         job.ownerMode = this.owner.mode;
         job.startedAt = new Date().toISOString();
         job.provider = agent.provider;
+        job.activity={label:'checking provider',at:job.startedAt};
         job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
         appendEvent(state, {
           type: 'job.started',
@@ -269,6 +270,7 @@ export class JobRuntime {
         }
         checkpoint = { ...checkpoint, launchAttempted:true, updatedAt:new Date().toISOString() };
         job.checkpoint = checkpoint;
+        job.activity={label:'launching native provider',at:checkpoint.updatedAt};
         if (job.messageId) {
           const message = state.messages[job.messageId];
           if (message) {
@@ -321,6 +323,10 @@ export class JobRuntime {
           const liveAgent = state.agents[agentId], liveJob = state.jobs[jobId];
           if (!liveAgent || !liveJob || liveJob.status !== 'running' || liveJob.ownerInstanceId !== this.owner.instanceId) return;
           liveJob.checkpoint = checkpoint;
+          const last=updates.at(-1);
+          if(last){liveJob.activity={label:redactDiagnostic(last.label??last.kind,120),state:last.state?redactDiagnostic(last.state,80):last.kind,at:new Date().toISOString()};}
+          else if(observed.response!==undefined){liveJob.activity={label:'assistant output',at:new Date().toISOString()};}
+          else if(observed.sessionId){liveJob.activity={label:'native session connected',at:new Date().toISOString()};}
           if (checkpoint.nativeSessionId && !sessionMismatch) {
             liveJob.nativeSessionId = checkpoint.nativeSessionId;
             liveAgent.nativeSessionId = checkpoint.nativeSessionId;

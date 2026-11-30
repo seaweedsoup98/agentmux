@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { runCommand, type CommandResult } from './command.js';
-import { configureHost, resolveRuntimeSpec, removeAntigravityMcpEntry } from './setup.js';
+import { configureHost, resolveRuntimeSpec, removeAntigravityMcpEntry, type RuntimeSpec } from './setup.js';
 import type { ProviderName } from './types.js';
 
 const MARKETPLACE_REPO = 'seaweedsoup98/agentmux';
@@ -17,6 +17,7 @@ export interface PluginInstallOptions {
   dryRun?: boolean;
   replaceMcp?: boolean;
   homeDir?: string;
+  runtime?: RuntimeSpec;
 }
 
 export interface PluginInstallAction {
@@ -72,6 +73,7 @@ export async function installNativePlugins(
           dryRun: Boolean(options.dryRun),
           replaceMcp: Boolean(options.replaceMcp),
           homeDir,
+          executable: provider.executable??provider.command,
         },
       );
       actions.push(action);
@@ -87,7 +89,7 @@ export async function installNativePlugins(
           throw new Error('Plugin state could not be confirmed absent; disable/remove only the old AgentMux plugin, then run setup');
         const current=(await doctorHosts([provider],homeDir))[0];
         if(current?.pluginConfigured)throw new Error('AgentMux plugin remains configured; avoid duplicate registration');
-        const direct=await configureHost(host,await resolveRuntimeSpec(),false,homeDir,provider.executable);
+        const direct=await configureHost(host,options.runtime??await resolveRuntimeSpec(),false,homeDir,provider.executable);
         actions.push({host,status:'installed',method:'direct',commands:[],directMcpRemoved:false,
           detail:'Native plugin failed; direct MCP and personal assets configured. '+direct.detail+' | '+original});
       }catch(fallbackError){
@@ -107,8 +109,9 @@ async function installOne(
   host: ProviderName,
   pluginConfigured: boolean,
   directMcpConfigured: boolean,
-  options: Required<Pick<PluginInstallOptions, 'dryRun' | 'replaceMcp' | 'homeDir'>>,
+  options: Required<Pick<PluginInstallOptions, 'dryRun' | 'replaceMcp' | 'homeDir'>>&{executable:string},
 ): Promise<PluginInstallAction> {
+  const runNative=(_command:string,args:string[],opts:Parameters<typeof runCommand>[2])=>runCommand(options.executable,args,opts);
   const commands: string[] = [];
   let installed = false;
 
@@ -138,14 +141,14 @@ async function installOne(
     );
 
     if (!options.dryRun && !pluginConfigured) {
-      const added = await runCommand(marketplaceAdd[0]!, marketplaceAdd.slice(1), {
+      const added = await runNative(marketplaceAdd[0]!, marketplaceAdd.slice(1), {
         timeoutMs: COMMAND_TIMEOUT_MS,
       });
       if (added.exitCode !== 0) {
         if (!isAlreadyConfigured(added)) {
           assertSuccess(added, 'codex plugin marketplace add');
         }
-        const upgraded = await runCommand(
+        const upgraded = await runNative(
           marketplaceUpgrade[0]!,
           marketplaceUpgrade.slice(1),
           { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -153,7 +156,7 @@ async function installOne(
         assertSuccess(upgraded, 'codex plugin marketplace upgrade');
       }
 
-      const plugin = await runCommand(pluginAdd[0]!, pluginAdd.slice(1), {
+      const plugin = await runNative(pluginAdd[0]!, pluginAdd.slice(1), {
         timeoutMs: COMMAND_TIMEOUT_MS,
       });
       if (plugin.exitCode !== 0 && !isAlreadyConfigured(plugin)) {
@@ -211,14 +214,14 @@ async function installOne(
     );
 
     if (!options.dryRun && !pluginConfigured) {
-      const added = await runCommand(marketplaceAdd[0]!, marketplaceAdd.slice(1), {
+      const added = await runNative(marketplaceAdd[0]!, marketplaceAdd.slice(1), {
         timeoutMs: COMMAND_TIMEOUT_MS,
       });
       if (added.exitCode !== 0) {
         if (!isAlreadyConfigured(added)) {
           assertSuccess(added, 'claude plugin marketplace add');
         }
-        const updated = await runCommand(
+        const updated = await runNative(
           marketplaceUpdate[0]!,
           marketplaceUpdate.slice(1),
           { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -226,7 +229,7 @@ async function installOne(
         assertSuccess(updated, 'claude plugin marketplace update');
       }
 
-      const plugin = await runCommand(
+      const plugin = await runNative(
         pluginInstall[0]!,
         pluginInstall.slice(1),
         { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -235,7 +238,7 @@ async function installOne(
         if (!isAlreadyConfigured(plugin)) {
           assertSuccess(plugin, 'claude plugin install');
         }
-        const updated = await runCommand(
+        const updated = await runNative(
           pluginUpdate[0]!,
           pluginUpdate.slice(1),
           { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -247,7 +250,7 @@ async function installOne(
     }
 
     if (!options.dryRun) {
-      const enabled = await runCommand(
+      const enabled = await runNative(
         pluginEnable[0]!,
         pluginEnable.slice(1),
         { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -283,7 +286,7 @@ async function installOne(
 
         if (pluginConfigured) {
           commands.push(renderCommand(pluginUninstall));
-          const removed = await runCommand(
+          const removed = await runNative(
             pluginUninstall[0]!,
             pluginUninstall.slice(1),
             { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -293,7 +296,7 @@ async function installOne(
 
         const stagedInstall = ['agy', 'plugin', 'install', stagedBundle];
         commands.push(renderCommand(stagedInstall));
-        const plugin = await runCommand(
+        const plugin = await runNative(
           stagedInstall[0]!,
           stagedInstall.slice(1),
           { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -307,7 +310,7 @@ async function installOne(
       }
 
       commands.push(renderCommand(pluginEnable));
-      const enabled = await runCommand(
+      const enabled = await runNative(
         pluginEnable[0]!,
         pluginEnable.slice(1),
         { timeoutMs: COMMAND_TIMEOUT_MS },
@@ -329,7 +332,7 @@ async function installOne(
       if (host === 'antigravity') {
         directMcpRemoved = await removeAntigravityMcpEntry(options.homeDir);
       } else if (removal.command) {
-        const result = await runCommand(
+        const result = await runNative(
           removal.command[0]!,
           removal.command.slice(1),
           { timeoutMs: COMMAND_TIMEOUT_MS },

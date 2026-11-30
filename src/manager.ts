@@ -6,6 +6,7 @@ import { LocalExecutionController } from './execution.js';
 import { inspectProviderModels } from './models.js';
 import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
 import { reconcileExecutionState } from './reconciliation.js';
+import { describeJob,type JobProgress } from './progress.js';
 import { StateStore } from './state.js';
 import {
   applyWorktree,
@@ -1008,7 +1009,8 @@ export class AgentManager {
   async wait(
     jobIds: string[],
     timeoutMs = 30_000,
-  ): Promise<{ jobs: AgentJob[]; timedOut: boolean }> {
+    options: { onProgress?:(jobs:JobProgress[])=>void|Promise<void>;signal?:AbortSignal } = {},
+  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
     const ids = [...new Set(jobIds)];
     const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
     const deadline = Date.now() + timeout;
@@ -1059,12 +1061,24 @@ export class AgentManager {
       });
     }
     try {
+      let lastReport=0,lastKey='';
       while (true) {
-        const jobs = getJobs(await this.store.load()).map(publicJob);
-        if (jobs.every((job) => !isPendingJob(job))) return { jobs, timedOut: false };
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) return { jobs, timedOut: true };
-        await new Promise((resolve) => setTimeout(resolve, Math.min(250, remaining)));
+        if(options.signal?.aborted)throw new Error('Wait canceled; delegated jobs continue until explicitly canceled');
+        const state=await this.store.load();
+        const stored=getJobs(state);
+        const jobs=stored.map(publicJob);
+        const progress=stored.map(job=>describeJob(job,this.requireAgent(state,job.agentId)));
+        const terminal=jobs.every(job=>!isPendingJob(job));
+        const key=JSON.stringify(progress.map(p=>[p.status,p.phase,p.activity,p.nativeSessionId,p.lastOutput,p.code]));
+        const now=Date.now();
+        if(options.onProgress&&(terminal||now-lastReport>=10000||key!==lastKey&&now-lastReport>=1000)){
+          await Promise.resolve().then(()=>options.onProgress!(progress)).catch(()=>undefined);
+          lastReport=now;lastKey=key;
+        }
+        if(terminal)return {jobs,timedOut:false,progress};
+        const remaining=deadline-Date.now();
+        if(remaining<=0)return {jobs,timedOut:true,progress};
+        await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
       }
     } finally {
       if (waiterId) await this.store.transaction((state) => {

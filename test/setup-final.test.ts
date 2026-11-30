@@ -38,7 +38,7 @@ test('AGY failed plugin install falls back to direct MCP and read-only profile, 
     const dry=await installNativePlugins({hosts:['antigravity'],homeDir:home,dryRun:true});
     assert.equal(dry.actions[0].status,'planned');
     assert.equal(JSON.parse(await readFile(path,'utf8')).mcpServers.agentmux.command,'old');
-    const result=await installNativePlugins({hosts:['antigravity'],homeDir:home,replaceMcp:true});
+    const result=await installNativePlugins({hosts:['antigravity'],homeDir:home,replaceMcp:true,runtime:{command:process.execPath,args:['candidate.js'],source:'local'}});
     assert.equal(result.ok,true,JSON.stringify(result));
     assert.equal(result.actions[0].method,'direct');
     assert.equal(result.actions[0].directMcpRemoved,false);

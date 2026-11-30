@@ -107,6 +107,8 @@ export interface AgentJob {
   stderr?: string;
   failure?: ProviderFailure;
   checkpoint?: JobCheckpoint;
+  /** Last observed native activity; not a guessed completion percentage. */
+  activity?: { label:string; state?:string; at:string };
   /** Retained only for interrupted work, not a provider conversation dump. */
   recoveryPrompt?: string;
   recoveryOf?: string;

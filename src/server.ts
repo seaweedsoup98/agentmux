@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { AgentManager } from './manager.js';
+import { progressLine } from './progress.js';
 import { ACCESS_MODES, DELEGATION_STATUSES, EVENT_TYPES, PROVIDERS, WORKSPACE_MODES } from './types.js';
 
 function text(value: unknown) {
@@ -29,7 +30,7 @@ export function buildServer(manager: AgentManager): McpServer {
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
         'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
-        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
+        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Report worker IDs immediately after spawn. Use wait with 5–10 second intervals when progress notifications are not visible, summarize actual activity/partial output and keep waiting until terminal unless explicitly detached. Do not say a queued/running job finished. Show failures and native session IDs. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
     },
   );
 
@@ -397,18 +398,25 @@ export function buildServer(manager: AgentManager): McpServer {
     'wait',
     {
       description:
-        'Wait for one or more queued/running jobs to become terminal. Circular blocking waits are rejected. Timeout is capped at 60 seconds.',
+        'Wait for terminal jobs, return actual current progress even at timeout, and send MCP progress notifications if the client requests them. Circular waits are rejected. Keep reporting until completion; timeout is not job cancellation.',
       inputSchema: z.object({
         job_ids: z.array(z.string().min(1)).min(1).max(32),
         timeout_ms: z.number().int().min(0).max(60_000).default(30_000),
       }),
     },
-    async ({ job_ids, timeout_ms }) => {
+    async ({ job_ids, timeout_ms },ctx) => {
       try {
-        return text(await manager.wait(job_ids, timeout_ms));
-      } catch (error) {
-        return failure(error);
-      }
+        const token=ctx.mcpReq._meta?.progressToken;
+        let sequence=0;
+        return text(await manager.wait(job_ids,timeout_ms,{
+          signal:ctx.mcpReq.signal,
+          ...(token===undefined?{}:{onProgress:async jobs=>{
+            await ctx.mcpReq.notify({method:'notifications/progress',params:{
+              progressToken:token,progress:++sequence,message:jobs.map(progressLine).join('\n').slice(0,4096),
+            }});
+          }}),
+        }));
+      } catch(error){return failure(error);}
     },
   );
 

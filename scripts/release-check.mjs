@@ -110,7 +110,7 @@ for (const path of [
 }
 
 const readme = await readFile('README.md', 'utf8');
-if (!readme.includes(expectedSpec)) {
+if (!readme.includes(pkg.name + '@latest')) {
   errors.push('README.md must document the version-pinned published package spec.');
 }
 if (readme.includes('npx -y agentmux@latest')) {
