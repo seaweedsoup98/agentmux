@@ -285,14 +285,17 @@ export interface UsageWindow {
   resetsAt?: string;
   status?: string;
   durationMinutes?: number;
+  observedAt?: string;
 }
 
 export interface UsageSnapshot {
   provider: ProviderName;
-  source: 'codex-app-server' | 'claude-stream' | 'agy-report';
+  source: 'codex-app-server' | 'claude-stream' | 'claude-statusline' | 'agy-report';
   observedAt: string;
   windows: UsageWindow[];
   ordinaryUsageAllowed?: boolean;
+  /** Native report, not inferred numerical quota. */
+  report?: string;
 }
 
 export interface ProviderOutput {

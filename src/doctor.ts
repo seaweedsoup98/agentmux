@@ -195,7 +195,7 @@ async function checkAuth(
   }
   if (result.exitCode === 0 && !result.timedOut) {
     const method = String(data?.authMethod ?? data?.auth_method ?? '').toLowerCase();
-    const subscription = /chatgpt|claude\.ai|subscription|oauth/.test(method) || /Logged in using ChatGPT/i.test(output);
+    const subscription = /chatgpt|claude\.ai|subscription/.test(method) || /Logged in using ChatGPT/i.test(output) || (method==='oauth' && /^(pro|max|ultra|team|enterprise)$/i.test(String(data?.subscriptionType??data?.subscription_type??'')));
     const api = /api.?key|bedrock|vertex|foundry/.test(method) || /Logged in using an API key/i.test(output);
     return { state: 'ready', method: api ? 'api' : subscription ? 'subscription' : 'unknown' };
   }

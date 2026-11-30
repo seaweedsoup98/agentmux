@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtemp,mkdir,rm,readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join,delimiter,dirname } from 'node:path';
+import { parseCodexRateLimits,parseClaudeStatusline,readCodexUsage,readAgyUsage } from '../src/usage.js';
+import { discoverExecutable } from '../src/discovery.js';
+import { writeFakeCommand } from './helpers.js';
+
+test('Codex official quota buckets preserve distinct windows and do not duplicate legacy bucket',()=>{
+  const snapshot=parseCodexRateLimits({rateLimits:{limitId:'codex',primary:{usedPercent:99}},rateLimitsByLimitId:{
+    codex:{limitId:'codex',primary:{usedPercent:25,windowDurationMins:300,resetsAt:1900000000},secondary:{usedPercent:42}},
+    other:{limitId:'other',primary:{usedPercent:0},secondary:null},
+  }});
+  assert.equal(snapshot?.windows.length,3);
+  assert.deepEqual(snapshot?.windows.map(w=>w.usedPercent),[25,42,0]);
+  assert.equal(snapshot?.windows[0].durationMinutes,300);
+  assert.equal(snapshot?.windows[0].resetsAt,new Date(1900000000*1000).toISOString());
+  assert.equal(parseCodexRateLimits({rateLimits:{primary:{usedPercent:-1}}}),undefined);
+});
+
+test('Claude native statusline leaves absent windows and percentages unknown',()=>{
+  const snapshot=parseClaudeStatusline({rate_limits:{five_hour:{used_percentage:0,resets_at:1900000000},seven_day:{resets_at:1900000001}}});
+  assert.equal(snapshot?.windows[0].usedPercent,0);
+  assert.equal(snapshot?.windows[1].usedPercent,undefined);
+  assert.equal(parseClaudeStatusline({}),undefined);
+});
+
+test('Codex probe calls only initialization/account/limit RPCs and never model turns',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agentmux-usage-'));const bin=join(root,'bin');await mkdir(bin);
+  const log=join(root,'calls.txt'),old=process.env.PATH;
+  await writeFakeCommand(bin,'codex',[
+    '#!/usr/bin/env node',
+    "const fs=require('node:fs'),rl=require('node:readline').createInterface({input:process.stdin});",
+    "rl.on('line',line=>{const e=JSON.parse(line);fs.appendFileSync("+JSON.stringify(log)+",e.method+'\\n');",
+    "if(e.method==='initialize')console.log(JSON.stringify({id:e.id,result:{}}));",
+    "else if(e.method==='account/read')console.log(JSON.stringify({id:e.id,result:{account:{type:'chatgpt',email:'private@example.invalid'}}}));",
+    "else if(e.method==='account/rateLimits/read')console.log(JSON.stringify({id:e.id,result:{rateLimits:{limitId:'codex',primary:{usedPercent:57}}}}));",
+    "});",
+  ].join('\n'));
+  process.env.PATH=bin+delimiter+dirname(process.execPath);
+  try{
+    const executable=(await discoverExecutable('codex')).executable!;
+    const result=await readCodexUsage(executable,5000,root);
+    assert.equal(result.snapshot?.windows[0].usedPercent,57);
+    assert.ok(!JSON.stringify(result).includes('private@example.invalid'));
+    assert.equal(await readFile(log,'utf8'),'initialize\ninitialized\naccount/read\naccount/rateLimits/read\n');
+  }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});
+
+test('AGY quota probe does not invoke print when slash command handling is unverified',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agentmux-agy-usage-'));const bin=join(root,'bin');await mkdir(bin);
+  const log=join(root,'calls.txt'),old=process.env.PATH;
+  await writeFakeCommand(bin,'agy',[
+    '#!/usr/bin/env node',
+    "require('node:fs').appendFileSync("+JSON.stringify(log)+",JSON.stringify(process.argv.slice(2))+'\\n');",
+    "if(process.argv.includes('--help'))console.log('Usage: agy -p prompt');",
+  ].join('\n'));
+  process.env.PATH=bin+delimiter+dirname(process.execPath);
+  try{
+    const executable=(await discoverExecutable('antigravity')).executable!;
+    const result=await readAgyUsage(executable,3000,root);
+    assert.equal(result.snapshot,undefined);
+    assert.match(result.note??'',/skipped/);
+    assert.equal(await readFile(log,'utf8'),'["--help"]\n');
+  }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});

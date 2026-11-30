@@ -9,6 +9,8 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   blocks: ProviderBlock[];
   usage?: UsageSnapshot;
   usageHint?: string;
+  usageFreshness?: 'observed' | 'stale' | 'unknown';
+  usageNote?: string;
 }
 const HEALTH_TTL = 30_000;
 const MISSING_TTL = 5_000;
@@ -74,12 +76,13 @@ export class ProviderRegistry {
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
       const usage = state.providerUsage?.[usageKey(provider)];
-      return { ...health, profile, blocks, usage,
+      const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>120_000?'stale':'observed') : 'unknown';
+      return { ...health, profile, blocks, usage, usageFreshness,
         availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
         available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
         usageHint: provider === 'codex' ? 'Use providers(usage=true) for the native App Server rate limits.'
-          : provider === 'claude' ? 'Observed stream events only; use the native statusline for any unavailable percentage.'
-          : 'Use /usage in the native CLI; no machine-readable percentage is assumed.',
+          : provider === 'claude' ? 'Observed stream events or optional official statusline feed; unavailable usage stays unknown.'
+          : 'Use providers(usage=true) for the native /usage report when supported; no percentage is inferred from text.',
       };
     }));
   }
@@ -132,10 +135,10 @@ export function rememberUsage(state: AgentmuxState, snapshot: UsageSnapshot): vo
   const k = usageKey(snapshot.provider);
   const previous = store[k];
   const windows = new Map<string, UsageSnapshot['windows'][number]>();
-  if (snapshot.source === 'claude-stream' && previous?.source === snapshot.source) {
-    for (const w of previous.windows) if (!w.resetsAt || Date.parse(w.resetsAt) > Date.now()) windows.set(w.pool + ':' + w.window, w);
+  if (snapshot.provider === 'claude' && previous) {
+    for (const w of previous.windows) if (!w.resetsAt || Date.parse(w.resetsAt) > Date.now()) windows.set(w.pool + ':' + w.window, {...w, observedAt:w.observedAt??previous.observedAt});
   }
-  for (const w of snapshot.windows) windows.set(w.pool + ':' + w.window, w);
+  for (const w of snapshot.windows) windows.set(w.pool + ':' + w.window, {...w,observedAt:w.observedAt??snapshot.observedAt});
   store[k] = { ...snapshot, windows: [...windows.values()].slice(-16) };
   const ids = Object.keys(store).sort((a,b) => store[a].observedAt.localeCompare(store[b].observedAt));
   for (const id of ids.slice(0, Math.max(0,ids.length - 24))) delete store[id];

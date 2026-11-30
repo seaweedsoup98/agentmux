@@ -9,6 +9,8 @@ import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } f
 import { setTimeout as delay } from 'node:timers/promises';
 import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
+import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
+import type { RuntimeProviderHealth } from './provider-health.js';
 import type {
   AgentSession,
   AgentJob,
@@ -27,6 +29,7 @@ export class JobRuntime {
   private scanTimer?: ReturnType<typeof setInterval>;
   private readonly scheduled = new Set<string>();
   private readonly registry = new ProviderRegistry();
+  private readonly usageProbes = new Map<ProviderName,Promise<UsageProbe>>();
 
   constructor(
     private readonly store: StateStore,
@@ -34,8 +37,31 @@ export class JobRuntime {
     private readonly runner = new ProcessRunner(),
   ) {}
 
-  async providers(options: ProviderHealthOptions = {}) {
-    return this.registry.all(await this.store.load(), options);
+  async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
+    const health=await this.registry.all(await this.store.load(), options);
+    if(!options.usage)return health;
+    return Promise.all(health.map(async item=>{
+      if(item.provider==='claude'||!item.executable||!item.installed||item.auth==='required')return item;
+      if(!options.refresh&&item.usage&&Date.now()-Date.parse(item.usage.observedAt)<60_000)return item;
+      let probe=this.usageProbes.get(item.provider);
+      if(!probe){
+        probe=item.provider==='codex'?readCodexUsage(item.executable):readAgyUsage(item.executable);
+        this.usageProbes.set(item.provider,probe);
+      }
+      try {
+        const result=await probe;
+        if(result.snapshot){
+          const snapshot=result.snapshot;
+          await this.store.transaction(state=>rememberUsage(state,snapshot));
+          return {...item,usage:snapshot,usageFreshness:'observed' as const};
+        }
+        return {...item,usageNote:result.note,usageFreshness:item.usage?'stale' as const:'unknown' as const};
+      }catch{
+        return {...item,usageNote:'Native quota probe failed',usageFreshness:item.usage?'stale' as const:'unknown' as const};
+      }finally{
+        if(this.usageProbes.get(item.provider)===probe)this.usageProbes.delete(item.provider);
+      }
+    }));
   }
 
   async models(provider: ProviderName, query?: string) {
