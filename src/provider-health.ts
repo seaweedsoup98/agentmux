@@ -25,7 +25,7 @@ export class ProviderRegistry {
   invalidate(provider: ProviderName) { this.cache.delete(provider); }
 
   knownAlternatives(state: AgentmuxState, excluded: ProviderName): ProviderName[] {
-    return PROVIDERS.filter(p => p !== excluded && this.cache.get(p)?.health.auth === 'ready' && this.cache.get(p)?.health.available === true &&
+    return PROVIDERS.filter(p => p !== excluded && this.cache.get(p)?.health.auth === 'ready' && this.cache.get(p)?.health.authMethod === 'subscription' && this.cache.get(p)?.health.available === true &&
       this.cache.get(p)!.expires > Date.now() && !activeBlock(state,p));
   }
 

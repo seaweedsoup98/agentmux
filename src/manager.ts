@@ -467,7 +467,7 @@ export class AgentManager {
         throw new Error('Only the current blocked job or an explicitly blocked dependency may be recovered');
       }
       const uncertain=old.status==='unknown'||agent.recoveryRequired===true;
-      const notLaunched=old.checkpoint?.launchAttempted===false || (old.failure?.phase==='preflight' && old.failure.safeToRetry);
+      const notLaunched=old.checkpoint?.launchAttempted!==true && (old.checkpoint?.launchAttempted===false || (old.failure?.phase==='preflight' && old.failure.safeToRetry));
       if (uncertain && (!options.effectsChecked || caller)) throw new Error('Unknown execution requires external confirmation of process termination and effects before recovery');
       if (!notLaunched && !options.effectsChecked) throw new Error('Inspect partial work and confirm effects_checked before recovery');
       if (options.mode==='retry' && (!notLaunched || uncertain)) throw new Error('Retry requires a confirmed pre-launch failure; use resume or handoff after inspection');

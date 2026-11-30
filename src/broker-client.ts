@@ -43,6 +43,10 @@ export class BrokerExecutionController implements ExecutionController {
     return new BrokerExecutionController(statePath, endpoint, token, owner);
   }
 
+  static fromExisting(statePath:string,endpoint:string,token:string,owner:ExecutionOwner):BrokerExecutionController {
+    return new BrokerExecutionController(statePath,endpoint,token,owner);
+  }
+
   async submit(request: ExecutionRequest): Promise<void> {
     await this.call({ type: 'run', request });
   }
@@ -244,9 +248,7 @@ export async function existingBroker(statePath:string):Promise<BrokerExecutionCo
     if(code==='ENOENT'||code==='ECONNREFUSED')return undefined;
     throw error;
   }
-  compatibleOwner(response);
-  // create() repeats hello under the normal controller contract; no credential is copied.
-  return BrokerExecutionController.create(statePath);
+  return BrokerExecutionController.fromExisting(statePath,endpoint,token,compatibleOwner(response));
 }
 
 export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-running'>{

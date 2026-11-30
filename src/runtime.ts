@@ -352,7 +352,7 @@ export class JobRuntime {
         if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
         const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
         job.exitCode = processResult.exitCode;
-        job.response = parsed.response ?? checkpoint.partialResponse;
+        job.response = failure ? (checkpoint.partialResponse ?? (selected.provider==='antigravity' && parsed.response ? redactDiagnostic(parsed.response,8192) : undefined)) : parsed.response ?? checkpoint.partialResponse;
         job.stderr = processResult.stderr.trim() ? redactDiagnostic(processResult.stderr,8192) : undefined;
         if (!sessionMismatch && checkpoint.nativeSessionId) {
           job.nativeSessionId = checkpoint.nativeSessionId;
@@ -545,11 +545,11 @@ function finishFailedJob(
     if (queued.agentId !== agent.id || queued.status !== 'queued') continue;
     queued.status='blocked'; queued.finishedAt=now; queued.blockedByJobId=previousBlockedId;
     previousBlockedId=queued.id;
-    queued.failure=makeFailure('DEPENDENCY_BLOCKED','preflight','runtime','Earlier turn blocked: '+job.id);
+    queued.failure=makeFailure('DEPENDENCY_BLOCKED','preflight','runtime','Earlier turn blocked: '+queued.blockedByJobId);
     queued.error=queued.failure.message;
     if (queued.request) queued.recoveryPrompt=recoveryPrompt(queued.request.prompt);
     queued.request=undefined;
-    appendEvent(state,{type:'job.blocked',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:queued.id,detail:{code:'DEPENDENCY_BLOCKED',blockedBy:job.id}});
+    appendEvent(state,{type:'job.blocked',createdAt:now,teamId:agent.teamId,agentId:agent.id,jobId:queued.id,detail:{code:'DEPENDENCY_BLOCKED',blockedBy:queued.blockedByJobId!}});
   }
 }
 
