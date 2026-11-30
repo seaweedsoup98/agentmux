@@ -28,6 +28,7 @@ interface ProviderReport {
 const args = process.argv.slice(2);
 const liveMcp = args.includes('--mcp');
 const matrix = args.includes('--matrix') || liveMcp;
+const includeSame = args.includes('--include-same');
 const explicitProviders = parseProviders(args);
 const delayMs = Math.max(
   0,
@@ -127,7 +128,7 @@ try {
     });
   }
 
-  if (liveMcp && selected.length < 2) cases.push({ name: 'mcp:provider-count', ok: false, durationMs: 0, detail: 'Select at least two installed providers' });
+  if (liveMcp && selected.length < (includeSame ? 1 : 2)) cases.push({ name: 'mcp:provider-count', ok: false, durationMs: 0, detail: includeSame ? 'Select at least one installed provider' : 'Select at least two installed providers' });
   if (matrix) {
     for (const parentProvider of selected) {
       if (
@@ -136,7 +137,7 @@ try {
       ) continue;
       for (const childProvider of selected) {
         if (
-          parentProvider === childProvider ||
+          (!includeSame && parentProvider === childProvider) ||
           unavailableSelected.includes(childProvider) ||
           authRequiredSelected.includes(childProvider)
         ) {
@@ -251,6 +252,7 @@ const report = {
   generatedAt: new Date().toISOString(),
   matrix,
   liveMcp,
+  includeSame,
   delayMs,
   timeoutMs,
   selectedProviders: selected,

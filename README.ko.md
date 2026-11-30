@@ -134,9 +134,10 @@ MCP server는 provider-neutral session API를 제공합니다.
 - `list` — local session 목록
 - `kill` — 실행 중 job 취소 및 session 종료
 - `team_create`, `team_status`, `team_list` — session 그룹과 supervision 구조 관리
-- `providers` — 지원 runtime adapter 확인
+- `providers` — 실제 실행 owner의 CLI·인증·capability·관측 quota·cooldown 확인
 - `models` — provider model 이름 확인. Antigravity는 `agy models`에서 실제 목록을 동적으로 읽고 자연어식 모델명을 canonical slug로 해석
-- `doctor` — provider 설치/auth 상태와 MCP host 설정 확인
+- `doctor` — broker/host 상태 및 MCP 설정 비교
+- `recover` — 중단 job의 명시적 재시도·재개·인수인계
 
 각 provider의 native session ID를 그대로 보존합니다.
 
@@ -268,6 +269,40 @@ Antigravity: agy를 interactive하게 한 번 실행해 로그인
 runtime에서 executable 누락이나 인증 오류로 보이는 실패가 발생하면 대응 방법도 함께 표시합니다.
 
 setup이 npx cache에서 실행되는 경우 ephemeral cache path를 MCP에 고정하지 않고 `npx -y @jiho.ko/agentmux@latest`를 stable MCP launch command로 등록합니다.
+
+## Provider 호환성과 복구
+
+AgentMux는 CLI를 임의로 설치하거나 로그인하지 않으며, OAuth 토큰을 직접 저장·갱신하지 않습니다. 작업 실행 전 실제 실행 owner에서 CLI 경로, 인증, 지원 기능을 검사합니다. 인증이나 capability를 확인할 수 없는 경우는 unknown으로 구분하며 실제 실행 성공을 보장하지 않습니다.
+
+- `providers(refresh=true,details=true)`로 CLI 및 인증 상태, 광고된 기능을 갱신합니다. help flag 존재 자체가 OS-level 권한 enforcement를 보장하지는 않습니다.
+- `providers(usage=true)`는 필요할 때만 Codex 공식 App Server quota RPC, Claude stream event 또는 선택적 statusline feed, 지원이 확인된 AGY native /usage 보고서를 조회합니다. 미확인 값을 추정하지 않으며 관측 시각·stale 여부를 표시합니다.
+- 오류의 code, phase, evidence source, action, safeToRetry와 가능한 reset 시각을 반환합니다. 일반적인 429만으로 구독 quota 소진이라고 단정하지 않습니다. cooldown은 provider·local execution profile·model 기준의 보수적 관측입니다.
+- 실행 전 안전한 probe만 최대 두 번 재시도합니다(30초 예산). 실제 model turn은 자동 재실행하지 않습니다. 실패한 turn의 후속 대기 작업을 차단하고 원래 작업·native ID·부분 응답·도구 활동 증거를 보존합니다.
+- 기본 fallbackPolicy는 suggest이며, 명시한 provider를 자동 변경하지 않습니다. auto는 fallbackProviders 명시, provider 전용 model/effort 미지정, 구독 인증 확인 및 알려진 API override 없음, 최초 native turn 실행 전 실패 조건에서만 동작합니다. 모든 native 설정의 결제 방식까지 보증하는 기능은 아닙니다.
+- recover는 retry(실행 전 실패), resume(기존 native session에 남은 작업 지시), handoff(명시한 provider의 새 session)를 지원합니다. 실행 이후에는 효과를 검토하고 effects_checked=true를 명시해야 합니다. unknown 실행은 외부 control tower가 종료와 효과를 확인해야 합니다. 이전 작업과 새 복구 job은 연결되며, 같은 logical worker와 workspace/access를 유지합니다. 이전 provider의 native session ID를 다른 provider로 전달하지 않습니다.
+
+```json
+{"job_id":"j_example","mode":"retry","refresh_auth":true}
+{"job_id":"j_example","mode":"resume","prompt":"남은 검토만 이어서 수행","effects_checked":true}
+{"job_id":"j_example","mode":"handoff","provider":"claude","prompt":"기존 결과를 확인하고 남은 작업 수행","effects_checked":true}
+```
+
+같은 original job에 중복 recover를 요청하면 기존 복구 job을 반환합니다. 그 복구 job이 실패했다면 새로운 실패 job ID를 대상으로 판단합니다. 복구 prompt와 부분 응답은 제한된 크기로 local state에 남으므로 state 파일을 보호해야 합니다.
+
+### 로컬 진단 명령
+
+```sh
+agentmux doctor --json
+agentmux doctor --usage
+agentmux status --json
+agentmux broker stop
+```
+
+CLI 설치나 PATH 변경 후 기존 broker와 shell 환경이 다를 수 있습니다. 활성 작업을 먼저 완료하거나 취소하고, 이전 host를 닫은 뒤 idle broker를 종료하고 새 shell에서 host를 다시 실행합니다. broker stop은 pending 작업이 있으면 거부합니다. 절대경로 override는 AGENTMUX_CODEX_PATH, AGENTMUX_CLAUDE_PATH, AGENTMUX_AGY_PATH를 사용합니다. status는 저장 상태 조회이며 orphan process 종료를 증명하지 않습니다.
+
+Claude statusline의 native JSON을 기존 script에서 `agentmux usage capture-claude`에 전달할 수 있습니다. 지원되는 rate-limit 항목만 기록하며 기존 설정을 변경하거나 인증 파일을 읽지 않습니다. 관측값이 없으면 unknown으로 유지합니다.
+
+자세한 실제 provider 검증은 [검증 절차](docs/VALIDATION.md)를 참고하세요.
 
 ## Native plugin
 

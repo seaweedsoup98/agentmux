@@ -8,7 +8,12 @@
 - Transport prompts over stdin, preserve UTF-8 across chunks, and request process-tree cancellation across platforms.
 - Simplify ordinary orchestration: spawn or spawn_many, then wait; teams are automatic for independent batches.
 - Add deterministic runtime regressions and an opt-in live cross-provider MCP round-trip harness. Live provider validation is a release gate, not asserted by fake-CLI CI.
-- Broker protocol 2 requires closing old sessions and allowing the previous broker to exit before upgrading.
+- Discover installed CLIs and absolute paths; cache zero-inference auth/capability probes in the actual execution owner and distinguish unknown information.
+- Normalize provider failure codes, apply scoped cooldowns, preserve partial checkpoints and stop dependent queued work on failure.
+- Add explicit retry/resume/handoff with linked job IDs and workspace/access retention. Permit opt-in pre-launch fallback only to explicitly allowed, confirmed subscription candidates without known API overrides.
+- Add on-demand native Codex quota RPC, Claude stream/statusline observations and guarded AGY /usage reports. Label unavailable/stale usage; never read provider OAuth credentials.
+- Add local status, optional usage capture, broker-aware doctor, and idle-only broker stop. Reconcile interrupted execution on broker startup.
+- Broker protocol 3 requires closing old sessions and allowing the previous broker to exit before upgrading.
 
 ## 0.1.4
 

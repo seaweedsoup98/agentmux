@@ -134,9 +134,10 @@ The MCP server exposes a provider-neutral session API:
 - `list` — list local sessions
 - `kill` — cancel an active job and stop the session
 - `team_create`, `team_status`, `team_list` — group sessions and record supervision
-- `providers` — show supported runtime adapters
+- `providers` — actual execution-owner CLI/auth/capability health, observed quota and scoped cooldowns
 - `models` — inspect provider model names; Antigravity models are discovered dynamically from `agy models` and informal names can be resolved to canonical slugs
-- `doctor` — report provider install/auth health and MCP-host configuration
+- `doctor` — compare broker and host provider health and MCP configuration
+- `recover` — explicitly retry, resume or hand off an interrupted job
 
 Provider sessions are preserved using their native IDs:
 
@@ -264,6 +265,42 @@ Antigravity: run agy interactively once and complete sign-in
 Runtime failures that look like missing executables or authentication errors include the corresponding remediation hint.
 
 When setup is running from an npx cache, it registers `npx -y @jiho.ko/agentmux@latest` as the stable MCP launch command rather than pinning an ephemeral cache path.
+
+## Provider compatibility and recovery
+
+AgentMux does not install missing CLIs, sign in, read OAuth secrets, change subscription plans, or switch to paid APIs automatically. Before dispatching each turn, the execution owner checks the native executable and cached capability/auth probes. Missing executables, explicit authentication failures and missing required advertised capabilities stop work before model invocation. Unknown authentication or capability information is not treated as a successful live check.
+
+- `providers` with `refresh=true` refreshes CLI/auth metadata. Add `details=true` to inspect advertised flags. These flags are not proof of actual sandbox/MCP behavior.
+- `providers(usage=true)` requests native usage data on demand. Codex uses the read-only App Server account and rate-limit RPCs. Claude uses observed stream events and optionally the official statusline feed. AGY uses its native CLI /usage report only when the explicit slash-command handling flag is advertised. Unsupported, missing or stale data is labeled; no normalized percentage is inferred from AGY text.
+- Failure objects provide a code, execution phase, evidence source, action, retry safety, and (when reported) reset/retry time. An HTTP 429 alone does not establish exhausted subscription quota. Cooldowns are keyed by provider, local execution profile, and model where applicable; they are conservative observations, not exact account identity or cross-model pool mapping.
+- Automatic retries are limited to safe pre-launch probes (up to two retries within a 30-second probe budget). A native model turn is never automatically replayed. A blocked turn stops dependent queued work and preserves the task, native ID, bounded partial response and tool-activity evidence.
+- `fallbackPolicy` defaults to suggest; no provider is silently switched. Use strict for a specifically requested provider. Auto requires `fallbackProviders` (an explicit list), no provider-specific model/effort, and a confirmed subscription-auth candidate without known API overrides. It only applies before the initial native turn launches. It is not a billing guarantee for every possible native CLI configuration.
+- Work recovery is explicit: retry only a confirmed pre-launch failure; resume with a remaining-work prompt in the original native session; handoff with an explicitly selected provider starts a new native session using the same logical worker/workspace and links its job to the old job. After a launch, inspect effects and set `effects_checked=true`; an unknown execution requires the external control tower to confirm termination and effects. Recover linked queued dependencies in order. Do not use an old native ID with a different provider.
+
+Example MCP calls (arguments shown as JSON):
+
+```json
+{"job_id":"j_example","mode":"retry","refresh_auth":true}
+{"job_id":"j_example","mode":"resume","prompt":"Continue the remaining checks only.","effects_checked":true}
+{"job_id":"j_example","mode":"handoff","provider":"claude","prompt":"Inspect the existing work and finish the remaining checks.","effects_checked":true}
+```
+
+The first call after login/install can retry only if launch was confirmed not to have happened. Each accepted recovery creates one linked job; repeated calls for the same original job return its existing recovery. If that recovery fails, recover the new failed job ID instead. The durable state stores bounded recovery prompts and partial responses locally; it is not a credential store. Inspect changed files with the existing workspace tools before handing off writes.
+
+### Local diagnostics without a control tower
+
+```sh
+agentmux doctor --json
+agentmux doctor --usage
+agentmux status --json
+agentmux broker stop
+```
+
+The last command refuses to stop a busy broker. If CLI installation, PATH or environment configuration changed, finish/cancel active work, close old native hosts, stop the idle broker, and reopen a host from the updated shell. No credentials or arbitrary environment variables are transferred from host to broker. Explicit absolute executable overrides: `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`. The status command reads persisted state; it does not certify that an orphaned native process has terminated. Quota observations are profile-scoped and may be stale if the native account changes within a profile.
+
+Optional Claude statusline integration: pipe the original native statusline JSON to `agentmux usage capture-claude` from your existing statusline script. It stores only supported rate-limit fields; it does not read authentication files or overwrite the statusline configuration. If no events/feed are available, Claude's usage remains unknown. 
+
+See [validation](docs/VALIDATION.md) for live checks and limits.
 
 ## Native plugins
 

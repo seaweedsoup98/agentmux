@@ -22,12 +22,26 @@ npm run e2e:real -- --providers codex,antigravity
 npm run e2e:real:mcp -- --providers codex,antigravity
 ```
 
-Include `claude` in the list if installed and authenticated. The second command verifies both directions of each selected provider pair. It uses disposable state and a temporary repository; a successful response alone is insufficient. The harness checks actual child creation, attribution, acknowledged messages, completed delegation, and continuity of the native session ID. The parent/child must themselves call the tools. If permission or environment propagation prevents MCP use, report failure instead of falling back to harness-impersonated calls.
+For all six ordered cross-provider directions, run `npm run e2e:real:mcp -- --providers codex,claude,antigravity`. Add `--include-same` to also exercise the three same-provider directions, or select one installed provider with `--include-same`. A native nested-session restriction is a real compatibility failure, not permission to bypass it. Include `claude` only if installed and authenticated. The second command verifies both directions of each selected provider pair. It uses disposable state and a temporary repository; a successful response alone is insufficient. The harness checks actual child creation, attribution, acknowledged messages, completed delegation, and continuity of the native session ID. The parent/child must themselves call the tools. If permission or environment propagation prevents MCP use, report failure instead of falling back to harness-impersonated calls.
 
 On Windows, additionally confirm actual process-tree termination after cancellation, provider read-only refusal for writes, and the absence of orphaned provider processes. Process-tree termination is best-effort; OS/provider sandboxing remains distinct from AgentMux's orchestration checks.
 
+## Compatibility and recovery validation
+
+The fake-CLI regression tests cover a missing executable, authentication required, post-install/login recovery, quota interruption and FIFO dependency blocking, partial checkpoints, explicit handoff, strict vs opt-in fallback, API override refusal, unknown AGY auth, broker environment changes and crash reconciliation. Quota probe fixtures check Codex initialization/account/rate-limit RPCs without creating a model turn, and check that AGY usage is skipped when slash-command handling is not verified.
+
+On a real installation (do not deliberately exhaust quota or revoke credentials):
+
+1. Run `agentmux doctor --json` and `agentmux doctor --usage`. Compare provider paths/auth/capabilities and reported usage with native interfaces. Codex should agree with its native account limits; Claude observations may require a real model response or optional statusline input. AGY should return a CLI-handled report without a model turn or clearly report unknown/skipped; verify that the installed CLI accepts the explicit boolean flag and respects native slash-command handling.
+2. With a disposable state and a missing/invalid CLI path, confirm the first attempt blocks before inference and gives an actionable error; restore configuration using a fresh host/broker and explicitly retry.
+3. When a naturally occurring auth or rate-limit interruption happens, inspect native session ID, partial response and worktree. Do not repeatedly relaunch, change billing mode, or force reauthentication. After native login/reset, use recover in the appropriate mode. Inspect process termination and external side effects for unknown executions before confirming them.
+4. On a disposable project, check that handoff retains workspace/access, does not pass a prior provider's session ID, and does not execute queued dependent turns until explicitly recovered.
+5. Check cold/warm startup, RSS/CPU and tool calls in the actual Windows environment. CI verifies behavior, not a quantified performance improvement.
+
+References for native interfaces: [Codex App Server](https://developers.openai.com/codex/app-server), [Claude Code statusline](https://code.claude.com/docs/en/statusline), [Antigravity headless CLI](https://antigravity.google/docs/cli/headless/).
+
 ## Release gate
 
-Keep the PR as a draft until CI and actual provider round trips pass. Merging the version bump into main triggers npm publishing. Close old AgentMux hosts and let the previous broker exit before upgrading; protocol 2 refuses incompatible brokers.
+Keep the PR as a draft until CI and actual provider round trips pass. Merging the version bump into main triggers npm publishing. Close old AgentMux hosts and let the previous broker exit before upgrading; protocol 3 refuses incompatible brokers.
 
 No new runtime dependency, dashboard, tmux, database, or standalone model API is required. Benchmark real cold/warm latency and RSS/CPU before considering more infrastructure or replacing MCP.

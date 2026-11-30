@@ -80,6 +80,10 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
     reply(socket, { id: '', ok: false, error: 'Invalid broker request JSON' });
     return;
   }
+  if (!request || typeof request !== 'object' || typeof request.id !== 'string' || typeof request.token !== 'string') {
+    reply(socket,{id:'',ok:false,error:'Invalid broker request'});return;
+  }
+  const requestId=request.id;
   lastRequestAt = Date.now();
 
   if (request.token !== token) {
@@ -126,7 +130,7 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
       reply(socket, { id: request.id, ok: true, owner });
       return;
     }
-    reply(socket,{id:request.id,ok:false,error:'Unsupported broker request'});
+    reply(socket,{id:requestId,ok:false,error:'Unsupported broker request'});
   } catch (error) {
     reply(socket, {
       id: request.id,
