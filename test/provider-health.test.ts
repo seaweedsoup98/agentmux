@@ -27,13 +27,15 @@ test('actual CLI discovery, explicit false auth, and unknown authentication are 
     await writeFakeCommand(bin,'agy',[
       '#!/usr/bin/env node',
       "if (process.argv.includes('--version')) {console.log('agy 1.0');process.exit(0);}",
-      "if (process.argv.includes('--help')) {console.log('Usage: --print --input-format --output-format --sandbox --conversation');process.exit(0);}",
+      "if (process.argv.includes('--help')) {console.log('Usage of agy.exe:\\n  --print --input-format --output-format --sandbox --conversation');process.exit(0);}",
       'process.exit(3);'
     ].join('\n'));
     assert.ok((await discoverExecutable('claude')).executable);
     assert.equal((await reg.preflight('claude')).failure?.code,'AUTH_REQUIRED');
     const a = await reg.preflight('antigravity');
     assert.equal(a.health.auth,'unknown'); assert.equal(a.failure,undefined);
+    assert.equal(a.health.compatibility, 'advertised');
+    assert.equal(a.health.capabilities?.stdin_prompt, 'advertised');
   } finally { process.env.PATH = old; await rm(root,{recursive:true,force:true}); }
 });
 

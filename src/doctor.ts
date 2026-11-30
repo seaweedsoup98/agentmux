@@ -296,7 +296,7 @@ async function advertisedCapabilities(provider: ProviderName, executable: string
   const args = provider === 'codex' ? ['exec','--help'] : ['--help'];
   const result = await runCommand(executable, args, { timeoutMs: 4000, maxOutput: 64 * 1024 });
   const output = result.stdout + '\n' + result.stderr;
-  const recognized = result.exitCode === 0 && !result.timedOut && /\b(?:usage|options|flags):/i.test(output);
+  const recognized = result.exitCode === 0 && !result.timedOut && /^[ \t]*(?:usage(?: of [^\r\n]+)?|options|flags):/im.test(output);
   const flags = provider === 'codex' ? { headless: '--json', stream_json: '--json', sandbox: '--sandbox', resume: 'resume' }
     : provider === 'claude' ? { headless: '--print', stream_json: '--output-format', sandbox: '--permission-mode', resume: '--resume' }
     : { headless: '--print', stdin_prompt: '--input-format', stream_json: '--output-format', sandbox: '--sandbox', resume: '--conversation' };

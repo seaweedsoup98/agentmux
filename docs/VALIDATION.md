@@ -14,13 +14,16 @@ CI checks fake providers, TypeScript, the build and npm packaging on Windows and
 
 1. Build this checkout with `npm run build`.
 2. In the selected providers, configure the AgentMux MCP server to use the candidate's absolute `dist/index.js` path with `node`. Temporarily disable the existing AgentMux MCP registration to avoid duplicate tools or launching the published @latest version. Use disposable provider profiles when possible. Do not overwrite personal configuration without backing it up.
-3. For Antigravity, refresh the bundled `agentmux-readonly` custom agent from this checkout. Use the provider's permission settings to allow AgentMux MCP tools and deny unrelated write-capable MCP tools. Do not disable global permission enforcement. Ensure the CLI supports stream-json stdin.
-4. Fully restart the host processes, and run:
+3. On Codex, add `env_vars = ["AGENTMUX_STATE_PATH", "AGENTMUX_AGENT_ID", "AGENTMUX_BROKER_IDLE_MS"]` under `[mcp_servers.agentmux]` in `config.toml`. These variables give managed MCP clients the test state path, actor identity and idle policy. If the CLI requires approval for MCP calls in headless mode, set `approval_mode = "approve"` under `[mcp_servers.agentmux.tools.<tool>]` for the tools exercised by the test: `whoami`, `spawn`, `wait`, `inbox`, `message_send`, `message_ack`, `delegate`, and `delegation_complete`.
+4. For Antigravity with a direct MCP registration, copy `plugins/antigravity/agents/agentmux-readonly.md` to `~/.gemini/config/agents/agentmux-readonly.md`. If using a native plugin, refresh its bundled profile. In the CLI permission settings, add matching `mcp(agentmux/<tool>)` allow rules for the same tools and retain other permission policies. Ensure the CLI supports stream-json stdin.
+5. Start fresh host processes, and run:
 
 ```sh
 npm run e2e:real -- --providers codex,antigravity
 npm run e2e:real:mcp -- --providers codex,antigravity
 ```
+
+If the native Codex configuration selects a model unavailable on the CLI account, set `AGENTMUX_E2E_CODEX_MODEL` to a model from its native catalog before running the commands. This setting applies only to Codex turns in the test, including Codex as a child provider. Successful smoke results include both job IDs and the shared native session ID. Successful MCP results also include the relevant agent, message, delegation and event identifiers.
 
 For all six ordered cross-provider directions, run `npm run e2e:real:mcp -- --providers codex,claude,antigravity`. Add `--include-same` to also exercise the three same-provider directions, or select one installed provider with `--include-same`. A native nested-session restriction is a real compatibility failure, not permission to bypass it. Include `claude` only if installed and authenticated. The second command verifies both directions of each selected provider pair. It uses disposable state and a temporary repository; a successful response alone is insufficient. The harness checks actual child creation, attribution, acknowledged messages, completed delegation, and continuity of the native session ID. The parent/child must themselves call the tools. If permission or environment propagation prevents MCP use, report failure instead of falling back to harness-impersonated calls.
 

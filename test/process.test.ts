@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ProcessRunner } from '../src/process.js';
+import { writeFakeCommand } from './helpers.js';
 
 test('streaming decoding preserves split UTF-8 in stdout and stderr', async () => {
   const runner = new ProcessRunner();
@@ -24,6 +29,44 @@ test('execution deadline terminates a running process and reports timeout', asyn
   assert.equal(result.timedOut, true);
   assert.notEqual(result.exitCode, 0);
   assert.equal(runner.activeCount(), 0);
+});
+
+test('Windows cancellation terminates the command shim and its descendants', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-process-tree-'));
+  const runner = new ProcessRunner();
+  const pidsPath = join(root, 'pids.json');
+  const pids: number[] = [];
+  try {
+    await writeFakeCommand(root, 'worker', [
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });",
+      "child.once('spawn', () => writeFileSync('pids.json', JSON.stringify([process.pid, child.pid])));",
+      "setInterval(() => {}, 1000);",
+    ].join('\n'));
+    const completed = runner.run('tree', { command: join(root, 'worker.cmd'), args: [], cwd: root }, undefined, 8000);
+    const deadline = Date.now() + 5000;
+    while (!pids.length && Date.now() < deadline) {
+      const value = await readFile(pidsPath, 'utf8').catch(() => '');
+      if (value.endsWith(']')) pids.push(...JSON.parse(value) as number[]);
+      if (!pids.length) await delay(25);
+    }
+    assert.equal(pids.length, 2, 'Fixture did not start both processes');
+    for (const pid of pids) assert.doesNotThrow(() => process.kill(pid, 0));
+    assert.equal(runner.cancel('tree'), true);
+    const result = await completed;
+    assert.equal(result.timedOut, false);
+    assert.notEqual(result.exitCode, 0);
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally {
+    runner.cancelAll();
+    for (const pid of pids) {
+      try { process.kill(pid); } catch { /* Already terminated. */ }
+    }
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('stdin transports long multiline prompts with Unicode and shell metacharacters', async () => {

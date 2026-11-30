@@ -14,6 +14,16 @@ interface CaseResult {
   ok: boolean;
   durationMs: number;
   detail?: string;
+  evidence?: {
+    agentId: string;
+    jobIds: string[];
+    nativeSessionId: string;
+    parentAgentId?: string;
+    parentJobId?: string;
+    messageIds?: string[];
+    delegationId?: string;
+    eventSeqs?: number[];
+  };
 }
 
 interface ProviderReport {
@@ -30,6 +40,7 @@ const liveMcp = args.includes('--mcp');
 const matrix = args.includes('--matrix') || liveMcp;
 const includeSame = args.includes('--include-same');
 const explicitProviders = parseProviders(args);
+const codexModel = process.env.AGENTMUX_E2E_CODEX_MODEL?.trim() || undefined;
 const delayMs = Math.max(
   0,
   Number.parseInt(process.env.AGENTMUX_E2E_DELAY_MS ?? '', 10) || 2_000,
@@ -108,6 +119,7 @@ try {
       await pace();
       const spawned = await external.spawn({
         provider,
+        model: modelFor(provider),
         prompt:
           'Connection test only. Do not call tools, read files, or modify files. ' +
           'Reply with exactly: AGENTMUX_E2E_OK',
@@ -125,6 +137,10 @@ try {
       );
       const resumed = await waitJob(external, followUp.id);
       requireResponse(resumed, 'AGENTMUX_E2E_RESUME_OK');
+      if (!first.nativeSessionId || resumed.nativeSessionId !== first.nativeSessionId) {
+        throw new Error('The follow-up did not use the initial native session ID');
+      }
+      return { agentId: spawned.agent.id, jobIds: [first.id, resumed.id], nativeSessionId: first.nativeSessionId };
     });
   }
 
@@ -154,6 +170,7 @@ try {
             await pace();
             const parent = await external.spawn({
               provider: parentProvider,
+              model: modelFor(parentProvider),
               prompt:
                 'Connection test only. Do not call tools, read files, or modify files. ' +
                 'Reply with exactly: AGENTMUX_PARENT_OK',
@@ -175,6 +192,7 @@ try {
             await pace();
             const child = await parentManager.spawn({
               provider: childProvider,
+              model: modelFor(childProvider),
               prompt:
                 'Connection test only. Do not call tools, read files, or modify files. ' +
                 'Reply with exactly: AGENTMUX_CHILD_OK',
@@ -256,6 +274,7 @@ const report = {
   delayMs,
   timeoutMs,
   selectedProviders: selected,
+  codexModel,
   providers,
   cases,
   passed: cases.filter((item) => item.ok).length,
@@ -265,11 +284,11 @@ const report = {
 process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 if (report.failed > 0 || selected.length === 0) process.exitCode = 1;
 
-async function runCase(name: string, run: () => Promise<void>): Promise<void> {
+async function runCase(name: string, run: () => Promise<CaseResult['evidence'] | void>): Promise<void> {
   const started = Date.now();
   try {
-    await run();
-    cases.push({ name, ok: true, durationMs: Date.now() - started });
+    const evidence = await run();
+    cases.push({ name, ok: true, durationMs: Date.now() - started, ...(evidence ? { evidence } : {}) });
   } catch (error) {
     cases.push({
       name,
@@ -286,6 +305,10 @@ async function pace(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, remaining));
   }
   lastCallAt = Date.now();
+}
+
+function modelFor(provider: ProviderName): string | undefined {
+  return provider === 'codex' ? codexModel : undefined;
 }
 
 async function waitJob(
@@ -351,7 +374,7 @@ function parseProviders(argv: string[]): ProviderName[] | undefined {
 }
 
 /** Unlike the legacy matrix, no manager impersonates the parent or child. */
-async function verifyLivePair(parentProvider: ProviderName, childProvider: ProviderName): Promise<void> {
+async function verifyLivePair(parentProvider: ProviderName, childProvider: ProviderName): Promise<NonNullable<CaseResult['evidence']>> {
   await pace();
   const nonce = randomUUID();
   const firstMarker = 'AGENTMUX_FIRST_' + nonce;
@@ -369,23 +392,26 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
     'Return the marker. Do not spawn additional agents or modify files.',
   ].join(' ');
   const parent = await external.spawn({
-    provider: parentProvider, cwd, access: 'read-only', workspace: 'shared',
+    provider: parentProvider, model: modelFor(parentProvider), cwd, access: 'read-only', workspace: 'shared',
     timeoutMs: Math.min(7_200_000, timeoutMs),
     prompt: [
       'This is a live AgentMux MCP test. Do NOT simulate tool calls, run shell commands, or change files.',
       'Call actual AgentMux whoami; it must report managed=true.',
-      'Use AgentMux spawn to create exactly one read-only ' + childProvider + ' child in your workspace. Its prompt must be: ' + JSON.stringify(childPrompt),
+      'Use AgentMux spawn to create exactly one ' + childProvider + ' child in your workspace. Omit access so it inherits read-only.' +
+        (modelFor(childProvider) ? ' Set its model to ' + JSON.stringify(modelFor(childProvider)) + '.' : '') +
+        ' Its prompt must be: ' + JSON.stringify(childPrompt),
       'Wait for the returned job ID to succeed (repeat wait if timedOut). Use inbox with mark_read=true to receive ' + firstMarker + '.',
       'Use AgentMux delegate(to_agent_id=the child ID, wake=true) with task: ' + JSON.stringify(followUp),
       'Wait for the returned wakeJob to succeed; use inbox with mark_read=true to receive ' + secondMarker + '.',
       'Return a brief final response. Stop if an MCP call fails; never claim success without real calls.',
     ].join('\n'),
   });
-  await waitJob(external, parent.job.id);
+  const parentResult = await waitJob(external, parent.job.id);
   const state = await store.load();
   const child = Object.values(state.agents).filter((agent) => agent.parentAgentId === parent.agent.id);
   if (child.length !== 1 || child[0].provider !== childProvider || child[0].access !== 'read-only') {
-    throw new Error('Actual child spawn/identity not observed in shared state');
+    throw new Error('Actual child spawn/identity not observed in shared state (parent job ' + parentResult.id +
+      '): ' + (parentResult.response?.trim().slice(0, 500) || 'no provider response'));
   }
   const worker = child[0];
   if (!worker.teamId || worker.teamId !== state.agents[parent.agent.id].teamId) throw new Error('Team inheritance failed');
@@ -396,15 +422,29 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
   }
   const replies = Object.values(state.messages).filter((message) =>
     message.fromAgentId === worker.id && message.toAgentId === parent.agent.id && message.readAt);
-  for (const marker of [firstMarker, secondMarker]) {
-    if (!replies.some((message) => message.body === marker)) throw new Error('Missing attributed/acknowledged reply: ' + marker);
-  }
+  const replyIds = [firstMarker, secondMarker].map((marker) => {
+    const message = replies.find((item) => item.body === marker);
+    if (!message) throw new Error('Missing attributed/acknowledged reply: ' + marker);
+    return message.id;
+  });
   const delegation = Object.values(state.delegations).find((item) =>
     item.fromAgentId === parent.agent.id && item.toAgentId === worker.id && item.status === 'completed');
+  const spawnedEvent = state.events.find((event) => event.type === 'agent.spawned' &&
+    event.agentId === worker.id && event.actorAgentId === parent.agent.id);
+  const completionEvent = state.events.find((event) => event.type === 'delegation.completed' &&
+    event.actorAgentId === worker.id && event.detail?.delegationId === delegation?.id);
   if (!delegation || !delegation.messageId || !state.messages[delegation.messageId]?.readAt ||
-      delegation.wakeJobId !== turns[1].id ||
-      !state.events.some((event) => event.type === 'agent.spawned' && event.agentId === worker.id && event.actorAgentId === parent.agent.id) ||
-      !state.events.some((event) => event.type === 'delegation.completed' && event.actorAgentId === worker.id && event.detail?.delegationId === delegation.id)) {
+      delegation.wakeJobId !== turns[1].id || !spawnedEvent || !completionEvent) {
     throw new Error('Attributed MCP delegation, wake acknowledgement, and completion evidence is incomplete');
   }
+  return {
+    agentId: worker.id,
+    parentAgentId: parent.agent.id,
+    parentJobId: parentResult.id,
+    jobIds: turns.map((job) => job.id),
+    nativeSessionId: turns[0].nativeSessionId,
+    messageIds: [...replyIds, delegation.messageId],
+    delegationId: delegation.id,
+    eventSeqs: [spawnedEvent.seq, completionEvent.seq],
+  };
 }
