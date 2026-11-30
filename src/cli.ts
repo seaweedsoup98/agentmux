@@ -9,6 +9,7 @@ import { existingBroker, stopIdleBroker } from './broker-client.js';
 import { JobRuntime } from './runtime.js';
 import { parseClaudeStatusline } from './usage.js';
 import { rememberUsage } from './provider-health.js';
+import { PROVIDERS, type ProviderName } from './types.js';
 
 export const CLI_COMMANDS = new Set([
   'setup',
@@ -16,6 +17,8 @@ export const CLI_COMMANDS = new Set([
   'status',
   'broker',
   'usage',
+  'models',
+  'model-default',
   'plugins',
   'help',
   '--help',
@@ -37,6 +40,35 @@ export async function runCli(argv: string[]): Promise<number> {
       await readFile(new URL('../package.json', import.meta.url), 'utf8'),
     ) as { version?: string };
     process.stdout.write('agentmux ' + (pkg.version ?? 'unknown') + '\n');
+    return 0;
+  }
+
+  if(command==='models'||command==='model-default'){
+    const store=new StateStore(process.env.AGENTMUX_STATE_PATH);
+    if(command==='model-default'&&!argv[1]){
+      process.stdout.write(JSON.stringify((await store.load()).providerDefaults??{},null,2)+'\n');
+      return 0;
+    }
+    const provider=argv[1] as ProviderName;
+    if(!PROVIDERS.includes(provider))throw new Error('Specify codex, claude, or antigravity');
+    if(command==='models'){
+      const broker=await existingBroker(store.path);
+      const catalog=broker?await broker.models(provider):await new JobRuntime(store,{mode:'local',persistent:false,pid:process.pid,instanceId:'models'}).models(provider);
+      process.stdout.write(JSON.stringify(catalog,null,2)+'\n');
+      return 0;
+    }
+    const value=argv[2];
+    if(!value){
+      process.stdout.write(((await store.load()).providerDefaults?.[provider]??'native default')+'\n');
+      return 0;
+    }
+    if(process.env.AGENTMUX_AGENT_ID)throw new Error('Only the external user may change provider defaults');
+    if(argv.length!==3||(value!=='--clear'&&(!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(value))))throw new Error('Provide one native model ID or --clear');
+    await store.transaction(s=>{
+      const defaults=s.providerDefaults??={};
+      if(value==='--clear')delete defaults[provider];else defaults[provider]=value;
+    });
+    process.stdout.write(provider+' worker default: '+(value==='--clear'?'native default':value)+'\n');
     return 0;
   }
 
@@ -320,6 +352,8 @@ function printHelp(): void {
       '  agentmux setup           Recommended: direct MCP and personal skills for installed hosts',
       '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
       '  agentmux status [--json] Inspect persisted work without a model',
+      '  agentmux models <provider> Inspect native model catalog where supported',
+      '  agentmux model-default [provider] [model|--clear] Set a persistent worker default',
       '  agentmux broker stop    Stop only an idle broker',
       '  agentmux usage capture-claude  Optional native statusline stdin feed',
       '  agentmux plugins         Show native plugin installation paths',

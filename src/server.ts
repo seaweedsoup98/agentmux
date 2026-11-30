@@ -29,7 +29,7 @@ export function buildServer(manager: AgentManager): McpServer {
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
         'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
-        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Use providers for health/cooldowns; recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
+        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
     },
   );
 
@@ -608,7 +608,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'models',
     {
       description:
-        'Inspect provider model names. Antigravity models are discovered dynamically from the installed AGY CLI and an optional informal query is resolved to a canonical model slug. Codex and Claude currently report pass-through guidance.',
+        'Inspect native Codex and Antigravity catalogs where available, Claude native alias guidance, and the configured AgentMux default. An explicit model overrides the default. Do not silently switch models after a failed launch.',
       inputSchema: z.object({
         provider: z.enum(PROVIDERS),
         query: z.string().min(1).optional(),

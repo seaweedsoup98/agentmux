@@ -184,6 +184,8 @@ export interface AgentmuxState {
   nextEventSeq: number;
   providerBlocks?: Record<string, ProviderBlock>;
   providerUsage?: Record<string, UsageSnapshot>;
+  /** User-selected defaults, shared by hosts of this state; never credentials. */
+  providerDefaults?: Partial<Record<ProviderName,string>>;
 }
 
 export interface RunRequest {

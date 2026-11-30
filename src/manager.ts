@@ -112,7 +112,7 @@ export class AgentManager {
   }
 
   async models(provider: ProviderName, query?: string) {
-    return this.execution.models ? this.execution.models(provider,query) : inspectProviderModels(provider, query);
+    return this.execution.models ? this.execution.models(provider,query) : {...await inspectProviderModels(provider, query),configuredDefault:(await this.store.load()).providerDefaults?.[provider]};
   }
 
   async whoami(): Promise<

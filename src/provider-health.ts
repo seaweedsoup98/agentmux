@@ -11,6 +11,7 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   usageHint?: string;
   usageFreshness?: 'observed' | 'stale' | 'unknown';
   usageNote?: string;
+  defaultModel?: string;
 }
 const HEALTH_TTL = 30_000;
 const MISSING_TTL = 5_000;
@@ -77,7 +78,7 @@ export class ProviderRegistry {
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
       const usage = state.providerUsage?.[usageKey(provider)];
       const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>120_000?'stale':'observed') : 'unknown';
-      return { ...health, profile, blocks, usage, usageFreshness,
+      return { ...health, profile, blocks, usage, usageFreshness, defaultModel:state.providerDefaults?.[provider],
         availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
         available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
         usageHint: provider === 'codex' ? 'Use providers(usage=true) for the native App Server rate limits.'

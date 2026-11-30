@@ -172,3 +172,24 @@ test('AGY unknown auth does not count as unavailable or force a model probe',asy
     assert.equal((await calls(x)).length,1);
   });
 });
+
+
+test('shared defaults apply to all providers only for new sessions; explicit model and resumed model win',async()=>{
+  await fixture(async x=>{
+    await install(x,'codex');await install(x,'claude');await install(x,'antigravity');
+    await x.store.transaction(s=>{s.providerDefaults={codex:'codex-default',claude:'sonnet',antigravity:'gemini-3.8-flash'};});
+    const first=await x.manager.spawn({provider:'codex',cwd:x.cwd,prompt:'default',access:'read-only'});
+    assert.equal((await terminal(x,first.job.id)).status,'succeeded');
+    await x.store.transaction(s=>{s.providerDefaults!.codex='new-default';});
+    const next=await x.manager.send(first.agent.id,'continue');
+    assert.equal((await terminal(x,next.id)).status,'succeeded');
+    const explicit=await x.manager.spawn({provider:'codex',cwd:x.cwd,prompt:'explicit',model:'custom-model',access:'read-only'});
+    assert.equal((await terminal(x,explicit.job.id)).status,'succeeded');
+    const claude=await x.manager.spawn({provider:'claude',cwd:x.cwd,prompt:'default',access:'read-only'});
+    assert.equal((await terminal(x,claude.job.id)).status,'succeeded');
+    const agy=await x.manager.spawn({provider:'antigravity',cwd:x.cwd,prompt:'default',access:'read-only'});
+    assert.equal((await terminal(x,agy.job.id)).status,'succeeded');
+    assert.deepEqual((await calls(x)).map(c=>c.args[c.args.indexOf('--model')+1]),['codex-default','codex-default','custom-model','sonnet','gemini-3.8-flash']);
+    assert.equal((await x.manager.status(first.agent.id)).agent.model,'codex-default');
+  });
+});

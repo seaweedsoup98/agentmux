@@ -67,7 +67,7 @@ export class JobRuntime {
   async models(provider: ProviderName, query?: string) {
     const health = await this.registry.inspect(provider);
     if (!health.executable) throw new Error('Provider executable is unavailable: ' + provider);
-    return inspectProviderModels(provider, query, health.executable);
+    return {...await inspectProviderModels(provider, query, health.executable),configuredDefault:(await this.store.load()).providerDefaults?.[provider]};
   }
 
   activeCount(): number {
@@ -389,7 +389,9 @@ export class JobRuntime {
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
     executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
   }> {
-    const existing = activeBlock(await this.readBeforeLaunch(),agent.provider,agent.model);
+    const state=await this.readBeforeLaunch();
+    const requested=agent.model??(!agent.nativeSessionId?state.providerDefaults?.[agent.provider]:undefined);
+    const existing = activeBlock(state,agent.provider,requested);
     const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
     if (agent.nativeSessionId && agent.executionProfile && agent.executionProfile !== profileKey(agent.provider)) {
       return {failure:makeFailure('SESSION_NOT_FOUND','preflight','runtime','Execution profile changed; inspect old session and explicitly start a new native session')};
@@ -407,9 +409,9 @@ export class JobRuntime {
       probe = await this.registry.preflight(agent.provider,{refresh:true});
     }
     if (probe.failure) return {failure:probe.failure};
-    let model = agent.model;
+    let model = requested;
     try {
-      model = await resolveProviderModel(agent.provider,agent.model,probe.health.executable);
+      model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});

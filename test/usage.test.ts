@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp,mkdir,rm,readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,delimiter,dirname } from 'node:path';
-import { parseCodexRateLimits,parseClaudeStatusline,readCodexUsage,readAgyUsage } from '../src/usage.js';
+import { parseCodexRateLimits,parseClaudeStatusline,readCodexUsage,readAgyUsage,readCodexModels,parseCodexModels } from '../src/usage.js';
 import { discoverExecutable } from '../src/discovery.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -63,5 +63,30 @@ test('AGY quota probe does not invoke print when slash command handling is unver
     assert.equal(result.snapshot,undefined);
     assert.match(result.note??'',/skipped/);
     assert.equal(await readFile(log,'utf8'),'["--help"]\n');
+  }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});
+
+
+test('Codex model catalog preserves the native recommended default without guessing hidden models',()=>{
+  assert.deepEqual(parseCodexModels({data:[{id:'internal',model:'native-id',displayName:'Native',isDefault:true},{id:'hidden',hidden:true}]}),[{id:'native-id',displayName:'Native',isDefault:true}]);
+});
+test('Codex catalog uses read-only model/list with bounded pagination and no model turn',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agentmux-model-rpc-')),bin=join(root,'bin');await mkdir(bin);
+  const log=join(root,'calls.txt'),old=process.env.PATH;
+  await writeFakeCommand(bin,'codex',[
+    '#!/usr/bin/env node',
+    "const fs=require('node:fs'),rl=require('node:readline').createInterface({input:process.stdin});",
+    "rl.on('line',line=>{const e=JSON.parse(line);fs.appendFileSync("+JSON.stringify(log)+",e.method+'\\n');",
+    "if(e.method==='initialize')console.log(JSON.stringify({id:e.id,result:{}}));",
+    "else if(e.method==='model/list')console.log(JSON.stringify({id:e.id,result:e.params.cursor?{data:[{model:'second',displayName:'Second'}],nextCursor:null}:{data:[{model:'first',displayName:'First',isDefault:true}],nextCursor:'more'}}));",
+    "});",
+  ].join('\n'));
+  process.env.PATH=bin+delimiter+dirname(process.execPath);
+  try{
+    const executable=(await discoverExecutable('codex')).executable!;
+    const result=await readCodexModels(executable,5000,root);
+    assert.deepEqual(result.models.map(m=>m.id),['first','second']);
+    assert.equal(result.models[0].isDefault,true);
+    assert.equal(await readFile(log,'utf8'),'initialize\ninitialized\nmodel/list\nmodel/list\n');
   }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
 });

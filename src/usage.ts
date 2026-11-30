@@ -45,51 +45,84 @@ export function parseCodexRateLimits(result: unknown, observedAt=new Date().toIS
 
 /** Official stdio RPCs only. No thread/turn/login/reset request is issued.
  * Account identity and credentials are never returned or persisted. */
-export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=homedir()):Promise<UsageProbe>{
+async function readCodexMetadata(
+  executable:string,kind:'usage'|'models',timeoutMs:number,cwd:string,
+):Promise<{result?:Obj;note?:string}>{
   return new Promise(resolve=>{
     const child=spawn(executable,['app-server'],{
       cwd,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',
     });
     let settled=false,stage=0,chars=0;
     const reader=child.stdout?createInterface({input:child.stdout,crlfDelay:Infinity}):undefined;
-    const finish=(result:UsageProbe)=>{
+    const finish=(result:{result?:Obj;note?:string})=>{
       if(settled)return;settled=true;clearTimeout(timer);
-      reader?.close();
-      child.stdin?.end();
-      terminateTree(child);
-      child.stdout?.destroy();child.stderr?.destroy();child.unref();
-      resolve(result);
+      reader?.close();child.stdin?.end();terminateTree(child);
+      child.stdout?.destroy();child.stderr?.destroy();child.unref();resolve(result);
     };
-    const send=(message:Obj)=>{ if(!settled)child.stdin?.write(JSON.stringify(message)+'\n'); };
-    const timer=setTimeout(()=>finish({note:'Codex App Server quota probe timed out'}),timeoutMs);
-    child.stderr?.resume(); // Do not collect account/credential diagnostics.
+    const send=(message:Obj)=>{if(!settled)child.stdin?.write(JSON.stringify(message)+'\n');};
+    const timer=setTimeout(()=>finish({note:'Codex App Server metadata probe timed out'}),timeoutMs);
+    child.stderr?.resume();
     child.stdin?.on('error',()=>finish({note:'Codex App Server input closed'}));
     child.once('error',()=>finish({note:'Codex App Server could not be started'}));
-    child.once('close',()=>finish({note:'Codex App Server exited before returning quota'}));
+    child.once('close',()=>finish({note:'Codex App Server exited before returning metadata'}));
+    const data:unknown[]=[];
+    const cursors=new Set<string>();
     reader?.on('line',line=>{
       chars+=line.length;
       if(chars>512*1024){finish({note:'Codex App Server probe output exceeded limit'});return;}
-      const event=jsonObject(line);if(!event)return;
-      if(event.id!==stage)return;
-      if(event.error){finish({note:'Codex App Server rejected '+['initialize','account/read','account/rateLimits/read'][stage]});return;}
+      const event=jsonObject(line);if(!event||event.id!==stage)return;
+      if(event.error){finish({note:'Codex App Server rejected the metadata request'});return;}
       const result=object(event.result);
       if(stage===0){
         stage=1;send({method:'initialized',params:{}});
-        send({method:'account/read',id:1,params:{refreshToken:false}});
-      }else if(stage===1){
+        if(kind==='usage')send({method:'account/read',id:1,params:{refreshToken:false}});
+        else send({method:'model/list',id:1,params:{limit:100,includeHidden:false}});
+      }else if(kind==='usage'&&stage===1){
         const account=object(result?.account);
         if(!account||!['chatgpt','chatgptAuthTokens'].includes(String(account.type))){
           finish({note:'Current native Codex account did not confirm ChatGPT-backed authentication'});return;
         }
         stage=2;send({method:'account/rateLimits/read',id:2});
-      }else{
-        const snapshot=parseCodexRateLimits(result);
-        finish(snapshot?{snapshot}:{note:'Codex returned no recognized rate-limit windows'});
-      }
+      }else if(kind==='models'){
+        if(!Array.isArray(result?.data)){finish({note:'Codex returned an unrecognized model list'});return;}
+        data.push(...result.data);
+        const cursor=result.nextCursor;
+        if(typeof cursor==='string'&&cursor&&!cursors.has(cursor)&&cursors.size<4){
+          cursors.add(cursor);stage++;send({method:'model/list',id:stage,params:{limit:100,includeHidden:false,cursor}});
+        }else{
+          finish({result:{data},...(cursor?{note:'Catalog pagination was bounded'}:{})});
+        }
+      }else finish({result});
     });
     if(!reader||!child.stdin){finish({note:'Codex App Server stdio unavailable'});return;}
     send({method:'initialize',id:0,params:{clientInfo:{name:'agentmux',title:'AgentMux',version:'0.2.0'}}});
   });
+}
+
+export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=homedir()):Promise<UsageProbe>{
+  const response=await readCodexMetadata(executable,'usage',timeoutMs,cwd);
+  const snapshot=parseCodexRateLimits(response.result);
+  return snapshot?{snapshot}:{note:response.note??'Codex returned no recognized rate-limit windows'};
+}
+
+export interface CodexCatalogModel {id:string;displayName:string;isDefault?:boolean}
+export function parseCodexModels(result:unknown):CodexCatalogModel[]{
+  const data=object(result)?.data;
+  if(!Array.isArray(data))return [];
+  const models=new Map<string,CodexCatalogModel>();
+  for(const raw of data){
+    const m=object(raw);
+    if(!m||m.hidden===true)continue;
+    const id=typeof m.model==='string'?m.model:typeof m.id==='string'?m.id:undefined;
+    if(!id||!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(id))continue;
+    models.set(id,{id,displayName:safeLabel(m.displayName,id),...(m.isDefault===true?{isDefault:true}:{})});
+  }
+  return [...models.values()];
+}
+export async function readCodexModels(executable:string,timeoutMs=8000,cwd=homedir()):Promise<{models:CodexCatalogModel[];note?:string}>{
+  const r=await readCodexMetadata(executable,'models',timeoutMs,cwd);
+  const models=parseCodexModels(r.result);
+  return {models,note:r.note??(!models.length?'Native catalog unavailable':undefined)};
 }
 
 /** /usage is a CLI-handled command, not an agent turn. Require the explicit

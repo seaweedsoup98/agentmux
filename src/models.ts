@@ -1,11 +1,12 @@
 import { runCommand } from './command.js';
 import { discoverExecutable } from './discovery.js';
+import { readCodexModels } from './usage.js';
 import type { ProviderName } from './types.js';
 
 export interface ProviderModel {
   id: string;
   displayName: string;
-}
+  isDefault?: boolean;
 
 export interface ProviderModelCatalog {
   provider: ProviderName;
@@ -15,6 +16,7 @@ export interface ProviderModelCatalog {
   resolved?: ProviderModel;
   ambiguous?: ProviderModel[];
   note?: string;
+  configuredDefault?: string;
 }
 
 const MODEL_LIST_TIMEOUT_MS = 5_000;
@@ -29,17 +31,22 @@ export async function inspectProviderModels(
   query?: string,
   executable?: string,
 ): Promise<ProviderModelCatalog> {
-  if (provider !== 'antigravity') {
-    return {
-      provider,
-      discovery: 'passthrough',
-      models: [],
-      query,
-      note:
-        provider === 'codex'
-          ? 'Codex model names are passed through to the Codex CLI. Use a Codex-native model ID or alias.'
-          : 'Claude Code model names are passed through to the Claude CLI. Use a Claude-native model ID or alias.',
-    };
+  if(provider==='codex'){
+    const command=executable??(await discoverExecutable('codex')).executable;
+    if(command){
+      const {models,note}=await readCodexModels(command);
+      if(models.length){
+        const resolved=query?models.find(m=>m.id===query||m.displayName.toLowerCase()===query.toLowerCase()):undefined;
+        return {provider,discovery:'dynamic',models,query,resolved,
+          note:[note,'Native picker catalog may be cached; inference availability is not guaranteed. Explicit aliases are still passed through.'].filter(Boolean).join(' ')};
+      }
+      return {provider,discovery:'passthrough',models:[],query,note:note??'Codex native catalog unavailable'};
+    }
+    return {provider,discovery:'passthrough',models:[],query,note:'Codex CLI unavailable'};
+  }
+  if(provider==='claude'){
+    return {provider,discovery:'passthrough',models:[],query,
+      note:'Use a native Claude model ID or alias from your CLI. No account catalog is inferred or paid probe sent.'};
   }
 
   const models = await listAntigravityModels(executable);
