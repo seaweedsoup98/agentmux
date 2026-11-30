@@ -97,6 +97,7 @@ export class AgentManager {
   private mcpConnection=false;
   private readonly connectionId='h_'+randomUUID().replaceAll('-','');
   private hostSessionId=this.connectionId;
+  private registering=false;
   private constructor(
     private readonly store: StateStore,
     private readonly execution: ExecutionController,
@@ -122,10 +123,12 @@ export class AgentManager {
   private actor(state:AgentmuxState):string|undefined{
     if(this.callerAgentId)return this.callerAgentId;
     if(!this.mcpConnection)return undefined;
+    if(this.registering)throw new Error('Session registration in progress; retry after it completes');
     return ensureHost(state,this.hostSessionId,this.connectionId).id;
   }
   private async ensureExternalMailbox():Promise<void>{
     if(!this.mcpConnection||this.callerAgentId)return;
+    if(this.registering)throw new Error('Session registration in progress');
     const current=(await this.store.load()).hostSessions?.[this.hostSessionId];
     if(current&&current.connectionId===this.connectionId&&!current.disconnectedAt)return;
     await this.store.transaction(state=>{this.actor(state);});
@@ -134,9 +137,13 @@ export class AgentManager {
   async registerSession(options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{
     if(this.callerAgentId)throw new Error('Managed workers already have an identity and cannot register as an independent host');
     this.attachMcp();
-    const host=await this.store.transaction(state=>publicHost(registerHost(state,this.hostSessionId,this.connectionId,options)));
-    this.hostSessionId=host.id;
-    return host;
+    if(this.registering)throw new Error('A session registration is already in progress');
+    this.registering=true;
+    try{
+      const host=await this.store.transaction(state=>publicHost(registerHost(state,this.hostSessionId,this.connectionId,options)));
+      this.hostSessionId=host.id;
+      return host;
+    }finally{this.registering=false;}
   }
 
   async listSessions(){
@@ -719,7 +726,7 @@ export class AgentManager {
       const messages = messageIds.map((messageId) => {
         const message = state.messages[messageId];
         if (!message) throw new Error('Unknown message: ' + messageId);
-        if (state.hostSessions?.[message.toAgentId] && (caller || message.toAgentId!==this.hostSessionId || state.hostSessions[message.toAgentId].connectionId!==this.connectionId)) {
+        if (state.hostSessions?.[message.toAgentId] && (caller || message.toAgentId!==this.hostSessionId || state.hostSessions[message.toAgentId].connectionId!==this.connectionId || state.hostSessions[message.toAgentId].disconnectedAt)) {
           throw new Error('Only the addressed external MCP connection may acknowledge this message');
         }
         if (caller && message.toAgentId !== caller.id) {

@@ -10,19 +10,6 @@ import { JobRuntime } from './runtime.js';
 import { parseClaudeStatusline } from './usage.js';
 import { rememberUsage } from './provider-health.js';
 
-export const CLI_COMMANDS = new Set([
-  'setup',
-  'doctor',
-  'broker',
-  'usage',
-  'plugins',
-  'help',
-  '--help',
-  '-h',
-  '--version',
-  '-v',
-]);
-
 export async function runCli(argv: string[]): Promise<number> {
   const command = argv[0] ?? 'help';
 

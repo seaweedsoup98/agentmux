@@ -2,7 +2,8 @@ import type { AgentmuxState,HostSession,ProviderName } from './types.js';
 
 function nameKey(name:string):string{return name.normalize('NFC').trim().toLowerCase();}
 export function findHost(state:AgentmuxState,address:string):HostSession|undefined{
-  return state.hostSessions?.[address]??Object.values(state.hostSessions??{}).find(h=>h.name&&nameKey(h.name)===nameKey(address));
+  const hosts=state.hostSessions??{};
+  return (Object.hasOwn(hosts,address)?hosts[address]:undefined)??Object.values(hosts).find(h=>h.name&&nameKey(h.name)===nameKey(address));
 }
 export function hostProcessPresent(host:HostSession):boolean{
   if(host.disconnectedAt||!Number.isSafeInteger(host.ownerPid)||host.ownerPid<=0)return false;
@@ -41,10 +42,10 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
   if(existing&&existing.id!==(options.sessionId??currentId))throw new Error('Session name already registered; use its explicit session_id to reconnect after the previous host exits');
   const hosts=state.hostSessions??={};
   const current=hosts[currentId];
-  const requested=options.sessionId?hosts[options.sessionId]:undefined;
+  const requested=options.sessionId&&Object.hasOwn(hosts,options.sessionId)?hosts[options.sessionId]:undefined;
   if(options.sessionId&&!requested)throw new Error('Unknown external session ID');
   if(requested&&requested.id!==currentId){
-    if(current&&(current.name||Object.values(state.jobs).some(j=>j.replyToId===current.id)||
+    if(current&&(current.name||Object.values(state.agents).some(a=>a.supervisorSessionId===current.id)||Object.values(state.jobs).some(j=>j.replyToId===current.id)||
       Object.values(state.messages).some(m=>m.fromAgentId===current.id||m.toAgentId===current.id)))
       throw new Error('This connection already owns a different mailbox; open a separate native host');
     if(hostProcessPresent(requested))throw new Error('The previous external MCP connection may still be live; do not attach two sessions to one mailbox');
@@ -56,7 +57,7 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
     requested.disconnectedAt=undefined;
   }
   const host=requested??ensureHost(state,currentId,connectionId);
-  if(host.connectionId!==connectionId)throw new Error('Mailbox is owned by another MCP connection');
+  if(host.connectionId!==connectionId||host.disconnectedAt)throw new Error('Mailbox is owned by another or disconnected MCP connection');
   if(host.name&&nameKey(host.name)!==nameKey(name))throw new Error('This MCP connection already has a different name; use a separate native host');
   if(host.provider&&host.provider!==options.provider)throw new Error('This MCP connection already has a different provider');
   host.name=name;host.provider=options.provider;host.updatedAt=new Date().toISOString();
