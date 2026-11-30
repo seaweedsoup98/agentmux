@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0
+
+- Final Windows local validation of Codex/AGY bidirectional and same-provider native MCP round trips (baseline 1ff7c54); Claude login detection only, authenticated live coverage pending.
+- Prefer one direct MCP setup path with personal skills for all three providers, AGY read-only profile, safe plugin fallback and scoped Codex forwarding. Pin plugin/runtime versions; preserve existing configuration and approvals where supported.
+- Add persistent per-provider worker model defaults and optional Codex native model catalog; no hard-coded model substitution.
+- Keep all ordinary use inside native harnesses: MCP activity/progress snapshots, automatic durable terminal-result receipts, optional named independent MCP host mailboxes and bounded inbox waiting. Remove standalone watch/status/session/model-management CLI commands. Hide Windows Git subprocesses.
+- Use short observable waits without a progress token, distinguish Codex diagnostics from tool completions, accept AGY as a spawn provider alias, and carry configured provider paths into Codex MCP startup.
+- Prevent the AGY updater console in AgentMux-launched Windows processes and record external mailbox disconnection when the host closes MCP stdin.
+
+- Keep MCP, native CLIs, the detached local broker and JSON state; add no runtime dependencies.
+- Persist per-session FIFO turns before dispatch; support busy-session follow-ups, explicit message acknowledgement, atomic delegation links and conservative unknown-execution recovery.
+- Bound execution time, pending turns and nesting; inherit access/workspace ceilings; reject circular blocking waits.
+- Transport prompts over stdin, preserve UTF-8 across chunks, and request process-tree cancellation across platforms.
+- Simplify ordinary orchestration: spawn or spawn_many, then wait; teams are automatic for independent batches.
+- Add deterministic runtime regressions and an opt-in live cross-provider MCP round-trip harness. Live provider validation is a release gate, not asserted by fake-CLI CI.
+- Discover installed CLIs and absolute paths; cache zero-inference auth/capability probes in the actual execution owner and distinguish unknown information.
+- Normalize provider failure codes, apply scoped cooldowns, preserve partial checkpoints and stop dependent queued work on failure.
+- Add explicit retry/resume/handoff with linked job IDs and workspace/access retention. Permit opt-in pre-launch fallback only to explicitly allowed, confirmed subscription candidates without known API overrides.
+- Add on-demand native Codex quota RPC, Claude stream/statusline observations and guarded AGY /usage reports. Label unavailable/stale usage; never read provider OAuth credentials.
+- Keep installation, optional native statusline usage capture, broker-aware doctor, and idle-only broker stop as maintenance interfaces. Reconcile interrupted execution on broker startup.
+- Broker protocol 5 requires closing old sessions and allowing the previous broker to exit before upgrading.
+
 ## 0.1.4
 
 ### Antigravity read-only execution

@@ -57,6 +57,7 @@ function git(
       args,
       {
         encoding: 'utf8',
+        windowsHide: true,
         maxBuffer: MAX_GIT_OUTPUT,
         env: env ? { ...process.env, ...env } : process.env,
       },

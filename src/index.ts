@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { BrokerExecutionController } from './broker-client.js';
-import { CLI_COMMANDS, runCli } from './cli.js';
+import { runCli } from './cli.js';
 import { AgentManager } from './manager.js';
 import { buildServer } from './server.js';
 import { StateStore } from './state.js';
 
 const args = process.argv.slice(2);
-if (args.length > 0 && CLI_COMMANDS.has(args[0] ?? '')) {
+if (args.length > 0) {
   try {
     process.exitCode = await runCli(args);
   } catch (error) {
@@ -26,6 +26,7 @@ async function runMcp(): Promise<void> {
     try {
       execution = await BrokerExecutionController.create(store.path);
     } catch (error) {
+      if (error instanceof Error && error.message.includes('Incompatible agentmux broker protocol')) throw error;
       console.error(
         'agentmux broker unavailable; falling back to MCP-owned execution:',
         error instanceof Error ? error.message : String(error),
@@ -50,8 +51,11 @@ async function runMcp(): Promise<void> {
 
     let exitCode = 0;
     try {
-      await handle.close();
-      await manager.shutdown();
+      try {
+        await handle.close();
+      } finally {
+        await manager.shutdown();
+      }
     } catch (error) {
       console.error(error);
       exitCode = 1;
@@ -60,6 +64,8 @@ async function runMcp(): Promise<void> {
     process.exit(exitCode);
   }
 
+  process.stdin.once('end', () => void shutdown('stdin EOF'));
+  process.stdin.once('close', () => void shutdown('stdin closed'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }

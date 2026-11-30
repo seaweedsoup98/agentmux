@@ -14,25 +14,19 @@
 
 **요구사항:** Node.js 20+와 지원하는 provider CLI 중 하나 이상(`codex`, `claude`, `agy`)이 설치되어 있어야 합니다.
 
-현재 PC에 설치된 지원 가능한 coding-agent host에 agentmux를 native plugin으로 설치합니다.
+안정적인 로컬 실행 파일을 한 번 설치하고 사용할 host를 설정합니다.
 
 ```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install
+npm install -g '@jiho.ko/agentmux@latest'
+agentmux setup
+agentmux doctor
 ```
 
-설치 상태를 확인합니다.
+설치된 host 중 선택하거나 `agentmux setup --hosts codex,claude,antigravity`로 지정합니다. 세 provider에 공통인 Direct MCP 경로는 개인 orchestration skill과 AGY read-only agent를 설치합니다. 미로그인 provider도 설정할 수 있지만 실제 추론에는 유효한 인증과 사용량이 필요합니다. 임의의 CLI 설치, 로그인, 결제 방식 변경, 도구 승인 변경은 하지 않습니다.
 
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins status
-```
+기존 AgentMux plugin이 활성화되어 있으면 중복 방지를 위해 해당 host를 건너뜁니다. 전환하려면 기존 AgentMux plugin만 비활성화합니다. Native plugin은 선택 사항이며, 설치 실패 후 충돌할 plugin이 없다고 확인되면 Direct MCP로 전환합니다. Windows 및 로컬 후보판에는 Direct MCP를 권장합니다.
 
-설치 후에는 Codex, Claude Code, Antigravity **프로세스를 완전히 종료한 뒤 다시 실행**해 plugin의 MCP tool과 orchestration skill을 로드하세요. 새 채팅/thread만 여는 것으로는 plugin이 제공하는 MCP server가 다시 로드되지 않을 수 있습니다.
-
-기존에 agentmux를 direct MCP server로 등록해 두었다면, native plugin 설치가 성공한 뒤 중복 MCP 등록까지 안전하게 제거할 수 있습니다.
-
-```bash
-npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
-```
+설정 후 native host 프로세스를 완전히 종료하고 다시 실행합니다. 필요 시 native 승인 UI에서 AgentMux의 필요한 도구만 허용합니다. "AGY subagent를 만들어 이 코드를 검토해"와 같이 지시합니다. MCP 등록으로 자동 실행되므로 재부팅 후에도 별도의 AgentMux 시작 명령이나 상시 서비스가 필요하지 않습니다. 중단된 작업을 자동 재실행하지는 않습니다.
 
 ## 왜 agentmux인가?
 
@@ -42,7 +36,7 @@ npx -y '@jiho.ko/agentmux@latest' plugins install --replace-mcp
 - **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, message, delegation, orchestration event는 MCP/UI process가 재시작되어도 유지됩니다.
 - **병렬 작업의 파일 충돌을 줄일 수 있습니다.** 쓰기 권한이 있는 agent들을 Git worktree로 분리하고, 변경사항을 base workspace에 적용하기 전에 diff/apply를 명시적으로 검토할 수 있습니다.
 - **기존 provider 인증을 그대로 사용합니다.** agentmux는 설치된 provider CLI를 호출하며 provider credential 자체를 저장하지 않습니다.
-- **세 환경 모두 native plugin으로 설치할 수 있습니다.** Codex, Claude Code, Antigravity를 하나의 installer 명령으로 지원합니다.
+- **세 환경을 같은 명령으로 설정합니다.** Direct MCP와 개인 skill을 공통 지원하고 native plugin은 선택 사항입니다.
 
 ## 사용 예시
 
@@ -91,7 +85,11 @@ gemini-3.8-flash-high
 gemini-3.8-flash-high
 ```
 
-여러 모델이 동시에 매칭되면 임의로 고르지 않고 후보를 반환합니다. 현재 설치된 모델을 확인하거나 애매한 이름을 해석하려면 MCP `models` tool을 사용할 수 있습니다. Codex와 Claude Code의 모델명은 현재 각 native CLI로 그대로 전달합니다.
+여러 모델이 동시에 매칭되면 임의로 고르지 않고 후보를 반환합니다. 현재 설치된 모델을 확인하거나 애매한 이름을 해석하려면 MCP `models` tool을 사용할 수 있습니다. Codex는 공식 App Server의 native 모델 목록을 조회할 수도 있습니다. Claude 모델 ID 및 alias는 native CLI에 전달하며 확인되지 않은 계정별 목록을 추정하지 않습니다.
+
+### Worker 기본 모델 (선택 사항)
+
+native 기본 모델이 유효하지 않다면 평소 사용하는 host에게 지원 모델을 확인하고 해당 모델을 기본값으로 저장하라고 요청합니다. 사용자 요청에 따라 MCP `models`의 `default_model`을 설정합니다(null은 native 기본값). 세 provider에 공통으로 적용되며 개별 모델 지정과 기존 session의 모델이 우선합니다. 모델 catalog 자체가 실제 추론 권한을 보장하지는 않습니다.
 
 ## 지원 provider
 
@@ -125,8 +123,9 @@ MCP server는 provider-neutral session API를 제공합니다.
 
 - `spawn` / `spawn_many` — 하나 이상의 agent session을 만들고 job을 비동기로 시작
 - `send` — 같은 provider-native conversation을 이어서 실행
-- `whoami` — inherited runtime context를 이용해 현재 managed child agent의 identity 확인
-- `message_send`, `inbox`, `message_ack` — 저장되고 발신자가 기록되는 agent-to-agent messaging
+- `whoami` — managed worker 또는 독립 MCP mailbox identity 확인
+- `session_register` — 직접 연 host를 이름으로 연결(필요한 경우만)
+- `message_send`, `inbox`, `message_ack` — worker 및 독립 host 간 메시지 저장·수신 대기·확인
 - `delegate`, `delegation_list`, `delegation_accept`, `delegation_complete`, `delegation_cancel` — 명시적인 작업 위임과 소유권 추적
 - `events` / `events_wait` — MCP host 간 공유되는 durable ordered orchestration history
 - `status` — agent와 최신 job 상태 확인
@@ -134,17 +133,18 @@ MCP server는 provider-neutral session API를 제공합니다.
 - `list` — local session 목록
 - `kill` — 실행 중 job 취소 및 session 종료
 - `team_create`, `team_status`, `team_list` — session 그룹과 supervision 구조 관리
-- `providers` — 지원 runtime adapter 확인
+- `providers` — 실제 실행 owner의 CLI·인증·capability·관측 quota·cooldown 확인
 - `models` — provider model 이름 확인. Antigravity는 `agy models`에서 실제 목록을 동적으로 읽고 자연어식 모델명을 canonical slug로 해석
-- `doctor` — provider 설치/auth 상태와 MCP host 설정 확인
+- `doctor` — broker/host 상태 및 MCP 설정 비교
+- `recover` — 중단 job의 명시적 재시도·재개·인수인계
 
 각 provider의 native session ID를 그대로 보존합니다.
 
 | Provider | CLI | Native session ID |
 | --- | --- | --- |
-| Codex | `codex exec --json` | `thread_id` |
+| Codex | `codex exec --json ... -` | `thread_id` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | `session_id` |
-| Antigravity | `agy -p --output-format stream-json` | `conversation_id` |
+| Antigravity | `agy --input-format stream-json --output-format stream-json` | `conversation_id` |
 
 ## Main agent와 subagent
 
@@ -267,11 +267,44 @@ Antigravity: agy를 interactive하게 한 번 실행해 로그인
 
 runtime에서 executable 누락이나 인증 오류로 보이는 실패가 발생하면 대응 방법도 함께 표시합니다.
 
-setup이 npx cache에서 실행되는 경우 ephemeral cache path를 MCP에 고정하지 않고 `npx -y @jiho.ko/agentmux@latest`를 stable MCP launch command로 등록합니다.
+npx cache에서 setup을 실행하면 임시 cache 경로 대신 안정적인 npm launcher와 정확한 package 버전을 등록합니다. 로컬 checkout/전역 설치는 Node와 빌드 entry의 절대경로를 사용합니다. 업데이트 시 기존 host와 idle broker를 종료한 뒤 런타임을 전환합니다.
+
+## Provider 호환성과 복구
+
+AgentMux는 CLI를 임의로 설치하거나 로그인하지 않으며, OAuth 토큰을 직접 저장·갱신하지 않습니다. 작업 실행 전 실제 실행 owner에서 CLI 경로, 인증, 지원 기능을 검사합니다. 인증이나 capability를 확인할 수 없는 경우는 unknown으로 구분하며 실제 실행 성공을 보장하지 않습니다.
+
+- `providers(refresh=true,details=true)`로 CLI 및 인증 상태, 광고된 기능을 갱신합니다. help flag 존재 자체가 OS-level 권한 enforcement를 보장하지는 않습니다.
+- `providers(usage=true)`는 필요할 때만 Codex 공식 App Server quota RPC, Claude stream event 또는 선택적 statusline feed, 지원이 확인된 AGY native /usage 보고서를 조회합니다. 미확인 값을 추정하지 않으며 관측 시각·stale 여부를 표시합니다.
+- 오류의 code, phase, evidence source, action, safeToRetry와 가능한 reset 시각을 반환합니다. 일반적인 429만으로 구독 quota 소진이라고 단정하지 않습니다. cooldown은 provider·local execution profile·model 기준의 보수적 관측입니다.
+- 실행 전 안전한 probe만 최대 두 번 재시도합니다(30초 예산). 실제 model turn은 자동 재실행하지 않습니다. 실패한 turn의 후속 대기 작업을 차단하고 원래 작업·native ID·부분 응답·도구 활동 증거를 보존합니다.
+- 기본 fallbackPolicy는 suggest이며, 명시한 provider를 자동 변경하지 않습니다. auto는 fallbackProviders 명시, provider 전용 model/effort 미지정, 구독 인증 확인 및 알려진 API override 없음, 최초 native turn 실행 전 실패 조건에서만 동작합니다. 모든 native 설정의 결제 방식까지 보증하는 기능은 아닙니다.
+- recover는 retry(실행 전 실패), resume(기존 native session에 남은 작업 지시), handoff(명시한 provider의 새 session)를 지원합니다. 실행 이후에는 효과를 검토하고 effects_checked=true를 명시해야 합니다. unknown 실행은 외부 control tower가 종료와 효과를 확인해야 합니다. 이전 작업과 새 복구 job은 연결되며, 같은 logical worker와 workspace/access를 유지합니다. 이전 provider의 native session ID를 다른 provider로 전달하지 않습니다.
+
+```json
+{"job_id":"j_example","mode":"retry","refresh_auth":true}
+{"job_id":"j_example","mode":"resume","prompt":"남은 검토만 이어서 수행","effects_checked":true}
+{"job_id":"j_example","mode":"handoff","provider":"claude","prompt":"기존 결과를 확인하고 남은 작업 수행","effects_checked":true}
+```
+
+같은 original job에 중복 recover를 요청하면 기존 복구 job을 반환합니다. 그 복구 job이 실패했다면 새로운 실패 job ID를 대상으로 판단합니다. 복구 prompt와 부분 응답은 제한된 크기로 local state에 남으므로 state 파일을 보호해야 합니다.
+
+### 로컬 진단 명령
+
+```sh
+agentmux doctor --json
+agentmux doctor --usage
+agentmux broker stop
+```
+
+CLI 설치나 PATH 변경 후 기존 broker와 shell 환경이 다를 수 있습니다. 활성 작업을 먼저 완료하거나 취소하고, 이전 host를 닫은 뒤 idle broker를 종료하고 새 shell에서 host를 다시 실행합니다. broker stop은 pending 작업이 있으면 거부합니다. 절대경로 override는 AGENTMUX_CODEX_PATH, AGENTMUX_CLAUDE_PATH, AGENTMUX_AGY_PATH를 사용합니다. MCP status는 저장 상태 조회이며 orphan process 종료를 증명하지 않습니다.
+
+Claude statusline의 native JSON을 기존 script에서 `agentmux usage capture-claude`에 전달할 수 있습니다. 지원되는 rate-limit 항목만 기록하며 기존 설정을 변경하거나 인증 파일을 읽지 않습니다. 관측값이 없으면 unknown으로 유지합니다.
+
+자세한 실제 provider 검증은 [검증 절차](docs/VALIDATION.md)를 참고하세요.
 
 ## Native plugin
 
-repository는 Codex/OpenAI, Claude Code, Antigravity용 native plugin bundle을 모두 포함합니다. 권장 installer는 다음입니다.
+repository는 세 provider의 선택적 native plugin bundle을 포함합니다. Direct MCP 대신 native plugin을 선택할 경우:
 
 ```bash
 npx -y '@jiho.ko/agentmux@latest' plugins install
@@ -310,7 +343,7 @@ agy plugin install ./plugins/antigravity
 
 plugin bundle은 `plugins/antigravity`에 있습니다.
 
-세 native plugin 모두 orchestration skill을 포함하고 동일한 published MCP runtime인 `npx -y @jiho.ko/agentmux@latest`를 실행합니다. direct MCP registration과 native plugin 설치는 서로 다른 integration 방식입니다. 기존 direct MCP에서 plugin으로 옮길 때는 `--replace-mcp`를 사용하면 중복 tool 노출을 피할 수 있습니다.
+세 native plugin은 orchestration skill과 동일 버전으로 고정된 published MCP runtime을 실행합니다. direct MCP registration과 native plugin 설치는 서로 다른 integration 방식입니다. 기존 direct MCP에서 plugin으로 옮길 때는 `--replace-mcp`를 사용하면 중복 tool 노출을 피할 수 있습니다.
 
 ## 개발
 
@@ -357,7 +390,7 @@ message_send(
 )
 ```
 
-message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. `wake=true`면 peer가 idle이고 resume 가능한 경우 해당 provider-native session을 추가로 깨웁니다. peer가 busy이면 wake는 실패하지만 message 자체는 inbox에 남습니다.
+message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. managed worker의 `wake=true`만 다음 turn을 FIFO 대기열에 등록합니다. 독립 host에는 inbox로 전달합니다. 등록이나 실행 시작은 읽음 확인과 다릅니다. `message_ack` 또는 `inbox(mark_read=true)`로 확인합니다.
 
 wake job은 detached broker가 소유하므로 이를 시작한 MCP host보다 오래 실행될 수 있습니다. 현재 turn이 결과에 의존한다면 `wait`를 호출하고, 그렇지 않다면 위임된 작업을 계속 실행시킨 뒤 job status나 durable event stream으로 나중에 확인할 수 있습니다.
 
@@ -380,7 +413,7 @@ delegate(
 )
 ```
 
-delegation은 target이 수락하기 전 `pending`, 작업 중에는 `active`, 완료되면 `completed` 또는 `canceled`가 됩니다. `wake=true`이고 target이 idle/resumable이면 즉시 wake되고 delegation도 자동으로 active가 됩니다. target이 busy여서 wake가 실패하면 task는 pending delegation과 inbox message로 그대로 저장됩니다.
+delegation은 target이 수락하기 전 `pending`, 작업 중에는 `active`, 완료되면 `completed` 또는 `canceled`가 됩니다. `wake=true`면 message, delegation, queued turn을 하나의 transaction에서 연결합니다. turn이 실행 대상으로 확정되거나 명시적으로 수락되면 delegation이 active가 됩니다.
 
 managed agent는 같은 team 안에서만 delegation할 수 있습니다. assigned agent가 명시적으로 accept/complete할 수 있고, sender 또는 receiver는 terminal state가 아닌 delegation을 cancel할 수 있습니다. delegation transition은 durable event stream에도 기록됩니다.
 
@@ -404,6 +437,27 @@ provider adapter는 필요한 structured progress만 정규화합니다.
 - Antigravity `stream-json`: response 외 step state transition
 
 이들은 `provider.progress`, `provider.tool_started`, `provider.tool_completed` event로 저장됩니다. 1초 이내의 완전히 동일한 중복 event는 합쳐지고, durable event journal은 무한히 커지지 않도록 bounded 상태로 유지됩니다.
+
+## 기존 agent UI 안에서 완료 확인 및 통신
+
+별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`와 `wait`를 사용합니다. 실제 도구 활동, 공개 부분 응답, 최종 상태를 반환합니다. host가 progress token을 제공하면 MCP 진행 알림을 보내며, Control Tower는 5초 단위로 대기하면서 새로 관측한 활동을 메시지로 알립니다. Progress token 없이 대기 시간을 생략하면 기본값은 5초입니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
+
+MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. 전체 결과는 `result`에서 조회하고 수신 확인은 명시적으로 처리합니다. 요청자가 먼저 turn을 끝내도 메시지는 다음 inbox 호출까지 보존됩니다.
+
+### 직접 연 독립 agent끼리 소통
+
+동일한 AgentMux state를 사용하는 별도의 native host 프로세스 두 개를 엽니다. 예:
+
+- Codex: "이 세션을 optimizer라는 이름으로 등록해."
+- AGY: "이 세션을 reviewer로 등록하고 메시지를 기다려."
+- Codex: "reviewer에게 내 formulation을 검토하라고 메시지를 보내."
+- AGY: "발견한 반례를 optimizer에게 전달해."
+
+host가 `session_register(name,provider)`, 기존 `list`, `message_send(to_agent_id,message)`, `inbox(wait_ms,mark_read)`를 호출합니다. 등록한 이름이나 ID를 주소로 사용합니다. 주소는 MCP 연결에 묶이며 provider-native conversation ID가 아닙니다. 여러 채팅이 동일한 MCP 연결을 공유하면 구분할 수 없으므로 독립 프로세스에서 서로 다른 mailbox ID가 생성되는지 확인합니다. 기존 연결이 종료된 후 명시적 session_id로 재연결할 수 있습니다.
+
+수신 host는 inbox에서 한 번에 최대 60초 대기하고, 사용자가 허용한 범위 안에서 반복합니다. 읽음 확인 전까지 메시지가 남습니다. 종료되거나 대기하지 않는 세션도 다음 MCP inbox 요청에서 메시지를 받습니다. 표준 MCP만으로 모든 native UI에서 새 model turn을 강제 시작할 수는 없습니다. `wake=true`는 managed worker에만 적용되며 독립 host에서는 메시지를 저장하고 wake 미지원 사실을 반환합니다. 세션 강제 인수, 키보드 입력 조작, 비공개 API, 상시 모델 polling, 자동 회신 루프는 사용하지 않습니다.
+
+MCP status/result로 provider-native ID와 workspace, 활동을 확인합니다. 종료된 대화는 지원되는 native UI에서 볼 수 있으며 동시에 같은 세션을 재개하지 않습니다. Windows의 AgentMux 소유 하위 프로세스는 숨김 창 설정을 사용하되 native 로그인·승인 UI는 provider가 관리합니다.
 
 ## Workspace isolation
 
@@ -433,6 +487,15 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 
 이 구조는 parallel writer의 작업을 재현 가능하게 유지하면서 최종 integration 권한은 interactive control tower에 남깁니다.
 
+## 경량 runtime 및 실행 제한
+
+- 일반 작업은 `spawn` 또는 `spawn_many` 후 `wait`로 처리합니다. 독립 병렬 작업은 자동으로 team을 구성합니다.
+- turn별 실행 기한 기본 30분, 최대 중첩 깊이 4, agent별 pending turn 최대 16개, 전체 pending job 기본 32개(`AGENTMUX_MAX_PENDING_JOBS`로 변경 가능).
+- UTF-8 stdin으로 prompt를 전달하며, 단일 broker scheduler와 기존 JSON state를 사용합니다.
+- `queued`는 저장되었으나 미실행, `running`은 실행 대상으로 확정된 상태, `unknown`은 장애 이전 실행 결과가 불확실한 상태입니다. 불확실한 작업을 자동 재실행하지 않습니다.
+- `wait`의 timeout은 실행을 취소하지 않습니다. `kill`로 취소를 요청하고 실행 종료를 확인한 뒤 workspace를 정리합니다.
+- 0.1.x에서 업데이트할 때는 기존 host를 닫고 이전 broker가 종료된 뒤 0.2.0을 시작합니다. 비호환 broker protocol은 거부됩니다.
+
 ## Access mode
 
 `spawn`은 provider-neutral access mode를 받습니다. adapter는 각 provider의 가장 가까운 native 동작으로 매핑합니다.
@@ -443,7 +506,7 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 | `workspace-write` | `workspace-write` sandbox | `acceptEdits` | `accept-edits` + terminal sandbox |
 | `full` | `danger-full-access` | permission prompt 생략 | `accept-edits` + permission prompt 생략 |
 
-Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 사용합니다. 이 profile에는 repository를 읽기 위한 native tool(`view_file`, `list_dir`, `find_by_name`, `grep_search`)만 노출되고, `run_command`와 모든 파일 쓰기 tool은 제외됩니다. 따라서 headless 환경에서 단순 파일 읽기를 위해 shell command 승인을 요구하는 경로를 피하면서 실제 read-only 검토를 유지합니다.
+Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 사용합니다. 이 profile의 native tool allowlist에는 repository 읽기 도구(`view_file`, `list_dir`, `find_by_name`, `grep_search`)만 포함되고, `run_command`와 native 파일 쓰기 도구는 제외됩니다. AgentMux MCP 호출을 위해 MCP를 상속하므로 provider 권한 정책에서 AgentMux만 허용하고 기타 쓰기 가능 MCP 도구는 차단해야 합니다. 따라서 headless 환경에서 단순 파일 읽기를 위해 shell command 승인을 요구하는 경로를 피하면서 실제 read-only 검토를 유지합니다.
 
 이 매핑은 의도적으로 보수적으로 설계되어 있으며 provider 간 security model이 완전히 동일하다는 뜻은 아닙니다.
 
@@ -491,7 +554,7 @@ npm run e2e:real -- --providers codex,claude
 npm run e2e:real:matrix
 ```
 
-matrix mode는 선택된 모든 cross-provider parent → child 조합, nested managed identity, wake/resume delegation, delegation completion을 검증합니다. 결과는 stdout에 machine-readable JSON 하나로 출력되며 disposable local state/workspace를 사용합니다. `full` access는 요청하지 않습니다.
+matrix mode는 test harness에서 cross-provider parent → child 조합을 검증합니다. 실제 모델의 MCP 호출과 양방향 통신은 candidate MCP를 설정한 뒤 `npm run e2e:real:mcp -- --providers codex,antigravity`로 검증합니다. [검증 안내](docs/VALIDATION.md)를 참고하세요. 결과는 stdout에 machine-readable JSON 하나로 출력되며 disposable local state/workspace를 사용합니다. `full` access는 요청하지 않습니다.
 
 요청 간격과 timeout은 `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS`로 조정할 수 있습니다.
 

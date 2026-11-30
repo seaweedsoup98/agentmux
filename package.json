@@ -1,6 +1,6 @@
 {
   "name": "@jiho.ko/agentmux",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Use any coding agent as a subagent of another — across Codex, Claude Code, Gemini, and more.",
   "type": "module",
   "bin": {
@@ -28,6 +28,7 @@
     "prepublishOnly": "npm run check",
     "e2e:real": "tsx src/e2e-real.ts",
     "e2e:real:matrix": "tsx src/e2e-real.ts --matrix",
+    "e2e:real:mcp": "tsx src/e2e-real.ts --mcp",
     "release:check": "node scripts/release-check.mjs",
     "version": "node scripts/sync-version.mjs"
   },

@@ -1,5 +1,6 @@
 export const PROVIDERS = ['codex', 'claude', 'antigravity'] as const;
 export type ProviderName = (typeof PROVIDERS)[number];
+export type FallbackPolicy = 'strict' | 'suggest' | 'auto';
 
 export const ACCESS_MODES = ['read-only', 'workspace-write', 'full'] as const;
 export type AccessMode = (typeof ACCESS_MODES)[number];
@@ -9,7 +10,11 @@ export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
 export type ResolvedWorkspaceMode = Exclude<WorkspaceMode, 'auto'>;
 
 export type AgentStatus = 'idle' | 'running' | 'stopped' | 'error';
-export type JobStatus = 'running' | 'succeeded' | 'failed' | 'canceled';
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'blocked' | 'canceled' | 'unknown';
+
+export function isPendingJob(job: { status: JobStatus }): boolean {
+  return job.status === 'queued' || job.status === 'running';
+}
 
 export const EVENT_TYPES = [
   'team.created',
@@ -19,7 +24,10 @@ export const EVENT_TYPES = [
   'job.started',
   'job.succeeded',
   'job.failed',
+  'job.blocked',
+  'job.recovery_created',
   'job.canceled',
+  'job.unknown',
   'message.sent',
   'message.woken',
   'message.wake_failed',
@@ -31,6 +39,7 @@ export const EVENT_TYPES = [
   'workspace.applied',
   'workspace.cleaned',
   'provider.progress',
+  'provider.fallback',
   'provider.tool_started',
   'provider.tool_completed',
 ] as const;
@@ -52,12 +61,18 @@ export interface AgentSession {
   id: string;
   name?: string;
   provider: ProviderName;
+  requestedProvider?: ProviderName;
+  /** Profile used by the last launched native turn; never a credential. */
+  executionProfile?: string;
+  fallbackPolicy?: FallbackPolicy;
+  fallbackProviders?: ProviderName[];
   nativeSessionId?: string;
   cwd: string;
   model?: string;
   effort?: string;
   role?: string;
   access: AccessMode;
+  timeoutMs?: number;
   baseCwd?: string;
   requestedWorkspace?: WorkspaceMode;
   workspace?: ResolvedWorkspaceMode;
@@ -68,8 +83,13 @@ export interface AgentSession {
   worktreeCleanedAt?: string;
   teamId?: string;
   parentAgentId?: string;
+  /** External MCP mailbox that initiated this worker, not a native session. */
+  supervisorSessionId?: string;
   status: AgentStatus;
   activeJobId?: string;
+  /** A previous execution may still have side effects; do not resume automatically. */
+  recoveryRequired?: boolean;
+  blockedByJobId?: string;
   latestJobId?: string;
   createdAt: string;
   updatedAt: string;
@@ -83,13 +103,37 @@ export interface AgentJob {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  nativeSessionId?: string;
   response?: string;
   error?: string;
   stderr?: string;
+  failure?: ProviderFailure;
+  checkpoint?: JobCheckpoint;
+  /** Last observed native activity; not a guessed completion percentage. */
+  activity?: { label:string; state?:string; at:string };
+  /** Address of the caller for the durable terminal receipt. */
+  replyToId?: string;
+  /** Retained only for interrupted work, not a provider conversation dump. */
+  recoveryPrompt?: string;
+  recoveryOf?: string;
+  recoveryJobId?: string;
+  blockedByJobId?: string;
+  provider?: ProviderName;
+  executionProfile?: string;
+  preflightAttempts?: { provider: ProviderName; code?: ProviderFailureCode }[];
+  alternatives?: ProviderName[];
+  refreshAuth?: boolean;
   exitCode?: number | null;
   ownerPid?: number;
   ownerInstanceId?: string;
   ownerMode?: ExecutionOwner['mode'];
+  /** Persisted before dispatch; removed on confirmed terminal completion. */
+  request?: { prompt: string; firstRun: boolean };
+  messageId?: string;
+  delegationId?: string;
+  cancelRequestedAt?: string;
+  waitingFor?: string[];
+  waitUntil?: number;
 }
 
 export interface AgentMessage {
@@ -100,8 +144,24 @@ export interface AgentMessage {
   body: string;
   createdAt: string;
   readAt?: string;
+  wakeRequested?: boolean;
   wokenAt?: string;
   wakeJobId?: string;
+  kind?: 'job_result';
+  jobId?: string;
+  jobStatus?: JobStatus;
+}
+
+/** Opt-in named mailbox (or anonymous caller mailbox) per MCP connection. */
+export interface HostSession {
+  id:string;
+  name?:string;
+  provider?:ProviderName;
+  connectionId:string;
+  ownerPid:number;
+  createdAt:string;
+  updatedAt:string;
+  disconnectedAt?:string;
 }
 
 export interface AgentDelegation {
@@ -143,6 +203,11 @@ export interface AgentmuxState {
   delegations: Record<string, AgentDelegation>;
   events: AgentEvent[];
   nextEventSeq: number;
+  providerBlocks?: Record<string, ProviderBlock>;
+  providerUsage?: Record<string, UsageSnapshot>;
+  /** User-selected defaults, shared by hosts of this state; never credentials. */
+  providerDefaults?: Partial<Record<ProviderName,string>>;
+  hostSessions?: Record<string,HostSession>;
 }
 
 export interface RunRequest {
@@ -180,6 +245,8 @@ export interface ExecutionController {
   cancel(jobId: string): Promise<void>;
   status(): Promise<ExecutionStatus>;
   shutdown(): Promise<void>;
+  providers?(options?: import('./provider-health.js').ProviderHealthOptions): Promise<import('./provider-health.js').RuntimeProviderHealth[]>;
+  models?(provider: ProviderName, query?: string): Promise<import('./models.js').ProviderModelCatalog>;
 }
 
 export interface CommandSpec {
@@ -187,6 +254,7 @@ export interface CommandSpec {
   args: string[];
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  stdin?: string;
 }
 
 export interface ProviderProgress {
@@ -194,6 +262,64 @@ export interface ProviderProgress {
   label?: string;
   state?: string;
   detail?: Record<string, AgentEventDetailValue>;
+}
+
+export type ProviderFailureCode =
+  | 'PROVIDER_NOT_INSTALLED' | 'PROVIDER_NOT_EXECUTABLE' | 'VERSION_UNSUPPORTED'
+  | 'AUTH_REQUIRED' | 'AUTH_EXPIRED' | 'QUOTA_EXHAUSTED' | 'RATE_LIMITED'
+  | 'PROVIDER_OVERLOADED' | 'NETWORK_ERROR' | 'BILLING_ERROR'
+  | 'MODEL_UNAVAILABLE' | 'CONTEXT_LIMIT' | 'OUTPUT_LIMIT' | 'SESSION_NOT_FOUND'
+  | 'MCP_UNAVAILABLE' | 'PERMISSION_REQUIRED' | 'PROTOCOL_MISMATCH'
+  | 'EXECUTION_TIMEOUT' | 'EXECUTION_UNKNOWN' | 'PROVIDER_FAILED' | 'DEPENDENCY_BLOCKED';
+
+export interface ProviderFailure {
+  code: ProviderFailureCode;
+  phase: 'preflight' | 'execution' | 'recovery';
+  source: 'probe' | 'structured' | 'diagnostic' | 'runtime';
+  message: string;
+  action: string;
+  retryable: boolean;
+  safeToRetry: boolean;
+  retryAt?: string;
+  scope: 'provider' | 'model' | 'job';
+}
+
+export interface JobCheckpoint {
+  nativeSessionId?: string;
+  partialResponse?: string;
+  toolActivity?: boolean;
+  /** Presence means launch was attempted; absence of tools does not prove no effects. */
+  launchAttempted?: boolean;
+  updatedAt: string;
+}
+
+export interface ProviderBlock {
+  provider: ProviderName;
+  model?: string;
+  profile: string;
+  observedAt: string;
+  until: string;
+  failure: ProviderFailure;
+}
+
+export interface UsageWindow {
+  pool: string;
+  window: string;
+  usedPercent?: number;
+  resetsAt?: string;
+  status?: string;
+  durationMinutes?: number;
+  observedAt?: string;
+}
+
+export interface UsageSnapshot {
+  provider: ProviderName;
+  source: 'codex-app-server' | 'claude-stream' | 'claude-statusline' | 'agy-report';
+  observedAt: string;
+  windows: UsageWindow[];
+  ordinaryUsageAllowed?: boolean;
+  /** Native report, not inferred numerical quota. */
+  report?: string;
 }
 
 export interface ProviderOutput {
@@ -216,4 +342,6 @@ export interface ProcessResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
+  failure?: string;
 }

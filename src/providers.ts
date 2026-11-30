@@ -95,8 +95,8 @@ const codex: ProviderAdapter = {
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');
     }
-    args.push(request.prompt);
-    return { command: 'codex', args, cwd: request.cwd };
+    args.push('-');
+    return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = ['exec', '--json', '--sandbox', codexSandbox(request.access)];
@@ -104,8 +104,8 @@ const codex: ProviderAdapter = {
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');
     }
-    args.push('resume', nativeSessionId, request.prompt);
-    return { command: 'codex', args, cwd: request.cwd };
+    args.push('resume', nativeSessionId, '-');
+    return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
     let nativeSessionId: string | undefined;
@@ -124,8 +124,16 @@ const codex: ProviderAdapter = {
         }
         if (item.type === 'error') error = extractText(item) ?? 'Codex item failed';
       }
-      if (event.type === 'turn.completed') completed = true;
-      if (event.type === 'turn.failed' || event.type === 'error') {
+      if (event.type === 'turn.completed') {
+        completed = true;
+        error = undefined; // Native reconnect/retry may have recovered.
+      }
+      if (event.type === 'turn.failed') {
+        completed = false;
+        const detail = event.error && typeof event.error === 'object'
+          ? event.error as Record<string, unknown> : event;
+        error = typeof detail.message === 'string' ? detail.message : 'Codex turn failed';
+      } else if (event.type === 'error' && !completed) {
         error = typeof event.message === 'string' ? event.message : 'Codex turn failed';
       }
     }
@@ -140,6 +148,9 @@ const codex: ProviderAdapter = {
     if (!event.item || typeof event.item !== 'object') return [];
     const item = event.item as Record<string, unknown>;
     const itemType = typeof item.type === 'string' ? item.type : 'item';
+    if (itemType === 'error') {
+      return [{ kind: 'progress', label: 'provider diagnostic' }];
+    }
     if (
       itemType === 'assistant_message' ||
       itemType === 'agent_message' ||
@@ -150,23 +161,24 @@ const codex: ProviderAdapter = {
     return [{
       kind: event.type === 'item.started' ? 'tool_started' : 'tool_completed',
       label: itemType,
+      ...(typeof item.status === 'string' ? { state: item.status } : {}),
       detail: primitiveDetail([['itemId', item.id]]),
     }];
   },
 };
 
 function claudePermissionArgs(access: AccessMode): string[] {
-  if (access === 'read-only') return ['--permission-mode', 'plan'];
+  if (access === 'read-only') return ['--permission-mode', 'plan', '--tools', 'Read,Glob,Grep'];
   if (access === 'full') return ['--dangerously-skip-permissions'];
   return ['--permission-mode', 'acceptEdits'];
 }
 
 function claudeTerminal(stdout: string): Record<string, unknown> | undefined {
   const values = parseJsonLines(stdout);
-  return (
-    lastMatching(values, (value) => value.type === 'result') ??
-    parseJsonObject(stdout)
-  );
+  return lastMatching(values, (value) => value.type === 'result') ??
+    lastMatching(values, (value) => value.type === undefined &&
+      (typeof value.result === 'string' || value.is_error === true) &&
+      (typeof value.session_id === 'string' || value.is_error === true));
 }
 
 const claude: ProviderAdapter = {
@@ -174,7 +186,6 @@ const claude: ProviderAdapter = {
   start(request): CommandSpec {
     const args = [
       '-p',
-      request.prompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -182,12 +193,11 @@ const claude: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'claude', args, cwd: request.cwd };
+    return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = [
       '-p',
-      request.prompt,
       '--output-format',
       'stream-json',
       '--verbose',
@@ -197,7 +207,7 @@ const claude: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'claude', args, cwd: request.cwd };
+    return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
     const value = claudeTerminal(stdout);
@@ -207,16 +217,16 @@ const claude: ProviderAdapter = {
     const isError =
       value.is_error === true ||
       (typeof value.subtype === 'string' && value.subtype !== 'success');
+    const terminalSuccess = !isError && typeof value.result === 'string';
     return {
       nativeSessionId:
         typeof value.session_id === 'string' ? value.session_id : undefined,
       response: typeof value.result === 'string' ? value.result : undefined,
       error: isError
-        ? typeof value.result === 'string'
-          ? value.result
-          : 'Claude Code run failed'
-        : undefined,
-      success: !isError,
+        ? typeof value.result === 'string' ? value.result :
+          Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
+        : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
+      success: terminalSuccess,
     };
   },
   parseProgressLine(line): ProviderProgress[] {
@@ -272,27 +282,32 @@ function antigravityTerminal(stdout: string): Record<string, unknown> | undefine
   if (terminal?.result && typeof terminal.result === 'object') {
     return terminal.result as Record<string, unknown>;
   }
-  return parseJsonObject(stdout);
+  return lastMatching(values, (value) => value.event === undefined &&
+    typeof value.status === 'string' &&
+    (typeof value.conversation_id === 'string' || typeof value.error === 'string'));
 }
 
 const antigravity: ProviderAdapter = {
   name: 'antigravity',
   start(request): CommandSpec {
     const args = [
-      '-p',
-      request.prompt,
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       ...antigravityPermissionArgs(request.access),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'agy', args, cwd: request.cwd };
+    return {
+      command: 'agy', args, cwd: request.cwd,
+      stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
+    };
   },
   resume(request, nativeSessionId): CommandSpec {
     const args = [
-      '-p',
-      request.prompt,
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--conversation',
@@ -301,7 +316,10 @@ const antigravity: ProviderAdapter = {
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
-    return { command: 'agy', args, cwd: request.cwd };
+    return {
+      command: 'agy', args, cwd: request.cwd,
+      stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
+    };
   },
   parse(stdout): ProviderOutput {
     const value = antigravityTerminal(stdout);
@@ -317,7 +335,7 @@ const antigravity: ProviderAdapter = {
           : undefined,
       response: typeof value.response === 'string' ? value.response : undefined,
       error,
-      success: status ? status === 'SUCCESS' && !error : !error,
+      success: status === 'SUCCESS' && !error && typeof value.response === 'string',
     };
   },
   parseProgressLine(line): ProviderProgress[] {

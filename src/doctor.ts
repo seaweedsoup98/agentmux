@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { firstLine, runCommand } from './command.js';
 import { listProviders } from './providers.js';
+import { discoverExecutable } from './discovery.js';
+import { jsonObject, redactDiagnostic } from './compatibility.js';
 import type { ProviderName } from './types.js';
 
 export type AuthState = 'ready' | 'required' | 'unknown' | 'not_applicable';
@@ -19,6 +21,13 @@ export interface ProviderHealth {
   error?: string;
   loginHint?: string;
   installHint?: string;
+  executable?: string;
+  installation?: 'installed' | 'missing' | 'broken';
+  authMethod?: 'subscription' | 'api' | 'unknown';
+  checkedAt?: string;
+  capabilities?: Record<string, 'advertised' | 'not_advertised' | 'unknown'>;
+  compatibility?: 'advertised' | 'degraded' | 'untested';
+  availability?: 'unknown' | 'blocked' | 'observed_available';
 }
 
 export interface HostHealth {
@@ -54,7 +63,7 @@ export async function doctorHosts(
         };
       }
 
-      const configured = await detectHostConfig(provider.provider, homeDir);
+      const configured = await detectHostConfig(provider.provider, homeDir, provider.executable ?? provider.command);
       return {
         host: provider.provider,
         command: provider.command,
@@ -66,11 +75,24 @@ export async function doctorHosts(
   );
 }
 
-async function checkProvider(
+export async function checkProvider(
   provider: ProviderName,
   command: string,
+  details = false,
 ): Promise<ProviderHealth> {
-  const version = await runCommand(command, ['--version'], {
+  const checkedAt = new Date().toISOString();
+  const resolved = await discoverExecutable(provider);
+  if (!resolved.executable) return {
+    provider, command, available: false, installed: false,
+    installation: resolved.invalidOverride ? 'broken' : 'missing',
+    state: resolved.invalidOverride ? 'unhealthy' : 'missing',
+    auth: 'not_applicable', authMethod: 'unknown', checkedAt,
+    compatibility: 'untested', availability: 'unknown',
+    error: resolved.invalidOverride ? 'Invalid absolute executable override: ' + resolved.override : 'Executable not found on PATH',
+    loginHint: loginHint(provider), installHint: installHint(provider),
+  };
+  const executable = resolved.executable;
+  const version = await runCommand(executable, ['--version'], {
     timeoutMs: VERSION_TIMEOUT_MS,
     maxOutput: 64 * 1024,
   });
@@ -81,9 +103,10 @@ async function checkProvider(
       command,
       available: false,
       installed: false,
-      state: 'missing',
+      installation: 'broken', executable, checkedAt,
+      state: 'unhealthy',
       auth: 'not_applicable',
-      error: version.error,
+      error: redactDiagnostic(version.error),
       loginHint: loginHint(provider),
       installHint: installHint(provider),
     };
@@ -93,37 +116,46 @@ async function checkProvider(
     return {
       provider,
       command,
-      available: true,
+      available: false,
       installed: true,
+      installation: 'broken', executable, checkedAt,
       state: 'unhealthy',
       auth: 'unknown',
       error: version.timedOut
         ? 'Timed out while running ' + command + ' --version'
-        : version.stderr || version.stdout || 'Exited with code ' + version.exitCode,
+        : redactDiagnostic(version.stderr || version.stdout || 'Exited with code ' + version.exitCode),
       loginHint: loginHint(provider),
       installHint: installHint(provider),
     };
   }
 
   const versionText = firstLine(version.stdout || version.stderr);
-  const auth = await checkAuth(provider, command);
+  const [auth, capabilities] = await Promise.all([
+    checkAuth(provider, executable),
+    details ? advertisedCapabilities(provider, executable) : Promise.resolve(undefined),
+  ]);
   const state: ProviderState =
     auth.state === 'ready'
       ? 'ready'
       : auth.state === 'required'
         ? 'auth_required'
-        : auth.error
-          ? 'unhealthy'
-          : 'installed';
+        : 'installed';
 
   return {
     provider,
     command,
-    available: true,
+    available: auth.state !== 'required',
     installed: true,
+    installation: 'installed',
+    executable, checkedAt,
+    authMethod: auth.method ?? 'unknown',
+    capabilities,
+    compatibility: capabilities && Object.values(capabilities).some(v => v === 'not_advertised') ? 'degraded' :
+      capabilities && Object.values(capabilities).some(v => v === 'advertised') ? 'advertised' : 'untested',
+    availability: 'unknown',
     state,
     auth: auth.state,
-    version: versionText,
+    version: versionText ? redactDiagnostic(versionText, 160) : undefined,
     error: auth.error,
     loginHint: loginHint(provider),
   };
@@ -132,7 +164,7 @@ async function checkProvider(
 async function checkAuth(
   provider: ProviderName,
   command: string,
-): Promise<{ state: AuthState; error?: string }> {
+): Promise<{ state: AuthState; error?: string; method?: ProviderHealth['authMethod'] }> {
   if (provider === 'antigravity') {
     // Antigravity has no documented zero-cost shell auth-status command.
     // Headless execution is the authoritative probe; doctor must not consume quota
@@ -151,14 +183,21 @@ async function checkAuth(
   });
   const output = (result.stdout + '\n' + result.stderr).trim();
 
-  if (result.exitCode === 0) return { state: 'ready' };
-
+  const data = jsonObject(result.stdout);
+  // Explicit JSON false wins over a successful exit status.
+  if (data?.loggedIn === false || data?.authenticated === false) return { state: 'required' };
   if (
     /not logged in|not authenticated|authentication required|login required|loggedIn["':\s]+false/i.test(
       output,
     )
   ) {
     return { state: 'required' };
+  }
+  if (result.exitCode === 0 && !result.timedOut) {
+    const method = String(data?.authMethod ?? data?.auth_method ?? '').toLowerCase();
+    const subscription = /chatgpt|claude\.ai|subscription/.test(method) || /Logged in using ChatGPT/i.test(output) || (method==='oauth' && /^(pro|max|ultra|team|enterprise)$/i.test(String(data?.subscriptionType??data?.subscription_type??'')));
+    const api = /api.?key|bedrock|vertex|foundry/.test(method) || /Logged in using an API key/i.test(output);
+    return { state: 'ready', method: api ? 'api' : subscription ? 'subscription' : 'unknown' };
   }
 
   if (result.timedOut) {
@@ -171,9 +210,9 @@ async function checkAuth(
   return {
     state: 'unknown',
     error:
-      result.error ??
+      redactDiagnostic(result.error ??
       firstLine(output) ??
-      'Could not determine authentication status',
+      'Could not determine authentication status'),
   };
 }
 
@@ -186,18 +225,19 @@ function installHint(provider: ProviderName): string {
   return 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
 }
 
-function loginHint(provider: ProviderName): string {
+export function loginHint(provider: ProviderName): string {
   if (provider === 'codex') return 'codex login';
   if (provider === 'claude') return 'claude auth login';
-  return 'Run agy interactively once to sign in, or configure GEMINI_API_KEY with modelProvider=gemini';
+  return 'Run agy interactively and complete the native sign-in';
 }
 
 async function detectHostConfig(
   host: ProviderName,
   homeDir: string,
+  executable: string,
 ): Promise<Pick<HostHealth, 'mcpConfigured' | 'pluginConfigured' | 'detail'>> {
   if (host === 'codex') {
-    const mcp = await runCommand('codex', ['mcp', 'list'], {
+    const mcp = await runCommand(executable, ['mcp', 'list'], {
       timeoutMs: VERSION_TIMEOUT_MS,
     });
     return {
@@ -208,8 +248,8 @@ async function detectHostConfig(
 
   if (host === 'claude') {
     const [mcp, plugin] = await Promise.all([
-      runCommand('claude', ['mcp', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
-      runCommand('claude', ['plugin', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
+      runCommand(executable, ['mcp', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
+      runCommand(executable, ['plugin', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
     ]);
     return {
       mcpConfigured: /\bagentmux\b/i.test(mcp.stdout + '\n' + mcp.stderr),
@@ -228,7 +268,7 @@ async function detectHostConfig(
     // Missing/invalid config is reported as simply not configured here.
   }
 
-  const plugin = await runCommand('agy', ['plugin', 'list'], {
+  const plugin = await runCommand(executable, ['plugin', 'list'], {
     timeoutMs: VERSION_TIMEOUT_MS,
   });
   return {
@@ -249,4 +289,18 @@ async function codexPluginEnabled(homeDir: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+
+async function advertisedCapabilities(provider: ProviderName, executable: string): Promise<NonNullable<ProviderHealth['capabilities']>> {
+  const args = provider === 'codex' ? ['exec','--help'] : ['--help'];
+  const result = await runCommand(executable, args, { timeoutMs: 4000, maxOutput: 64 * 1024 });
+  const output = result.stdout + '\n' + result.stderr;
+  const recognized = result.exitCode === 0 && !result.timedOut && /^[ \t]*(?:usage(?: of [^\r\n]+)?|options|flags):/im.test(output);
+  const flags = provider === 'codex' ? { headless: '--json', stream_json: '--json', sandbox: '--sandbox', resume: 'resume' }
+    : provider === 'claude' ? { headless: '--print', stream_json: '--output-format', sandbox: '--permission-mode', resume: '--resume' }
+    : { headless: '--print', stdin_prompt: '--input-format', stream_json: '--output-format', sandbox: '--sandbox', resume: '--conversation' };
+  return Object.fromEntries(Object.entries(flags).map(([name, token]) => [
+    name, !recognized ? 'unknown' : output.includes(token) ? 'advertised' : 'not_advertised',
+  ]));
 }

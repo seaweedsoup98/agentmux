@@ -66,7 +66,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
       'review the patch',
       true,
     );
-    assert.equal(delegated.delegation.status, 'active');
+    assert.equal(delegated.delegation.status, 'pending');
     assert.equal(delegated.delegation.fromAgentId, sender.agent.id);
     assert.equal(delegated.delegation.toAgentId, receiver.agent.id);
     assert.ok(delegated.wakeJob);
@@ -232,7 +232,7 @@ else emit();
       true,
     );
     assert.ok(delegated.wakeJob);
-    assert.equal(delegated.delegation.status, 'active');
+    assert.equal(delegated.delegation.status, 'pending');
 
     const canceled = await senderManager.cancelDelegation(delegated.delegation.id);
     assert.equal(canceled.status, 'canceled');

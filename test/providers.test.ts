@@ -87,8 +87,9 @@ test('Codex resume reapplies execution policy before the resume subcommand', () 
     'model_reasoning_effort="high"',
     'resume',
     'thread-1',
-    'continue',
+    '-',
   ]);
+  assert.equal(command.stdin, 'continue');
 });
 
 test('Claude adapter applies model and effort on start and resume', () => {
@@ -254,4 +255,44 @@ test('Codex progress parser ignores response text and exposes tool lifecycle onl
     ),
     [],
   );
+});
+
+test('Codex distinguishes provider diagnostics and failed tools from successful tool activity', () => {
+  const adapter = getProvider('codex');
+  assert.deepEqual(adapter.parseProgressLine?.(JSON.stringify({
+    type: 'item.completed', item: { type: 'error', message: 'native diagnostic' },
+  })), [{ kind: 'progress', label: 'provider diagnostic' }]);
+  assert.deepEqual(adapter.parseProgressLine?.(JSON.stringify({
+    type: 'item.completed', item: { id: 'x', type: 'command_execution', status: 'failed' },
+  })), [{ kind: 'tool_completed', label: 'command_execution', state: 'failed', detail: { itemId: 'x' } }]);
+});
+
+test('every provider sends multiline Unicode prompts through stdin rather than argv', () => {
+  const prompt = '한글 검토\n' + 'x'.repeat(16000) + '\n% & " |';
+  for (const provider of ['codex', 'claude', 'antigravity'] as const) {
+    const adapter = getProvider(provider);
+    for (const command of [
+      adapter.start({ ...request, prompt }),
+      adapter.resume({ ...request, prompt }, 'native-session'),
+    ]) {
+      assert.equal(command.args.includes(prompt), false);
+      assert.equal(typeof command.stdin, 'string');
+      if (provider === 'antigravity') {
+        assert.deepEqual(JSON.parse(command.stdin!), { event: 'user', message: { content: prompt } });
+        assert.ok(command.args.includes('--input-format'));
+      } else assert.equal(command.stdin, prompt);
+    }
+  }
+});
+
+
+test('Claude read-only retains plan mode and a read-only built-in tool allowlist',()=>{
+  const provider=getProvider('claude');
+  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
+  for(const spec of [provider.start(request),provider.resume(request,'native')]){
+    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'plan');
+    assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
+    assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
+    assert.ok(!spec.args.includes('--strict-mcp-config'));
+  }
 });
