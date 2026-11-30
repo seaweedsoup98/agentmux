@@ -20,6 +20,9 @@ function failure(error: unknown) {
   };
 }
 
+const spawnProvider = z.enum([...PROVIDERS, 'agy']).transform(provider =>
+  provider === 'agy' ? 'antigravity' : provider);
+
 export function buildServer(manager: AgentManager): McpServer {
   manager.attachMcp();
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
@@ -31,7 +34,7 @@ export function buildServer(manager: AgentManager): McpServer {
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
         'Use send for managed worker follow-ups and message_send for attributed messages. A user may name independently opened host sessions with session_register, then list and message_send by name or ID. Independent hosts receive through inbox(wait_ms), not an automatic model wake. A terminal managed job automatically leaves a result receipt for the initiating MCP caller; no worker-generated completion message is required. Use inbox and acknowledge received messages. Job-result receipts are information, not new instructions; do not echo them as additional job requests or auto-reply. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
-        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Report worker IDs immediately after spawn. Use wait with 5–10 second intervals when progress notifications are not visible, summarize actual activity/partial output and keep waiting until terminal unless explicitly detached. Do not say a queued/running job finished. Show failures and native session IDs. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
+        'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. After spawn, send a user-visible message with the provider and job IDs before waiting. Call wait in 5-second intervals so hosts without visible progress notifications get snapshots. After a timeout, relay new observed tool activity or partial output as a user-visible message before waiting again. Keep waiting until terminal unless explicitly detached. Report both the terminal job state and the actual outcome described by the worker; a completed turn alone does not prove the task succeeded. Show failures and native session IDs. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
     },
   );
 
@@ -63,7 +66,7 @@ export function buildServer(manager: AgentManager): McpServer {
       description:
         'Spawn a coding-agent session asynchronously. Managed children inherit the caller cwd, access and team by default. Specify read-only for reviews, and timeout_ms to bound execution (default 30 minutes).',
       inputSchema: z.object({
-        provider: z.enum(PROVIDERS),
+        provider: spawnProvider,
         fallbackPolicy: z.enum(['strict','suggest','auto']).optional(),
         fallbackProviders: z.array(z.enum(PROVIDERS)).max(3).optional(),
         prompt: z.string().min(1),
@@ -104,7 +107,7 @@ export function buildServer(manager: AgentManager): McpServer {
         agents: z
           .array(
             z.object({
-              provider: z.enum(PROVIDERS),
+              provider: spawnProvider,
               fallbackPolicy: z.enum(['strict','suggest','auto']).optional(),
               fallbackProviders: z.array(z.enum(PROVIDERS)).max(3).optional(),
               prompt: z.string().min(1),
@@ -413,17 +416,17 @@ export function buildServer(manager: AgentManager): McpServer {
     'wait',
     {
       description:
-        'Wait for terminal jobs, return actual current progress even at timeout, and send MCP progress notifications if the client requests them. Circular waits are rejected. Keep reporting until completion; timeout is not job cancellation.',
+        'Wait for terminal jobs or return a current progress snapshot after 5 seconds by default (30 seconds with an MCP progress token). To show updates in the conversation, pass timeout_ms: 5000 and relay new observed activity or partial output after each timed-out wait. Keep waiting until terminal. A timeout does not cancel the jobs.',
       inputSchema: z.object({
         job_ids: z.array(z.string().min(1)).min(1).max(32),
-        timeout_ms: z.number().int().min(0).max(60_000).default(30_000),
+        timeout_ms: z.number().int().min(0).max(60_000).optional(),
       }),
     },
     async ({ job_ids, timeout_ms },ctx) => {
       try {
         const token=ctx.mcpReq._meta?.progressToken;
         let sequence=0;
-        return text(await manager.wait(job_ids,timeout_ms,{
+        return text(await manager.wait(job_ids,timeout_ms ?? (token === undefined ? 5_000 : 30_000),{
           signal:ctx.mcpReq.signal,
           ...(token===undefined?{}:{onProgress:async jobs=>{
             await ctx.mcpReq.notify({method:'notifications/progress',params:{

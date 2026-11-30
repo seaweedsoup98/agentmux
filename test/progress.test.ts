@@ -34,3 +34,64 @@ test('wait exposes actual activity and terminal output, with monotone live updat
     assert.equal((await manager.status(agent.id)).latestJob?.status,'succeeded');
   }finally{await manager.shutdown();process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
 });
+
+
+test('stdio waits return short snapshots and preserve native progress tokens', async () => {
+  const { PassThrough } = await import('node:stream');
+  const { createInterface } = await import('node:readline');
+  const { once } = await import('node:events');
+  const { serveStdio, StdioServerTransport } = await import('@modelcontextprotocol/server/stdio');
+  const { buildServer } = await import('../src/server.js');
+
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines = createInterface({ input: stdout });
+  const messages: Array<{ id?: number; method?: string; params?: Record<string, unknown>; result?: { isError?: boolean } }> = [];
+  lines.on('line', line => messages.push(JSON.parse(line)));
+  const waits: number[] = [];
+  const manager = {
+    attachMcp() {},
+    async wait(_ids: string[], timeoutMs: number, options: { onProgress?: (jobs: []) => Promise<void> }) {
+      waits.push(timeoutMs);
+      await options.onProgress?.([]);
+      return { jobs: [], progress: [], timedOut: true };
+    },
+    async spawn(input: { provider: string }) {
+      assert.equal(input.provider, 'antigravity');
+      return { agent: { provider: input.provider } };
+    },
+  } as unknown as AgentManager;
+  const server = serveStdio(() => buildServer(manager), { transport: new StdioServerTransport(stdin, stdout) });
+  function send(method: string, params: Record<string, unknown>, id?: number) {
+    stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  }
+  async function response(id: number) {
+    let message = messages.find(message => message.id === id);
+    while (!message) {
+      await once(lines, 'line');
+      message = messages.find(message => message.id === id);
+    }
+    assert.ok(message.result);
+    assert.notEqual(message.result.isError, true);
+  }
+  try {
+    send('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' }, capabilities: {} }, 1);
+    await response(1);
+    send('notifications/initialized', {});
+    send('tools/call', { name: 'wait', arguments: { job_ids: ['j_live'] } }, 2);
+    await response(2);
+    send('tools/call', { name: 'wait', arguments: { job_ids: ['j_live'] }, _meta: { progressToken: 0 } }, 3);
+    await response(3);
+    send('tools/call', { name: 'wait', arguments: { job_ids: ['j_live'], timeout_ms: 0 } }, 4);
+    await response(4);
+    send('tools/call', { name: 'spawn', arguments: { provider: 'agy', prompt: 'review' } }, 5);
+    await response(5);
+    assert.deepEqual(waits, [5_000, 30_000, 0]);
+    const progress = messages.filter(message => message.method === 'notifications/progress');
+    assert.equal(progress.length, 1);
+    assert.equal(progress[0].params?.progressToken, 0);
+  } finally {
+    await server.close();
+    lines.close();
+  }
+});

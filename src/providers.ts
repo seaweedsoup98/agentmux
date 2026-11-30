@@ -148,6 +148,9 @@ const codex: ProviderAdapter = {
     if (!event.item || typeof event.item !== 'object') return [];
     const item = event.item as Record<string, unknown>;
     const itemType = typeof item.type === 'string' ? item.type : 'item';
+    if (itemType === 'error') {
+      return [{ kind: 'progress', label: 'provider diagnostic' }];
+    }
     if (
       itemType === 'assistant_message' ||
       itemType === 'agent_message' ||
@@ -158,6 +161,7 @@ const codex: ProviderAdapter = {
     return [{
       kind: event.type === 'item.started' ? 'tool_started' : 'tool_completed',
       label: itemType,
+      ...(typeof item.status === 'string' ? { state: item.status } : {}),
       detail: primitiveDetail([['itemId', item.id]]),
     }];
   },

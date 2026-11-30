@@ -435,7 +435,7 @@ These become `provider.progress`, `provider.tool_started`, and `provider.tool_co
 
 ## Completion and communication inside the native harness
 
-There is no separate AgentMux user-facing monitor or session UI. Ordinary delegation uses MCP `spawn` / `spawn_many` and `wait`. The control tower receives observed tool activity and partial public output while waiting, then the actual terminal result. Progress notifications require a client progress token. For hosts that do not render those notifications, use short waits and report the returned snapshots.
+There is no separate AgentMux user-facing monitor or session UI. Ordinary delegation uses MCP `spawn` / `spawn_many` and `wait`. The control tower receives observed tool activity and partial public output while waiting, then the actual terminal result. Progress notifications require a client progress token. The control tower uses explicit five-second waits to relay newly observed activity in visible messages. Without a progress token, an omitted wait timeout defaults to five seconds. Report both the terminal job state and what the worker actually accomplished.
 
 Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID and a bounded result/error preview. It is not a new task and never wakes an agent. Full results remain in `result`; acknowledgement is explicit. If the control tower finishes its turn before the worker, the receipt is still stored for the next inbox call.
 

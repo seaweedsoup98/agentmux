@@ -245,7 +245,6 @@ export async function configureHost(
         runtime.command,
         ...runtime.args,
       ],
-      ['mcp', 'remove', 'agentmux', '--scope', 'user'],
       'claude mcp add',
     );
     await installPersonalAssets(host,homeDir);
@@ -405,7 +404,6 @@ async function replaceFile(source: string, destination: string): Promise<void> {
 async function upsertCliMcp(
   command: string,
   addArgs: string[],
-  _removeArgs: string[],
   label: string,
 ): Promise<void> {
   const first = await runCommand(command, addArgs, { timeoutMs: 15_000 });
@@ -436,9 +434,12 @@ async function upsertCliMcp(
   // Compare only unambiguous renderings, not a substring match.
   const sameCommand=commandLine===expected[0]||commandLine===JSON.stringify(expected[0]);
   const expectedArgs=expected.slice(1);
+  const scopeLine=lines.find(l=>/^\s*Scope:\s*/i.test(l));
+  const userScope=/^\s*Scope:\s*User(?:\s|$)/i.test(scopeLine??'');
   const sameArgs=argsLine===JSON.stringify(expectedArgs)||argsLine===renderCommand(expectedArgs)||
+    (expectedArgs.length===1&&argsLine===expectedArgs[0])||
     (expectedArgs.every(a=>!/\s|"/.test(a))&&argsLine===expectedArgs.join(' '));
-  if(current.exitCode===0&&sameCommand&&sameArgs)return;
+  if(current.exitCode===0&&userScope&&sameCommand&&sameArgs)return;
   throw new Error(label+' found an existing AgentMux entry; preserve it and update only that entry using the native user-scope MCP configuration, then rerun setup');
 }
 

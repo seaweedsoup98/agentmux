@@ -257,6 +257,16 @@ test('Codex progress parser ignores response text and exposes tool lifecycle onl
   );
 });
 
+test('Codex distinguishes provider diagnostics and failed tools from successful tool activity', () => {
+  const adapter = getProvider('codex');
+  assert.deepEqual(adapter.parseProgressLine?.(JSON.stringify({
+    type: 'item.completed', item: { type: 'error', message: 'native diagnostic' },
+  })), [{ kind: 'progress', label: 'provider diagnostic' }]);
+  assert.deepEqual(adapter.parseProgressLine?.(JSON.stringify({
+    type: 'item.completed', item: { id: 'x', type: 'command_execution', status: 'failed' },
+  })), [{ kind: 'tool_completed', label: 'command_execution', state: 'failed', detail: { itemId: 'x' } }]);
+});
+
 test('every provider sends multiline Unicode prompts through stdin rather than argv', () => {
   const prompt = '한글 검토\n' + 'x'.repeat(16000) + '\n% & " |';
   for (const provider of ['codex', 'claude', 'antigravity'] as const) {

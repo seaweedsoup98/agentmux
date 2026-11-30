@@ -440,7 +440,7 @@ provider adapter는 필요한 structured progress만 정규화합니다.
 
 ## 기존 agent UI 안에서 완료 확인 및 통신
 
-별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`와 `wait`를 사용합니다. 실제 도구 활동, 공개 부분 응답, 최종 상태를 반환합니다. host가 progress token을 제공하면 MCP 진행 알림을 보내며, 렌더링하지 않는 host는 짧은 wait 결과를 사용자에게 알려줍니다.
+별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`와 `wait`를 사용합니다. 실제 도구 활동, 공개 부분 응답, 최종 상태를 반환합니다. host가 progress token을 제공하면 MCP 진행 알림을 보내며, Control Tower는 5초 단위로 대기하면서 새로 관측한 활동을 메시지로 알립니다. Progress token 없이 대기 시간을 생략하면 기본값은 5초입니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
 
 MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. 전체 결과는 `result`에서 조회하고 수신 확인은 명시적으로 처리합니다. 요청자가 먼저 turn을 끝내도 메시지는 다음 inbox 호출까지 보존됩니다.
 

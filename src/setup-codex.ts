@@ -2,8 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { updatePersonalFile } from './personal-assets.js';
 
-// Forward variable names, never persist a particular worker identity or token.
-export const FORWARDED_ENV=['AGENTMUX_AGENT_ID','AGENTMUX_STATE_PATH','AGENTMUX_HOME','AGENTMUX_BROKER_IDLE_MS'];
+// Forward runtime settings by name so a broker started by Codex can see the
+// same explicit provider paths as a broker started by another native host.
+export const FORWARDED_ENV = [
+  'AGENTMUX_AGENT_ID', 'AGENTMUX_STATE_PATH', 'AGENTMUX_HOME', 'AGENTMUX_BROKER_IDLE_MS',
+  'AGENTMUX_CODEX_PATH', 'AGENTMUX_CLAUDE_PATH', 'AGENTMUX_AGY_PATH',
+];
 export function addCodexForwarding(source:string):string|undefined{
   const lines=source.split(/\r?\n/);
   const start=lines.findIndex(l=>/^\s*\[mcp_servers\.(?:agentmux|"agentmux"|'agentmux')\]\s*(?:#.*)?$/.test(l));
