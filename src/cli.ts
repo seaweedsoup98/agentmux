@@ -9,19 +9,12 @@ import { existingBroker, stopIdleBroker } from './broker-client.js';
 import { JobRuntime } from './runtime.js';
 import { parseClaudeStatusline } from './usage.js';
 import { rememberUsage } from './provider-health.js';
-import { PROVIDERS, type ProviderName } from './types.js';
-import { visibleJobs,progressLine,watchJobs } from './progress.js';
 
 export const CLI_COMMANDS = new Set([
   'setup',
   'doctor',
-  'status',
-  'watch',
-  'session',
   'broker',
   'usage',
-  'models',
-  'model-default',
   'plugins',
   'help',
   '--help',
@@ -43,35 +36,6 @@ export async function runCli(argv: string[]): Promise<number> {
       await readFile(new URL('../package.json', import.meta.url), 'utf8'),
     ) as { version?: string };
     process.stdout.write('agentmux ' + (pkg.version ?? 'unknown') + '\n');
-    return 0;
-  }
-
-  if(command==='models'||command==='model-default'){
-    const store=new StateStore(process.env.AGENTMUX_STATE_PATH);
-    if(command==='model-default'&&!argv[1]){
-      process.stdout.write(JSON.stringify((await store.load()).providerDefaults??{},null,2)+'\n');
-      return 0;
-    }
-    const provider=argv[1] as ProviderName;
-    if(!PROVIDERS.includes(provider))throw new Error('Specify codex, claude, or antigravity');
-    if(command==='models'){
-      const broker=await existingBroker(store.path);
-      const catalog=broker?await broker.models(provider):await new JobRuntime(store,{mode:'local',persistent:false,pid:process.pid,instanceId:'models'}).models(provider);
-      process.stdout.write(JSON.stringify(catalog,null,2)+'\n');
-      return 0;
-    }
-    const value=argv[2];
-    if(!value){
-      process.stdout.write(((await store.load()).providerDefaults?.[provider]??'native default')+'\n');
-      return 0;
-    }
-    if(process.env.AGENTMUX_AGENT_ID)throw new Error('Only the external user may change provider defaults');
-    if(argv.length!==3||(value!=='--clear'&&(!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(value))))throw new Error('Provide one native model ID or --clear');
-    await store.transaction(s=>{
-      const defaults=s.providerDefaults??={};
-      if(value==='--clear')delete defaults[provider];else defaults[provider]=value;
-    });
-    process.stdout.write(provider+' worker default: '+(value==='--clear'?'native default':value)+'\n');
     return 0;
   }
 
@@ -115,58 +79,6 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  if(command==='session'){
-    if(!argv[1])throw new Error('Use agentmux session <agent-or-job-id>');
-    const state=await new StateStore(process.env.AGENTMUX_STATE_PATH).load();
-    const jobs=visibleJobs(state,process.env.AGENTMUX_AGENT_ID,argv[1]);
-    const job=jobs.find(j=>j.jobId===argv[1])??jobs.at(-1);
-    if(!job)throw new Error('Session has no job history');
-    const agent=state.agents[job.agentId];
-    const busy=Object.values(state.jobs).some(j=>j.agentId===agent.id&&(j.status==='queued'||j.status==='running'));
-    const uncertain=agent.recoveryRequired||job.status==='unknown';
-    const nativeId=job.nativeSessionId;
-    const command=nativeId&&/^[A-Za-z0-9._:-]{1,200}$/.test(nativeId)&&!busy&&!uncertain
-      ? job.provider==='codex'?['codex','resume',nativeId]:job.provider==='claude'?['claude','--resume',nativeId]:['agy','--conversation',nativeId]
-      :undefined;
-    process.stdout.write(JSON.stringify({agentId:agent.id,jobId:job.jobId,provider:job.provider,nativeSessionId:nativeId,
-      cwd:job.cwd,status:job.status,nativeResume:command,
-      note:busy?'AgentMux is still using this session; observe with watch instead.':
-        uncertain?'Execution outcome needs inspection before resuming.':
-        command?'After all AgentMux work ends, run the native command in cwd to inspect/resume. This is interactive, not read-only; do not simultaneously send another AgentMux turn.':
-        'Native session ID is not available for interactive resume.'},null,2)+'\n');
-    return 0;
-  }
-  if(command==='watch'){
-    const store=new StateStore(process.env.AGENTMUX_STATE_PATH);
-    const controller=new AbortController();
-    const stop=()=>controller.abort();
-    process.once('SIGINT',stop);process.once('SIGTERM',stop);
-    try{
-      process.stdout.write('AgentMux read-only activity monitor; Ctrl+C stops the monitor, not jobs.\n');
-      await watchJobs(()=>store.load(),{callerId:process.env.AGENTMUX_AGENT_ID,target:argv[1],signal:controller.signal,emit:line=>process.stdout.write(line+'\n')});
-    }finally{process.off('SIGINT',stop);process.off('SIGTERM',stop);}
-    return 0;
-  }
-  if(command==='status'){
-    const state=await new StateStore(process.env.AGENTMUX_STATE_PATH).load();
-    const caller=process.env.AGENTMUX_AGENT_ID?state.agents[process.env.AGENTMUX_AGENT_ID]:undefined;
-    if(process.env.AGENTMUX_AGENT_ID&&!caller)throw new Error('Unknown managed agent');
-    const sessions=Object.values(state.agents).filter(a=>!caller||a.id===caller.id||Boolean(caller.teamId&&caller.teamId===a.teamId)).map(a=>{
-      const jobs=Object.values(state.jobs).filter(j=>j.agentId===a.id);
-      const compact=(j:typeof jobs[number]|undefined)=>j?{id:j.id,status:j.status,provider:j.provider,code:j.failure?.code,error:j.failure?.message??j.error,action:j.failure?.action,recoveryJobId:j.recoveryJobId}:undefined;
-      return {id:a.id,teamId:a.teamId,provider:a.provider,status:a.status,cwd:a.cwd,access:a.access,model:a.model,nativeSessionId:a.nativeSessionId,
-        latest:compact(jobs.find(j=>j.id===a.latestJobId)),blocked:compact(jobs.find(j=>j.id===a.blockedByJobId)),
-        pending:jobs.filter(j=>j.status==='queued'||j.status==='running').map(compact)};
-    });
-    const progress=visibleJobs(state,process.env.AGENTMUX_AGENT_ID);
-    const report={stateOnly:true,sessions,progress};
-    if(argv.includes('--json'))process.stdout.write(JSON.stringify(report,null,2)+'\n');
-    else{
-      process.stdout.write('AgentMux persisted sessions (not a live-process assertion)\n');
-      for(const p of progress)process.stdout.write(progressLine(p)+'\n');
-    }
-    return 0;
-  }
   if(command==='broker'){
     if(argv[1]!=='stop')throw new Error('Use agentmux broker stop');
     const result=await stopIdleBroker(new StateStore(process.env.AGENTMUX_STATE_PATH).path);
@@ -387,11 +299,6 @@ function printHelp(): void {
       '  agentmux                 Start the MCP stdio server',
       '  agentmux setup           Recommended: direct MCP and personal skills for installed hosts',
       '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
-      '  agentmux status [--json] Inspect persisted work, progress and native session IDs',
-      '  agentmux watch [agent-or-job-id] Read-only live monitor in this terminal',
-      '  agentmux session <agent-or-job-id> Native session ID and safe resume guidance',
-      '  agentmux models <provider> Inspect native model catalog where supported',
-      '  agentmux model-default [provider] [model|--clear] Set a persistent worker default',
       '  agentmux broker stop    Stop only an idle broker',
       '  agentmux usage capture-claude  Optional native statusline stdin feed',
       '  agentmux plugins         Show native plugin installation paths',

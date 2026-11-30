@@ -21,6 +21,7 @@ function failure(error: unknown) {
 }
 
 export function buildServer(manager: AgentManager): McpServer {
+  manager.attachMcp();
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
   const server = new McpServer(
     { name: 'agentmux', version },
@@ -28,7 +29,7 @@ export function buildServer(manager: AgentManager): McpServer {
       instructions:
         'The current coding agent is the control tower. When a user names Codex, Claude Code, AGY or Antigravity as a subagent, reviewer or worker, use AgentMux spawn or spawn_many and wait, not a native same-provider subagent or an improvised shell command. No manual team setup is needed. ' +
         'Use read-only for analysis/review, workspace-write for edits, and keep workspace=auto. Managed children inherit cwd, team and access ceiling; call whoami only when identity is needed. ' +
-        'Use send for follow-ups to descendants or managed sessions; message_send for attributed peer messages. wake=true queues a turn. Use inbox and acknowledge received messages. ' +
+        'Use send for managed worker follow-ups and message_send for attributed messages. A user may name independently opened host sessions with session_register, then list and message_send by name or ID. Independent hosts receive through inbox(wait_ms), not an automatic model wake. A terminal managed job automatically leaves a result receipt for the initiating MCP caller; no worker-generated completion message is required. Use inbox and acknowledge received messages. ' +
         'Prefer non-waking replies to a busy parent; never wait on yourself or an ancestor. Bound rounds and work; avoid automatic wake loops. ' +
         'Use delegate/delegation_* only when explicit ownership is required, and events/workspace tools only when needed. Report worker IDs immediately after spawn. Use wait with 5–10 second intervals when progress notifications are not visible, summarize actual activity/partial output and keep waiting until terminal unless explicitly detached. Do not say a queued/running job finished. Show failures and native session IDs. Use providers for health/cooldowns; omit model unless the user names it, so configured defaults apply. Recover blocked jobs explicitly after login or reset. Never blindly replay a launched or unknown execution; inspect effects first. Auto fallback is opt-in before launch only.',
     },
@@ -38,10 +39,22 @@ export function buildServer(manager: AgentManager): McpServer {
     'whoami',
     {
       description:
-        'Return the managed agent identity inherited by this MCP process, or managed=false for an external control-tower host.',
+        'Return managed identity or the external MCP connection's mailbox ID. This is not a provider-native session ID.',
       inputSchema: z.object({}),
     },
     async () => text(await manager.whoami()),
+  );
+
+  server.registerTool(
+    'session_register',
+    {
+      description:'Only when the user requests communication with independently opened native hosts: name this external MCP connection for messaging. Use an explicit previous session_id only to reconnect after the old host exits. Do not register managed workers or guess provider/native session identity.',
+      inputSchema:z.object({name:z.string().min(1).max(80),provider:z.enum(PROVIDERS),session_id:z.string().min(1).optional()}),
+    },
+    async ({name,provider,session_id})=>{
+      try{return text(await manager.registerSession({name,provider,sessionId:session_id}));}
+      catch(error){return failure(error);}
+    },
   );
 
   server.registerTool(
@@ -172,7 +185,7 @@ export function buildServer(manager: AgentManager): McpServer {
     'message_send',
     {
       description:
-        'Persist an attributed message. wake=true queues the next safe turn, even when busy; receipt requires message_ack.',
+        'Persist an attributed message to a managed agent ID or registered external session name/ID. wake=true queues only managed workers, never starts a turn in an independent native host. Receipt requires inbox acknowledgement.',
       inputSchema: z.object({
         to_agent_id: z.string().min(1),
         message: z.string().min(1).max(65_536),
@@ -192,20 +205,22 @@ export function buildServer(manager: AgentManager): McpServer {
     'inbox',
     {
       description:
-        'Read persisted messages. Managed agents can only read their own inbox; external supervisors must specify agent_id.',
+        'Read the current MCP caller's durable inbox. wait_ms long-polls for messages (up to 60 seconds, no model calls); mark_read acknowledges returned messages. External hosts must be separately connected to receive in their own mailbox.',
       inputSchema: z.object({
         agent_id: z.string().min(1).optional(),
         unread_only: z.boolean().default(true),
         mark_read: z.boolean().default(false),
+        wait_ms:z.number().int().min(0).max(60_000).default(0),
       }),
     },
-    async ({ agent_id, unread_only, mark_read }) => {
+    async ({ agent_id, unread_only, mark_read,wait_ms },ctx) => {
       try {
         return text(
           await manager.inbox({
             agentId: agent_id,
             unreadOnly: unread_only,
             markRead: mark_read,
+            waitMs:wait_ms,signal:ctx.mcpReq.signal,
           }),
         );
       } catch (error) {
@@ -454,10 +469,10 @@ export function buildServer(manager: AgentManager): McpServer {
     'list',
     {
       description:
-        'List visible sessions. Managed agents see only their team; external supervisors see all sessions.',
+        'List managed workers and registered external host mailboxes (kind=external), with names/IDs. Managed workers see their team and their own external supervisor mailbox.',
       inputSchema: z.object({}),
     },
-    async () => text(await manager.list()),
+    async () => text(await manager.listSessions()),
   );
 
   server.registerTool(
@@ -616,14 +631,16 @@ export function buildServer(manager: AgentManager): McpServer {
     'models',
     {
       description:
-        'Inspect native Codex and Antigravity catalogs where available, Claude native alias guidance, and the configured AgentMux default. An explicit model overrides the default. Do not silently switch models after a failed launch.',
+        'Inspect native model catalogs and configured worker defaults. Only on explicit user request, set default_model to a native ID or null to clear; existing sessions retain their model. Never silently switch models after failure.',
       inputSchema: z.object({
         provider: z.enum(PROVIDERS),
         query: z.string().min(1).optional(),
+        default_model:z.string().min(1).max(160).nullable().optional(),
       }),
     },
-    async ({ provider, query }) => {
+    async ({ provider, query,default_model }) => {
       try {
+        if(default_model!==undefined)await manager.setModelDefault(provider,default_model);
         return text(await manager.models(provider, query));
       } catch (error) {
         return failure(error);

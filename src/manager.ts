@@ -7,6 +7,7 @@ import { inspectProviderModels } from './models.js';
 import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
 import { reconcileExecutionState } from './reconciliation.js';
 import { describeJob,type JobProgress } from './progress.js';
+import { ensureHost,findHost,registerHost,publicHost,type PublicHostSession } from './host-sessions.js';
 import { StateStore } from './state.js';
 import {
   applyWorktree,
@@ -69,6 +70,8 @@ export interface InboxOptions {
   agentId?: string;
   unreadOnly?: boolean;
   markRead?: boolean;
+  waitMs?:number;
+  signal?:AbortSignal;
 }
 
 export interface EventsOptions {
@@ -91,6 +94,9 @@ type SpawnManyResult =
   | { ok: false; index: number; error: string };
 
 export class AgentManager {
+  private mcpConnection=false;
+  private readonly connectionId='h_'+randomUUID().replaceAll('-','');
+  private hostSessionId=this.connectionId;
   private constructor(
     private readonly store: StateStore,
     private readonly execution: ExecutionController,
@@ -108,6 +114,47 @@ export class AgentManager {
     return new AgentManager(store, controller, callerAgentId);
   }
 
+  /** Activate host mailbox semantics only for actual MCP connections.
+   * Internal execution harnesses are not falsely registered as user sessions.
+   */
+  attachMcp():void {this.mcpConnection=true;}
+
+  private actor(state:AgentmuxState):string|undefined{
+    if(this.callerAgentId)return this.callerAgentId;
+    if(!this.mcpConnection)return undefined;
+    return ensureHost(state,this.hostSessionId,this.connectionId).id;
+  }
+  private async ensureExternalMailbox():Promise<void>{
+    if(!this.mcpConnection||this.callerAgentId)return;
+    const current=(await this.store.load()).hostSessions?.[this.hostSessionId];
+    if(current&&current.connectionId===this.connectionId&&!current.disconnectedAt)return;
+    await this.store.transaction(state=>{this.actor(state);});
+  }
+
+  async registerSession(options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{
+    if(this.callerAgentId)throw new Error('Managed workers already have an identity and cannot register as an independent host');
+    this.attachMcp();
+    const host=await this.store.transaction(state=>publicHost(registerHost(state,this.hostSessionId,this.connectionId,options)));
+    this.hostSessionId=host.id;
+    return host;
+  }
+
+  async listSessions(){
+    const workers=await this.list(),state=await this.store.load(),caller=this.caller(state);
+    const hosts=Object.values(state.hostSessions??{}).filter(h=>caller?h.id===caller.supervisorSessionId:
+      Boolean(h.name)||h.id===this.hostSessionId);
+    return [...workers.map(a=>({...a,kind:'managed' as const})),...hosts.map(publicHost)];
+  }
+
+  async setModelDefault(provider:ProviderName,value:string|null):Promise<void>{
+    if(this.callerAgentId)throw new Error('Only an external control tower may change a user-selected worker default');
+    if(value!==null&&!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(value))throw new Error('Provide a native model ID or null to clear');
+    await this.store.transaction(state=>{
+      const defaults=state.providerDefaults??={};
+      if(value===null)delete defaults[provider];else defaults[provider]=value;
+    });
+  }
+
   async providers(options: ProviderHealthOptions = {}) {
     return this.execution.providers ? this.execution.providers(options) : new ProviderRegistry().all(await this.store.load(),options);
   }
@@ -117,10 +164,15 @@ export class AgentManager {
   }
 
   async whoami(): Promise<
-    | { managed: false }
+    | { managed: false; session?:PublicHostSession }
     | { managed: true; agent: AgentSession; team?: AgentTeam }
   > {
-    if (!this.callerAgentId) return { managed: false };
+    if (!this.callerAgentId) {
+      if(!this.mcpConnection)return {managed:false};
+      await this.ensureExternalMailbox();
+      const host=(await this.store.load()).hostSessions?.[this.hostSessionId];
+      return {managed:false,session:host?publicHost(host):undefined};
+    }
 
     const state = await this.store.load();
     const agent = this.requireAgent(state, this.callerAgentId);
@@ -168,7 +220,7 @@ export class AgentManager {
         createdAt: now,
         teamId: team.id,
         agentId: supervisor?.id,
-        actorAgentId: this.callerAgentId,
+        actorAgentId: this.actor(state),
         detail: team.name ? { name: team.name } : undefined,
       });
 
@@ -301,6 +353,7 @@ export class AgentManager {
         }
       }
 
+      const actor=this.actor(state);
       const agent: AgentSession = {
         id: agentId,
         name: options.name,
@@ -321,11 +374,12 @@ export class AgentManager {
         worktreeBaseCommit,
         teamId,
         parentAgentId: parent?.id,
+        supervisorSessionId:parent?.supervisorSessionId??(actor?.startsWith('h_')?actor:undefined),
         status: 'running',
         createdAt: now,
         updatedAt: now,
       };
-      const job = this.newJob(agent.id, now, options.prompt, true);
+      const job = this.newJob(state,agent.id, now, options.prompt, true);
 
       agent.activeJobId = job.id;
       agent.latestJobId = job.id;
@@ -336,7 +390,7 @@ export class AgentManager {
         createdAt: now,
         teamId: agent.teamId,
         agentId: agent.id,
-        actorAgentId: this.callerAgentId,
+        actorAgentId: this.actor(state),
         detail: {
           provider: agent.provider,
           access: agent.access,
@@ -350,7 +404,7 @@ export class AgentManager {
         createdAt: now,
         teamId: agent.teamId,
         agentId: agent.id,
-        actorAgentId: this.callerAgentId,
+        actorAgentId: this.actor(state),
         jobId: job.id,
         detail: { firstRun: true },
       });
@@ -500,7 +554,7 @@ export class AgentManager {
         agent.model=options.model;
         agent.effort=undefined;
       }
-      const job=this.newJob(agent.id,now,prompt,firstRun);
+      const job=this.newJob(state,agent.id,now,prompt,firstRun);
       job.provider=agent.provider;job.recoveryOf=old.id;job.refreshAuth=options.refreshAuth??true;
       job.messageId=old.messageId;job.delegationId=old.delegationId;
       old.recoveryJobId=job.id;
@@ -512,8 +566,8 @@ export class AgentManager {
       }
       agent.blockedByJobId=undefined;agent.recoveryRequired=undefined;
       agent.status='running';agent.activeJobId=job.id;agent.latestJobId=job.id;agent.updatedAt=now;agent.error=undefined;
-      appendEvent(state,{type:'job.created',createdAt:now,teamId:agent.teamId,agentId:agent.id,actorAgentId:this.callerAgentId,jobId:job.id,detail:{firstRun,recoveryOf:old.id}});
-      appendEvent(state,{type:'job.recovery_created',createdAt:now,teamId:agent.teamId,agentId:agent.id,actorAgentId:this.callerAgentId,jobId:job.id,detail:{recoveryOf:old.id,mode:options.mode,from,to:agent.provider}});
+      appendEvent(state,{type:'job.created',createdAt:now,teamId:agent.teamId,agentId:agent.id,actorAgentId:this.actor(state),jobId:job.id,detail:{firstRun,recoveryOf:old.id}});
+      appendEvent(state,{type:'job.recovery_created',createdAt:now,teamId:agent.teamId,agentId:agent.id,actorAgentId:this.actor(state),jobId:job.id,detail:{recoveryOf:old.id,mode:options.mode,from,to:agent.provider}});
       return {agent:structuredClone(agent),job:structuredClone(job),alreadyCreated:false};
     });
     if (!created.alreadyCreated) await this.notifyJob(created.job);
@@ -538,7 +592,7 @@ export class AgentManager {
     assertPendingCapacity(state);
     const pending = Object.values(state.jobs).filter((job) => job.agentId === agent.id && isPendingJob(job));
     if (pending.length >= 16) throw new Error('Session queue limit reached (16 pending turns)');
-    const job = this.newJob(agent.id, now, prompt, false);
+    const job = this.newJob(state,agent.id, now, prompt, false);
     job.messageId = messageId;
     job.delegationId = delegationId;
     // A reservation prevents two simultaneous turns, including before the
@@ -551,7 +605,7 @@ export class AgentManager {
     state.jobs[job.id] = job;
     appendEvent(state, {
       type: 'job.created', createdAt: now, teamId: agent.teamId,
-      agentId: agent.id, actorAgentId: this.callerAgentId, jobId: job.id,
+      agentId: agent.id, actorAgentId: this.actor(state), jobId: job.id,
       messageId, detail: { firstRun: false },
     });
     return structuredClone(job);
@@ -569,13 +623,13 @@ export class AgentManager {
     if (wake && caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
     const message: AgentMessage = {
       id: this.id('msg'), teamId: target.teamId ?? caller?.teamId,
-      fromAgentId: caller?.id, toAgentId: target.id, body, createdAt: now,
+      fromAgentId: this.actor(state), toAgentId: target.id, body, createdAt: now,
       wakeRequested: wake,
     };
     state.messages[message.id] = message;
     appendEvent(state, {
       type: 'message.sent', createdAt: now, teamId: message.teamId,
-      agentId: target.id, actorAgentId: caller?.id, messageId: message.id,
+      agentId: target.id, actorAgentId: message.fromAgentId, messageId: message.id,
       detail: { wakeRequested: wake },
     });
     if (!wake) return { message: structuredClone(message) };
@@ -590,7 +644,7 @@ export class AgentManager {
       const wakeError = error instanceof Error ? error.message : String(error);
       appendEvent(state, {
         type: 'message.wake_failed', createdAt: now, teamId: message.teamId,
-        agentId: target.id, actorAgentId: caller?.id, messageId: message.id,
+        agentId: target.id, actorAgentId: message.fromAgentId, messageId: message.id,
         detail: { error: wakeError.slice(0, 2048) },
       });
       return { message: structuredClone(message), wakeError };
@@ -602,7 +656,21 @@ export class AgentManager {
     body: string,
     wake = false,
   ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
-    const result = await this.store.transaction((state) => {
+    const result: {message:AgentMessage;wakeJob?:AgentJob;wakeError?:string} = await this.store.transaction((state) => {
+      const host=findHost(state,toAgentId);
+      if(host){
+        const caller=this.caller(state);
+        if(caller&&caller.supervisorSessionId!==host.id)throw new Error('Managed workers may message only their own external supervisor mailbox');
+        const sender=this.actor(state);
+        if(!sender)throw new Error('Send to an external session through an attached MCP connection');
+        const message:AgentMessage={id:this.id('msg'),teamId:caller?.teamId,fromAgentId:sender,toAgentId:host.id,
+          body,createdAt:new Date().toISOString(),wakeRequested:wake};
+        state.messages[message.id]=message;
+        appendEvent(state,{type:'message.sent',createdAt:message.createdAt,teamId:message.teamId,
+          agentId:host.id,actorAgentId:sender,messageId:message.id,detail:{wakeRequested:wake}});
+        return {message:structuredClone(message),
+          ...(wake?{wakeError:'Independent native hosts receive via inbox; MCP cannot start a turn in their UI. No model turn was launched.'}:{})};
+      }
       const target = this.requireAgent(state, toAgentId);
       this.assertCallerCanAccessAgent(state, target);
       return this.storeMessage(state, target, body, wake, new Date().toISOString());
@@ -615,39 +683,33 @@ export class AgentManager {
   }
 
   async inbox(options: InboxOptions = {}): Promise<AgentMessage[]> {
-    const unreadOnly = options.unreadOnly ?? true;
-    const markRead = options.markRead ?? false;
-
-    if (markRead) {
-      return this.store.transaction((state) => {
-        const target = this.resolveInboxTarget(state, options.agentId);
-        const messages = this.selectInbox(state, target.id, unreadOnly);
-        const now = new Date().toISOString();
-        for (const message of messages) {
-          const stored = state.messages[message.id];
-          if (!stored.readAt) {
-            stored.readAt = now;
-            appendEvent(state, {
-              type: 'message.read',
-              createdAt: now,
-              teamId: stored.teamId,
-              agentId: stored.toAgentId,
-              actorAgentId: this.callerAgentId,
-              messageId: stored.id,
-            });
+    const unreadOnly=options.unreadOnly??true;
+    const deadline=Date.now()+Math.max(0,Math.min(60000,options.waitMs??0));
+    await this.ensureExternalMailbox();
+    while(true){
+      if(options.signal?.aborted)throw new Error('Inbox wait canceled; stored messages remain available');
+      const state=await this.store.load(),target=this.resolveInboxTarget(state,options.agentId);
+      const messages=this.selectInbox(state,target,unreadOnly);
+      if(messages.length){
+        if(!options.markRead)return structuredClone(messages);
+        return this.store.transaction(fresh=>{
+          const id=this.resolveInboxTarget(fresh,options.agentId);
+          const selected=this.selectInbox(fresh,id,unreadOnly);
+          const now=new Date().toISOString();
+          for(const message of selected){
+            if(!message.readAt){
+              message.readAt=now;
+              appendEvent(fresh,{type:'message.read',createdAt:now,teamId:message.teamId,agentId:message.toAgentId,
+                actorAgentId:this.actor(fresh),messageId:message.id});
+            }
           }
-        }
-        return messages.map((message) =>
-          structuredClone(state.messages[message.id]),
-        );
-      });
+          return structuredClone(selected);
+        });
+      }
+      const remaining=deadline-Date.now();
+      if(remaining<=0)return [];
+      await new Promise(resolve=>setTimeout(resolve,Math.min(500,remaining)));
     }
-
-    const state = await this.store.load();
-    const target = this.resolveInboxTarget(state, options.agentId);
-    return this.selectInbox(state, target.id, unreadOnly).map((message) =>
-      structuredClone(message),
-    );
   }
 
   async acknowledgeMessages(messageIds: string[]): Promise<AgentMessage[]> {
@@ -657,6 +719,9 @@ export class AgentManager {
       const messages = messageIds.map((messageId) => {
         const message = state.messages[messageId];
         if (!message) throw new Error('Unknown message: ' + messageId);
+        if (state.hostSessions?.[message.toAgentId] && (caller || message.toAgentId!==this.hostSessionId || state.hostSessions[message.toAgentId].connectionId!==this.connectionId)) {
+          throw new Error('Only the addressed external MCP connection may acknowledge this message');
+        }
         if (caller && message.toAgentId !== caller.id) {
           throw new Error('Managed agents can only acknowledge their own inbox');
         }
@@ -667,7 +732,7 @@ export class AgentManager {
             createdAt: now,
             teamId: message.teamId,
             agentId: message.toAgentId,
-            actorAgentId: this.callerAgentId,
+            actorAgentId: this.actor(state),
             messageId: message.id,
           });
         }
@@ -695,13 +760,13 @@ export class AgentManager {
       const now = new Date().toISOString();
       const delegation: AgentDelegation = {
         id: this.id('d'), teamId: target.teamId ?? caller?.teamId,
-        fromAgentId: caller?.id, toAgentId: target.id, task,
+        fromAgentId: this.actor(state), toAgentId: target.id, task,
         status: 'pending', createdAt: now, updatedAt: now,
       };
       state.delegations[delegation.id] = delegation;
       appendEvent(state, {
         type: 'delegation.created', createdAt: now, teamId: delegation.teamId,
-        agentId: target.id, actorAgentId: caller?.id,
+        agentId: target.id, actorAgentId: delegation.fromAgentId,
         detail: { delegationId: delegation.id, wakeRequested: wake },
       });
       const delivery = this.storeMessage(
@@ -1092,6 +1157,12 @@ export class AgentManager {
   }
 
   async shutdown(): Promise<void> {
+    if(this.mcpConnection&&!this.callerAgentId){
+      await this.store.transaction(state=>{
+        const host=state.hostSessions?.[this.hostSessionId];
+        if(host&&host.connectionId===this.connectionId){host.disconnectedAt=new Date().toISOString();host.updatedAt=host.disconnectedAt;}
+      });
+    }
     await this.execution.shutdown();
   }
 
@@ -1125,7 +1196,7 @@ export class AgentManager {
       target.updatedAt = now;
       appendEvent(state, {
         type: 'agent.stopped', createdAt: now, teamId: target.teamId,
-        agentId: target.id, actorAgentId: this.callerAgentId,
+        agentId: target.id, actorAgentId: this.actor(state),
       });
       return { agent: structuredClone(target), jobIds };
     });
@@ -1150,7 +1221,7 @@ export class AgentManager {
     }
     appendEvent(state, {
       type: 'job.canceled', createdAt: now, teamId: agent?.teamId,
-      agentId: job.agentId, actorAgentId: this.callerAgentId,
+      agentId: job.agentId, actorAgentId: this.actor(state),
       jobId: job.id, detail: { reason },
     });
     return false;
@@ -1241,22 +1312,21 @@ export class AgentManager {
     throw new Error('Managed agents can only stop themselves or their descendants');
   }
 
-  private resolveInboxTarget(
-    state: AgentmuxState,
-    requestedAgentId?: string,
-  ): AgentSession {
-    const caller = this.caller(state);
-    if (caller) {
-      if (requestedAgentId && requestedAgentId !== caller.id) {
-        throw new Error('Managed agents can only read their own inbox');
-      }
-      return caller;
+  private resolveInboxTarget(state:AgentmuxState,requestedAgentId?:string):string{
+    const caller=this.caller(state);
+    if(caller){
+      if(requestedAgentId&&requestedAgentId!==caller.id)throw new Error('Managed agents can only read their own inbox');
+      return caller.id;
     }
-
-    if (!requestedAgentId) {
-      throw new Error('External supervisors must specify agent_id for inbox');
+    const address=requestedAgentId??(this.mcpConnection?this.hostSessionId:undefined);
+    if(!address)throw new Error('External supervisors must specify agent_id for inbox');
+    const host=findHost(state,address);
+    if(host){
+      if(host.id!==this.hostSessionId||host.connectionId!==this.connectionId||host.disconnectedAt)
+        throw new Error('Only the addressed external MCP connection may read its inbox');
+      return host.id;
     }
-    return this.requireAgent(state, requestedAgentId);
+    return this.requireAgent(state,address).id;
   }
 
   private selectInbox(
@@ -1328,10 +1398,11 @@ export class AgentManager {
     }
   }
 
-  private newJob(agentId: string, now: string, prompt: string, firstRun: boolean): AgentJob {
+  private newJob(state:AgentmuxState,agentId: string, now: string, prompt: string, firstRun: boolean): AgentJob {
     return {
       id: this.id('j'), agentId, status: 'queued', createdAt: now,
       request: { prompt, firstRun },
+      replyToId:this.mcpConnection?this.actor(state):undefined,
       ownerPid: this.execution.owner.pid,
       ownerInstanceId: this.execution.owner.instanceId,
       ownerMode: this.execution.owner.mode,

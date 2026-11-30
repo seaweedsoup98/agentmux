@@ -83,6 +83,8 @@ export interface AgentSession {
   worktreeCleanedAt?: string;
   teamId?: string;
   parentAgentId?: string;
+  /** External MCP mailbox that initiated this worker, not a native session. */
+  supervisorSessionId?: string;
   status: AgentStatus;
   activeJobId?: string;
   /** A previous execution may still have side effects; do not resume automatically. */
@@ -109,6 +111,8 @@ export interface AgentJob {
   checkpoint?: JobCheckpoint;
   /** Last observed native activity; not a guessed completion percentage. */
   activity?: { label:string; state?:string; at:string };
+  /** Address of the caller for the durable terminal receipt. */
+  replyToId?: string;
   /** Retained only for interrupted work, not a provider conversation dump. */
   recoveryPrompt?: string;
   recoveryOf?: string;
@@ -143,6 +147,21 @@ export interface AgentMessage {
   wakeRequested?: boolean;
   wokenAt?: string;
   wakeJobId?: string;
+  kind?: 'job_result';
+  jobId?: string;
+  jobStatus?: JobStatus;
+}
+
+/** Opt-in named mailbox (or anonymous caller mailbox) per MCP connection. */
+export interface HostSession {
+  id:string;
+  name?:string;
+  provider?:ProviderName;
+  connectionId:string;
+  ownerPid:number;
+  createdAt:string;
+  updatedAt:string;
+  disconnectedAt?:string;
 }
 
 export interface AgentDelegation {
@@ -188,6 +207,7 @@ export interface AgentmuxState {
   providerUsage?: Record<string, UsageSnapshot>;
   /** User-selected defaults, shared by hosts of this state; never credentials. */
   providerDefaults?: Partial<Record<ProviderName,string>>;
+  hostSessions?: Record<string,HostSession>;
 }
 
 export interface RunRequest {

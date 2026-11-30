@@ -7,8 +7,8 @@ import type { ExecutionOwner, ExecutionRequest, ProviderName } from './types.js'
 import type { ProviderHealthOptions, RuntimeProviderHealth } from './provider-health.js';
 import type { ProviderModelCatalog } from './models.js';
 
-// Progress snapshots and model-default semantics require the current runtime.
-export const BROKER_PROTOCOL = 4;
+// Terminal mailbox receipts require the updated broker.
+export const BROKER_PROTOCOL = 5;
 
 export type BrokerRequest =
   | { id: string; token: string; type: 'hello' }

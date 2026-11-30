@@ -37,8 +37,8 @@ export async function reconcileExecutionState(store:StateStore,owner:ExecutionOw
         job.request = undefined;
         job.waitingFor = undefined;
         job.waitUntil = undefined;
-        if (uncertain || preLaunch) appendEvent(state, {
-          type: uncertain ? 'job.unknown' : 'job.blocked', createdAt: now, agentId: job.agentId,
+        appendEvent(state, {
+          type: uncertain ? 'job.unknown' : preLaunch ? 'job.blocked' : 'job.failed', createdAt: now, agentId: job.agentId,
           teamId: state.agents[job.agentId]?.teamId, jobId: job.id,
         });
 
