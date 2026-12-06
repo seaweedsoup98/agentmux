@@ -324,3 +324,16 @@ test('Claude runs with an MCP config replace the user servers only when one is g
   assert.ok(adapter.resume({ ...request, mcpConfig: '/x.json' }, 's').args.includes('--strict-mcp-config'));
   assert.ok(!adapter.start(request).args.some((arg) => arg.includes('mcp')));
 });
+
+test('Claude parser keeps the cost of a run without context data and skips subagent messages', () => {
+  const adapter = getProvider('claude');
+  const failed = JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 's', total_cost_usd: 0.08, modelUsage: {} });
+  assert.deepEqual(adapter.parse(failed).usage, { cost: { amount: 0.08, currency: 'USD' } });
+  const output = [
+    JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-big', usage: { input_tokens: 500 }, content: [] } }),
+    JSON.stringify({ type: 'assistant', parent_tool_use_id: 'task-1', message: { model: 'claude-small', usage: { input_tokens: 40 }, content: [] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', session_id: 's', result: 'ok',
+      modelUsage: { 'claude-big': { contextWindow: 1000000 }, 'claude-small': { contextWindow: 200000 } } }),
+  ].join('\n');
+  assert.deepEqual(adapter.parse(output).usage, { used: 500, size: 1000000 });
+});

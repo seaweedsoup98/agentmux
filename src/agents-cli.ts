@@ -4,6 +4,7 @@ import {
 } from './agent-catalog.js';
 import { DEFAULT_TRANSPORT, loadRegistry, registryPath, updateRegistry, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { StateStore } from './state.js';
+import { loadSettings, settingsPath, updateSettings } from './worker-mcp.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
 /** `agentmux agents ...`: the registry API used by the tray. `--json` output is a stable contract:
@@ -77,7 +78,6 @@ export function agentView(agent: RegisteredAgent) {
       thoughtLevelName: level?.name ?? agent.defaults.thoughtLevel ?? null,
     },
     agentInfo: agent.agentInfo ?? null,
-    ...(agent.kind === 'claude' ? { workerMcp: agent.workerMcp ?? 'agentmux' } : {}),
     catalog: catalogView(agent.catalog),
     registeredAt: agent.registeredAt,
     updatedAt: agent.updatedAt,
@@ -175,9 +175,11 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
   if (sub === 'list') {
     const registry = await loadRegistry(path);
     const agents = registeredAgents(registry);
+    const settings = await loadSettings(settingsPath(path));
     return emit(out, {
       ok: true, registryPath: path, registryExists: Boolean(registry),
       agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
+      workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux' },
     }, agents.length ? agents.map(describe).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
   }
 
@@ -311,15 +313,16 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     if (kind !== 'claude' || (mode !== 'agentmux' && mode !== 'user')) {
       throw new CliError('invalid_arguments', 'Use agentmux agents worker-mcp claude agentmux|user');
     }
-    if (!(await loadRegistry(path))?.agents[kind]) requireAgent({ version: 1, agents: {} }, kind);
-    const agent = await updateRegistry(path, (registry) => {
-      const live = requireAgent(registry, kind);
-      if (mode === 'user') live.workerMcp = 'user';
-      else delete live.workerMcp;
-      live.updatedAt = new Date().toISOString();
-      return live;
+    // A preference, not a registration: it must not create agents.json, which would switch
+    // every provider to registered-only model resolution.
+    const workerMcp = await updateSettings(settingsPath(path), (settings) => {
+      const map = settings.workerMcp ??= {};
+      if (mode === 'user') map[kind] = 'user';
+      else delete map[kind];
+      if (!Object.keys(map).length) delete settings.workerMcp;
+      return { [kind]: mode };
     });
-    return emit(out, { ok: true, action: 'worker-mcp-set', agent: agentView(agent) },
+    return emit(out, { ok: true, action: 'worker-mcp-set', workerMcp },
       mode === 'user' ? 'Claude workers load your own MCP servers as well as AgentMux' : 'Claude workers load only the AgentMux MCP server');
   }
 

@@ -200,20 +200,21 @@ const CONTEXT_TOKEN_FIELDS = ['input_tokens', 'cache_read_input_tokens', 'cache_
 function claudeUsage(values: Record<string, unknown>[], terminal: Record<string, unknown>): ProviderOutput['usage'] {
   const totals = objectValue(terminal.usage);
   const iterations = Array.isArray(totals?.iterations) ? totals.iterations : [];
-  const assistant = objectValue(lastMatching(values, (value) => value.type === 'assistant' && Boolean(objectValue(objectValue(value.message)?.usage)))?.message);
-  const last = objectValue(iterations.at(-1)) ?? objectValue(assistant?.usage);
-  if (!last) return undefined;
-  const used = CONTEXT_TOKEN_FIELDS.reduce((sum, key) => sum + (typeof last[key] === 'number' ? last[key] as number : 0), 0);
+  // Messages of Claude's own subagents (Task tool) carry parent_tool_use_id and another model's window.
+  const assistant = objectValue(lastMatching(values, (value) => value.type === 'assistant' && !value.parent_tool_use_id &&
+    Boolean(objectValue(objectValue(value.message)?.usage)))?.message);
+  const last = objectValue(iterations.at(-1)) ?? objectValue(assistant?.usage) ?? totals;
+  const used = last ? CONTEXT_TOKEN_FIELDS.reduce((sum, key) => sum + (typeof last[key] === 'number' ? last[key] as number : 0), 0) : 0;
 
   const models = objectValue(terminal.modelUsage) ?? {};
   const model = typeof assistant?.model === 'string' ? assistant.model : undefined;
   const windows = Object.values(models).map((entry) => objectValue(entry)?.contextWindow).filter((size): size is number => typeof size === 'number' && size > 0);
   const named = model ? objectValue(models[model])?.contextWindow : undefined;
   const size = typeof named === 'number' && named > 0 ? named : windows.length ? Math.max(...windows) : undefined;
-  if (!(used > 0) || size === undefined) return undefined;
-  const cost = typeof terminal.total_cost_usd === 'number' && Number.isFinite(terminal.total_cost_usd)
+  const cost = typeof terminal.total_cost_usd === 'number' && Number.isFinite(terminal.total_cost_usd) && terminal.total_cost_usd > 0
     ? { amount: terminal.total_cost_usd, currency: 'USD' } : undefined;
-  return { used, size, ...(cost ? { cost } : {}) };
+  const fill = used > 0 && size !== undefined ? { used, size } : {};
+  return fill.used !== undefined || cost ? { ...fill, ...(cost ? { cost } : {}) } : undefined;
 }
 
 const claude: ProviderAdapter = {

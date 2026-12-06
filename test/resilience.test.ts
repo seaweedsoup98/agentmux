@@ -6,7 +6,7 @@ import { join,delimiter,dirname } from 'node:path';
 import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
 import { writeFakeCommand } from './helpers.js';
-import { registryPath, updateRegistry } from '../src/agents.js';
+import { settingsPath, updateSettings } from '../src/worker-mcp.js';
 
 async function fixture(run:(x:{root:string;bin:string;cwd:string;store:StateStore;manager:AgentManager;log:string;auth:string})=>Promise<void>){
   const root=await mkdtemp(join(tmpdir(),'agentmux-resilience-'));
@@ -220,22 +220,30 @@ test('Claude CLI jobs record context fill and the cumulative session cost',async
 test('Claude workers load only the AgentMux MCP server unless the user keeps their own',async()=>{
   await fixture(async x=>{
     await install(x,'claude');
-    // Stands in for the installed agentmux when this checkout has no build.
-    await writeFakeCommand(x.bin,'agentmux','#!/usr/bin/env node\nprocess.exit(0);\n');
     const first=await x.manager.spawn({provider:'claude',cwd:x.cwd,prompt:'one',access:'read-only'});
     assert.equal((await terminal(x,first.job.id)).status,'succeeded');
     const args=(await calls(x)).at(-1)!.args;
     assert.ok(args.includes('--strict-mcp-config'));
-    const config=JSON.parse(await readFile(args[args.indexOf('--mcp-config')+1],'utf8'));
+    const configPath=args[args.indexOf('--mcp-config')+1];
+    const config=JSON.parse(await readFile(configPath,'utf8'));
     assert.deepEqual(Object.keys(config.mcpServers),['agentmux']);
-    assert.ok(config.mcpServers.agentmux.command);
+    // Workers run this very build, never another agentmux found on PATH.
+    assert.equal(config.mcpServers.agentmux.command,process.execPath);
+    assert.match(config.mcpServers.agentmux.args.at(-1),/[\\/](src[\\/]index\.ts|dist[\\/]index\.js)$/);
 
-    await updateRegistry(registryPath(x.store.path),registry=>{
-      const now=new Date().toISOString();
-      registry.agents.claude={id:'claude',kind:'claude',enabled:true,transport:'cli',defaults:{},workerMcp:'user',registeredAt:now,updatedAt:now};
-    });
+    // The preference lives in settings.json; it must not create agents.json.
+    await updateSettings(settingsPath(x.store.path),settings=>{settings.workerMcp={claude:'user'};});
     const next=await x.manager.send(first.agent.id,'two');
     assert.equal((await terminal(x,next.id)).status,'succeeded');
     assert.ok(!(await calls(x)).at(-1)!.args.some(arg=>arg.includes('mcp')));
+    await assert.rejects(readFile(join(dirname(x.store.path),'agents.json'),'utf8'));
+
+    // Unreadable settings: the run keeps the user's servers and says so on the job.
+    await writeFile(settingsPath(x.store.path),'{not json');
+    const third=await x.manager.send(first.agent.id,'three');
+    const done=await terminal(x,third.id);
+    assert.equal(done.status,'succeeded');
+    assert.ok(!(await calls(x)).at(-1)!.args.includes('--strict-mcp-config'));
+    assert.match(done.warnings?.join(' ')??'',/loads your own MCP servers/);
   });
 });
