@@ -12,6 +12,7 @@ import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
+import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
 import { ceilingPolicy, createPermission, rejectDecision, settlePermission } from './permissions.js';
@@ -427,7 +428,7 @@ export class JobRuntime {
       args = acpLaunchArgs({ kind: selected.provider, args: entry?.args }, selected.access);
     } else {
       command = entry?.command ? await discoverCommand(entry.command) : executable;
-      args = entry?.args ?? ['app-server'];
+      args = entry?.args ?? [...CODEX_APP_SERVER_ARGS];
     }
     if (!command) {
       const hint = ACP_PACKAGES[selected.provider].install;
@@ -659,7 +660,7 @@ export class JobRuntime {
 }
 
 function defaultTransports(): Partial<Record<'acp' | 'app-server', TurnTransport>> {
-  return { acp: new AcpSessionPool() };
+  return { acp: new AcpSessionPool(), 'app-server': new CodexAppServerPool() };
 }
 
 /** Batches native progress into bounded state writes and metadata-only events. */
