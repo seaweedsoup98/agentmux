@@ -23,6 +23,8 @@ export interface SetupOptions {
   yes?: boolean;
   runtime?: RuntimeSpec;
   homeDir?: string;
+  /** Register AgentMux for Claude Code with AGENTMUX_CLAUDE_CHANNEL=1 (dispatch-and-continue via channels). */
+  claudeChannel?: boolean;
 }
 
 export interface SetupAction {
@@ -82,6 +84,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
         Boolean(options.dryRun),
         homeDir,
         health.executable,
+        { claudeChannel: options.claudeChannel },
       );
       actions.push(action);
     } catch (error) {
@@ -183,6 +186,7 @@ export async function configureHost(
   dryRun: boolean,
   homeDir: string,
   executable?:string,
+  options: { claudeChannel?: boolean } = {},
 ): Promise<SetupAction> {
   const native=executable??(await discoverExecutable(host)).executable;
   if(!native)throw new Error('Native provider executable unavailable: '+host);
@@ -213,12 +217,14 @@ export async function configureHost(
   }
 
   if (host === 'claude') {
+    const channelEnv = options.claudeChannel ? ['-e', 'AGENTMUX_CLAUDE_CHANNEL=1'] : [];
     const rendered = [
       'claude',
       'mcp',
       'add',
       '--scope',
       'user',
+      ...channelEnv,
       'agentmux',
       '--',
       runtime.command,
@@ -240,6 +246,7 @@ export async function configureHost(
         'add',
         '--scope',
         'user',
+        ...channelEnv,
         'agentmux',
         '--',
         runtime.command,

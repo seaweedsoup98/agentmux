@@ -9,6 +9,8 @@ import { existingBroker, stopIdleBroker } from './broker-client.js';
 import { JobRuntime } from './runtime.js';
 import { parseClaudeStatusline } from './usage.js';
 import { rememberUsage } from './provider-health.js';
+import { reportCliError, runAgentsCommand, type CliOutput } from './agents-cli.js';
+import { runTrayCommand, runTraySnapshot } from './tray-cli.js';
 
 export async function runCli(argv: string[]): Promise<number> {
   const command = argv[0] ?? 'help';
@@ -24,6 +26,17 @@ export async function runCli(argv: string[]): Promise<number> {
     ) as { version?: string };
     process.stdout.write('agentmux ' + (pkg.version ?? 'unknown') + '\n');
     return 0;
+  }
+
+  if (command === 'agents' || command === 'tray-snapshot' || command === 'tray') {
+    const out: CliOutput = { json: argv.includes('--json'), write: (text) => { process.stdout.write(text); } };
+    try {
+      if (command === 'agents') return await runAgentsCommand(argv.slice(1), out);
+      if (command === 'tray') return await runTrayCommand(argv.slice(1), out);
+      return await runTraySnapshot(argv.slice(1), out);
+    } catch (error) {
+      return reportCliError(error, out, (text) => { process.stderr.write(text); });
+    }
   }
 
   if (command === 'doctor') {
@@ -92,6 +105,7 @@ export async function runCli(argv: string[]): Promise<number> {
       hosts: hostsRaw ? parseHostList(hostsRaw.join(',')) : undefined,
       dryRun: argv.includes('--dry-run'),
       yes: argv.includes('--yes') || argv.includes('-y'),
+      claudeChannel: argv.includes('--claude-channel'),
     });
 
     process.stdout.write(
@@ -291,6 +305,17 @@ function printHelp(): void {
       '  agentmux plugins         Show native plugin installation paths',
       '  agentmux plugins install Optional native plugin installation',
       '  agentmux plugins status  Show native-plugin/direct-MCP status',
+      '  agentmux agents list [--json]                 Registered agents, defaults and catalogs',
+      '  agentmux agents probe <kind> [--transport t]  Read the live model catalog (no prompt is sent)',
+      '  agentmux agents register <kind> --model <name> [--thought <level>] [--transport acp|app-server|cli]',
+      '  agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]',
+      '  agentmux agents enable|disable|remove|refresh <kind>',
+      '  agentmux agents role-default <role> --thought <level> | --clear',
+      '  agentmux tray-snapshot --json [--usage]      Tray status document (agents, health, usage, sessions)',
+      '  agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray',
+      '  agentmux tray uninstall | start',
+      '',
+      'Agent kinds: antigravity (agy), codex, claude. Model names may be informal ("opus 5.5", "3.8 flash high").',
       '',
       'Setup options:',
       '  --hosts <list>   codex,claude,antigravity (aliases: claude-code, agy)',
@@ -301,6 +326,8 @@ function printHelp(): void {
       '  agentmux setup --hosts codex,antigravity',
       '  agentmux setup --yes',
       '  agentmux setup --hosts claude --dry-run',
+      '  agentmux setup --hosts claude --claude-channel   (push results into Claude Code; start it with',
+      '                                                    claude --dangerously-load-development-channels server:agentmux)',
       '  agentmux plugins install --hosts codex antigravity --replace-mcp',
       '',
     ].join('\n'),

@@ -1,0 +1,68 @@
+import type { AcpLaunch } from './acp/connection.js';
+import type { AgentCatalog } from './acp/catalog.js';
+import type { AccessMode } from './types.js';
+
+/** Shared contract for long-lived native agent transports (ACP, Codex app-server).
+ * The execution runtime owns one transport instance per kind and calls runTurn once per job. */
+
+export type NormalizedUpdate =
+  | { kind: 'message'; text: string }
+  | { kind: 'thought' }
+  | { kind: 'tool'; id: string; title?: string; toolKind?: string; status?: string }
+  | { kind: 'plan'; entries: { content: string; status: string }[] }
+  | { kind: 'usage'; used: number; size: number; cost?: { amount: number; currency: string } }
+  | { kind: 'config'; catalog: AgentCatalog }
+  | { kind: 'mode'; mode: string };
+
+export interface PermissionOption { optionId: string; name: string; kind: string }
+export interface PermissionRequest {
+  toolCall: { toolCallId: string; title?: string; kind?: string; locations?: { path: string }[]; rawInput?: unknown };
+  options: PermissionOption[];
+  /** Access the approval effectively grants when it exceeds what the tool kind implies
+   * (for example a Codex sandbox escalation). Defaults to requiredAccess(toolCall.kind). */
+  requires?: 'read-only' | 'workspace-write' | 'full';
+}
+export type PermissionDecision = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
+
+export interface AcpTurnRequest {
+  agentId: string;
+  jobId: string;
+  launch: AcpLaunch;
+  /** Changing launch parameters (command, args, cwd, access) restarts the agent process. */
+  launchKey: string;
+  nativeSessionId?: string;
+  prompt: string;
+  access: AccessMode;
+  model?: string;
+  thoughtLevel?: string;
+  timeoutMs: number;
+  onUpdate?: (update: NormalizedUpdate) => void;
+  onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
+  /** Called once the native session ID is known, before the prompt is sent. */
+  onSession?: (sessionId: string, catalog: AgentCatalog) => void | Promise<void>;
+}
+
+export interface AcpTurnResult {
+  nativeSessionId?: string;
+  response?: string;
+  stopReason?: string;
+  error?: string;
+  errorKind?: 'model' | 'session' | 'protocol' | 'exited' | 'agent';
+  timedOut?: boolean;
+  canceled?: boolean;
+  stderr: string;
+  catalog?: AgentCatalog;
+  configWarnings: string[];
+}
+
+export type TurnRequest = AcpTurnRequest;
+export type TurnResult = AcpTurnResult;
+
+export interface TurnTransport {
+  runTurn(request: TurnRequest): Promise<TurnResult>;
+  /** Request cancellation of a running job's turn; resolves the turn as canceled. */
+  cancel(jobId: string): boolean;
+  closeAgent(agentId: string): Promise<void>;
+  closeAll(): Promise<void>;
+  activeCount(): number;
+}

@@ -73,31 +73,68 @@ Claude Code에게 isolated worktree에서 구현을 맡겨.
 
 한 UI에서 작업을 시작한 뒤 해당 UI나 MCP process가 종료되더라도 local broker가 실행 소유권을 유지할 수 있습니다. 이후 shared state, job, delegation, event API를 통해 다시 확인할 수 있습니다.
 
-## 모델명 자동 인식
+## 등록된 agent (0.3)
 
-Antigravity는 모델 목록을 하드코딩하지 않고 설치된 CLI의 `agy models`를 직접 조회합니다. 사용자가 다음처럼 모델명을 조금 다르게 말해도 실행 전에 canonical slug로 변환합니다.
+사용할 agent를 Windows tray나 CLI에서 한 번 등록합니다. 등록할 때 각 agent에게 모델과 thought level 목록을 직접 물어보며(prompt를 보내지 않으므로 quota를 쓰지 않음), 기본 모델은 반드시 정해야 합니다.
 
-```text
-agy 3.8 flash high
-Gemini 3.8 Flash High
-gemini-3.8-flash-high
-        ↓
-gemini-3.8-flash-high
+```bash
+agentmux agents register antigravity --model "gemini 4 neon" --thought high
+agentmux agents register codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "5.6 luna"
+agentmux agents disable claude
+agentmux agents list
 ```
 
-여러 모델이 동시에 매칭되면 임의로 고르지 않고 후보를 반환합니다. 현재 설치된 모델을 확인하거나 애매한 이름을 해석하려면 MCP `models` tool을 사용할 수 있습니다. Codex는 공식 App Server의 native 모델 목록을 조회할 수도 있습니다. Claude 모델 ID 및 alias는 native CLI에 전달하며 확인되지 않은 계정별 목록을 추정하지 않습니다.
+Registry(`~/.agentmux/agents.json`)가 없으면 v0.2처럼 설치된 모든 provider를 headless CLI로 사용합니다.
 
-### Worker 기본 모델 (선택 사항)
+### 모델명을 대충 말해도 인식
 
-native 기본 모델이 유효하지 않다면 평소 사용하는 host에게 지원 모델을 확인하고 해당 모델을 기본값으로 저장하라고 요청합니다. 사용자 요청에 따라 MCP `models`의 `default_model`을 설정합니다(null은 native 기본값). 세 provider에 공통으로 적용되며 개별 모델 지정과 기존 session의 모델이 우선합니다. 모델 catalog 자체가 실제 추론 권한을 보장하지는 않습니다.
+등록된 agent는 모든 provider에서 agent가 직접 알려준 목록을 기준으로 모델명을 맞춥니다.
 
-## 지원 provider
+```text
+"gemini 4 neon", "agy gemini 4 neon high"   -> gemini-4-neon (+ thought level high)
+"6 luna", "codex 6 luna"                     -> gpt-6-luna
+"opus", "claude opus 5.5"                    -> Opus 항목
+```
 
-| Provider | Worker CLI | Native plugin | Native session resume |
+버전 숫자는 정확히 일치해야 합니다. 모델을 말하지 않으면 등록 시 정한 기본값을 씁니다. 목록에 없거나, 여러 개가 매칭되거나(예: AGY의 "gemini 4"), 기본값이 없으면 `spawn`이 후보와 함께 `status: needs_input`을 반환합니다. 아무것도 실행되지 않고 quota도 쓰지 않으며, control tower가 사용자에게 다시 묻습니다.
+
+## Native transport
+
+| Provider | 0.3 transport | Native session | 작업 중 승인 요청 |
 | --- | --- | --- | --- |
-| Codex | `codex` | ✓ | `thread_id` |
-| Claude Code | `claude` | ✓ | `session_id` |
-| Antigravity | `agy` | ✓ | `conversation_id` |
+| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` | ✓ |
+| Codex | Codex app-server (공식 JSON-RPC) | `thread_id` | ✓ |
+| Claude Code | headless CLI (`claude -p`, 0.2와 동일), `claude-agent-acp` 선택 사항 | `session_id` | – |
+
+관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job(`status`, `wait`, `team_status`)과 event stream에 기록됩니다.
+
+### 부모 agent가 승인
+
+Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`가 `permissions`와 함께 바로 반환되고, `permission_request` 메시지가 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.
+
+- Access ceiling이 먼저 결정합니다. read-only worker의 쓰기는 항상 거부되고, `full` worker는 자동 승인됩니다.
+- 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. `allow_always`는 full access 부모에게만 제시됩니다.
+- 10분 안에 답이 없으면 자동으로 거부됩니다.
+
+### 실행해두고 이어서 대화하기 (Claude Code)
+
+Claude Code control tower는 작업을 맡긴 뒤 turn을 끝내고, 결과가 도착하면 같은 대화를 이어갈 수 있습니다. Claude의 background task와 같은 방식입니다. AgentMux가 job 결과와 권한 요청을 Claude Code channel event로 보내줍니다. Channel은 Claude Code research preview이므로 직접 켜야 합니다.
+
+```bash
+agentmux setup --hosts claude --claude-channel
+claude --dangerously-load-development-channels server:agentmux
+```
+
+켜져 있으면 spawn 결과에 `continuation: "push"`가, 아니면 `"wait"`가 표시됩니다. Codex와 Antigravity host는 진행 상황을 보며 계속 기다립니다.
+
+## Windows tray
+
+```bash
+agentmux tray install            # Windows 시작 시 실행하려면 --autostart
+```
+
+Tray에서 agent를 등록·해제하고(기본 모델과 thought level 선택), 나중에 기본값을 바꾸고, agent별 사용량과 실행 중인 session, 대기 중인 권한 요청을 볼 수 있습니다. Windows에 기본 포함된 .NET Framework 4.8 기반의 작은 WinForms 앱이며, `agentmux agents ... --json`과 `agentmux tray-snapshot --json`으로 AgentMux와 통신합니다. 작업을 맡기거나 권한을 승인하지는 않습니다.
 
 ## 동작 구조
 
@@ -115,7 +152,7 @@ native 기본 모델이 유효하지 않다면 평소 사용하는 host에게 �
 
 interactive host는 외부 control tower로 남을 수 있고, managed agent가 다시 child agent들을 감독하는 구조도 가능합니다. agentmux는 별도의 UI를 만드는 대신 shared session, delegation, messaging, event, execution, workspace layer를 제공합니다.
 
-> **상태:** early alpha입니다. core runtime과 실제 Codex ↔ Antigravity delegation 경로는 검증했지만, CLI 명령이나 plugin integration 방식은 앞으로 일부 변경될 수 있습니다.
+> **상태:** early alpha입니다. 0.3 native transport는 Windows에서 AGY 1.5.21(ACP)과 Codex 0.155.1(app-server)로 실제 검증했고, Claude Code 실제 검증은 아직입니다. CLI 명령은 앞으로 일부 변경될 수 있습니다.
 
 ## 현재 제공 범위
 

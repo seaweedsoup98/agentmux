@@ -41,6 +41,22 @@ export async function discoverExecutable(provider: ProviderName, env = process.e
   }
   return { command };
 }
+/** Find a named command on PATH (never the current directory). Absolute paths are checked directly. */
+export async function discoverCommand(command: string, env = process.env): Promise<string | undefined> {
+  if (isAbsolute(command)) return (await executable(command)) ? command : undefined;
+  const suffixes = process.platform === 'win32'
+    ? (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(s => /^\.[a-z0-9]+$/i.test(s))
+    : [''];
+  for (const entry of (envValue(env, 'PATH') ?? '').split(delimiter)) {
+    const dir = entry.replace(/^"|"$/g, '');
+    if (!dir || !isAbsolute(dir)) continue;
+    for (const suffix of suffixes) {
+      const path = join(dir, command + suffix);
+      if (await executable(path)) return path;
+    }
+  }
+  return undefined;
+}
 /** Scope observations to the execution profile, not globally across homes. Never hash credentials. */
 export function profileKey(provider: ProviderName, env = process.env): string {
   const keys = provider === 'codex' ? ['CODEX_HOME','OPENAI_BASE_URL','OPENAI_API_KEY']

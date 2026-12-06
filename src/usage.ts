@@ -105,7 +105,22 @@ export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=home
   return snapshot?{snapshot}:{note:response.note??'Codex returned no recognized rate-limit windows'};
 }
 
-export interface CodexCatalogModel {id:string;displayName:string;isDefault?:boolean}
+export interface CodexCatalogModel {
+  id:string;displayName:string;isDefault?:boolean;
+  /** Reasoning efforts advertised by model/list (supportedReasoningEfforts), when present. */
+  reasoningEfforts?:string[];
+  defaultReasoningEffort?:string;
+}
+const EFFORT=/^[a-z][a-z0-9_-]{0,31}$/;
+function reasoningEfforts(value:unknown):string[]{
+  if(!Array.isArray(value))return [];
+  const out:string[]=[];
+  for(const raw of value){
+    const effort=typeof raw==='string'?raw:typeof object(raw)?.reasoningEffort==='string'?String(object(raw)!.reasoningEffort):undefined;
+    if(effort&&EFFORT.test(effort)&&!out.includes(effort))out.push(effort);
+  }
+  return out.slice(0,16);
+}
 export function parseCodexModels(result:unknown):CodexCatalogModel[]{
   const data=object(result)?.data;
   if(!Array.isArray(data))return [];
@@ -115,7 +130,10 @@ export function parseCodexModels(result:unknown):CodexCatalogModel[]{
     if(!m||m.hidden===true)continue;
     const id=typeof m.model==='string'?m.model:typeof m.id==='string'?m.id:undefined;
     if(!id||!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(id))continue;
-    models.set(id,{id,displayName:safeLabel(m.displayName,id),...(m.isDefault===true?{isDefault:true}:{})});
+    const efforts=reasoningEfforts(m.supportedReasoningEfforts);
+    const defaultEffort=typeof m.defaultReasoningEffort==='string'&&EFFORT.test(m.defaultReasoningEffort)?m.defaultReasoningEffort:undefined;
+    models.set(id,{id,displayName:safeLabel(m.displayName,id),...(m.isDefault===true?{isDefault:true}:{}),
+      ...(efforts.length?{reasoningEfforts:efforts}:{}),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
   }
   return [...models.values()];
 }

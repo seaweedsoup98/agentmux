@@ -27,6 +27,35 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  tray:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm install
+      - run: npm run build
+      - run: npm run build:tray
+      - name: Tray smoke test (menu loads from tray-snapshot)
+        shell: pwsh
+        run: |
+          $env:AGENTMUX_HOME = Join-Path $env:RUNNER_TEMP 'agentmux-home'
+          node dist/index.js tray install --no-shortcut --json
+          $exe = Join-Path $env:AGENTMUX_HOME 'tray/agentmux-tray.exe'
+          $log = Join-Path $env:RUNNER_TEMP 'tray-smoke.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--smoke', $log -PassThru -Wait
+          Get-Content $log
+          if ($p.ExitCode -ne 0) { throw "tray smoke test failed with exit code $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: agentmux-tray
+          path: tray/win-x64/agentmux-tray.exe*
+
   package:
     runs-on: ubuntu-latest
     steps:

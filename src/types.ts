@@ -42,6 +42,8 @@ export const EVENT_TYPES = [
   'provider.fallback',
   'provider.tool_started',
   'provider.tool_completed',
+  'permission.requested',
+  'permission.resolved',
 ] as const;
 export type AgentEventType = (typeof EVENT_TYPES)[number];
 export type AgentEventDetailValue = string | number | boolean | null;
@@ -72,6 +74,8 @@ export interface AgentSession {
   effort?: string;
   role?: string;
   access: AccessMode;
+  /** Native transport: 'acp' (agy acp, other ACP agents), 'app-server' (Codex), or the v0.2 headless 'cli'. */
+  transport?: 'acp' | 'app-server' | 'cli';
   timeoutMs?: number;
   baseCwd?: string;
   requestedWorkspace?: WorkspaceMode;
@@ -111,6 +115,14 @@ export interface AgentJob {
   checkpoint?: JobCheckpoint;
   /** Last observed native activity; not a guessed completion percentage. */
   activity?: { label:string; state?:string; at:string };
+  /** Latest plan reported by a native transport. */
+  plan?: { content: string; status: string }[];
+  /** Context window use (and cost when reported) of the native session. */
+  contextUsage?: { used: number; size: number; cost?: { amount: number; currency: string }; at: string };
+  /** Permission request waiting for the parent's decision. */
+  pendingPermissionId?: string;
+  /** Non-fatal configuration notes, e.g. a thought level the agent could not apply. */
+  warnings?: string[];
   /** Address of the caller for the durable terminal receipt. */
   replyToId?: string;
   /** Retained only for interrupted work, not a provider conversation dump. */
@@ -147,8 +159,9 @@ export interface AgentMessage {
   wakeRequested?: boolean;
   wokenAt?: string;
   wakeJobId?: string;
-  kind?: 'job_result';
+  kind?: 'job_result' | 'permission_request';
   jobId?: string;
+  permissionId?: string;
   jobStatus?: JobStatus;
 }
 
@@ -162,6 +175,29 @@ export interface HostSession {
   createdAt:string;
   updatedAt:string;
   disconnectedAt?:string;
+}
+
+export type PermissionStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'canceled';
+
+/** A worker's native permission request, decided by its parent (agent or host). */
+export interface PendingPermission {
+  id: string;
+  agentId: string;
+  jobId: string;
+  teamId?: string;
+  /** Mailbox that must answer: parent agent ID or external host session ID. */
+  recipientId: string;
+  toolCall: { title?: string; kind?: string; paths?: string[]; input?: string };
+  /** Access an approval effectively grants (set for sandbox escalations); defaults to what toolCall.kind implies. */
+  requiredAccess?: AccessMode;
+  options: { optionId: string; name: string; kind: string }[];
+  status: PermissionStatus;
+  createdAt: string;
+  expiresAt: string;
+  resolvedAt?: string;
+  decidedBy?: string;
+  optionId?: string;
+  reason?: string;
 }
 
 export interface AgentDelegation {
@@ -208,6 +244,7 @@ export interface AgentmuxState {
   /** User-selected defaults, shared by hosts of this state; never credentials. */
   providerDefaults?: Partial<Record<ProviderName,string>>;
   hostSessions?: Record<string,HostSession>;
+  permissions?: Record<string,PendingPermission>;
 }
 
 export interface RunRequest {

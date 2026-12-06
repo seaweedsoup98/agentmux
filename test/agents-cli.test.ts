@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { writeFakeCommand } from './helpers.js';
+
+const repo = fileURLToPath(new URL('..', import.meta.url));
+const entry = join(repo, 'src', 'index.ts');
+
+interface CliRun { code: number | null; stdout: string; stderr: string; json: any }
+
+function cli(env: NodeJS.ProcessEnv, ...args: string[]): Promise<CliRun> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', entry, ...args], { cwd: repo, env, windowsHide: true });
+    let stdout = '', stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
+    child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
+    child.once('error', reject);
+    child.once('close', (code) => {
+      let json: any;
+      try { json = JSON.parse(stdout); } catch { json = undefined; }
+      resolve({ code, stdout, stderr, json });
+    });
+  });
+}
+
+const fakeAgy = (log: string) => [
+  '#!/usr/bin/env node',
+  "const fs=require('node:fs');",
+  "if(process.argv.includes('--version')){console.log('agy 1.5.21');process.exit(0);}",
+  "if(process.argv[2]!=='acp'){console.error('unexpected argv '+process.argv.slice(2).join(' '));process.exit(2);}",
+  'fs.appendFileSync(' + JSON.stringify(log) + ",'argv '+process.argv.slice(2).join(' ')+'\\n');",
+  "const send=m=>process.stdout.write(JSON.stringify(Object.assign({jsonrpc:'2.0'},m))+'\\n');",
+  "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
+  '  const m=JSON.parse(line);fs.appendFileSync(' + JSON.stringify(log) + ",m.method+'\\n');",
+  "  if(m.method==='initialize')send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'Fake AGY',version:'9.9.9'},agentCapabilities:{sessionCapabilities:{close:{}}},authMethods:[]}});",
+  "  else if(m.method==='session/new')send({id:m.id,result:{sessionId:'s1',configOptions:[",
+  "    {id:'model',type:'select',category:'model',currentValue:'gemini-3.8-flash',options:[{value:'gemini-3.8-flash',name:'Gemini 3.8 Flash'},{value:'gemini-3.8-pro',name:'Gemini 3.8 Pro'},{value:'gemini-3.8-pro-max',name:'Gemini 3.8 Pro Max'}]},",
+  "    {id:'thought',type:'select',category:'thought_level',currentValue:'medium',options:[{value:'low',name:'Low'},{value:'medium',name:'Medium'},{value:'high',name:'High'}]}]}});",
+  "  else if(m.method==='session/close')send({id:m.id,result:{}});",
+  "  else send({id:m.id,error:{code:-32601,message:'unexpected '+m.method}});",
+  '});',
+].join('\n');
+
+const fakeCodex = (log: string) => [
+  '#!/usr/bin/env node',
+  "const fs=require('node:fs');",
+  "if(process.argv.includes('--version')){console.log('codex-cli 0.155.1');process.exit(0);}",
+  "if(process.argv[2]==='login'){console.log('Logged in using ChatGPT');process.exit(0);}",
+  "if(process.argv[2]!=='app-server')process.exit(2);",
+  "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
+  '  const m=JSON.parse(line);fs.appendFileSync(' + JSON.stringify(log) + ",m.method+'\\n');",
+  "  if(m.method==='initialize')console.log(JSON.stringify({id:m.id,result:{}}));",
+  "  else if(m.method==='model/list')console.log(JSON.stringify({id:m.id,result:{data:[",
+  "    {id:'a',model:'gpt-5.5-codex',displayName:'GPT-5.5 Codex',isDefault:true,defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'},{reasoningEffort:'xhigh'}]},",
+  "    {id:'b',model:'gpt-5.5-mini',displayName:'GPT-5.5 Mini',supportedReasoningEfforts:['low','medium']}]}}));",
+  '});',
+].join('\n');
+
+const fakeClaude = [
+  '#!/usr/bin/env node',
+  "if(process.argv.includes('--version')){console.log('2.1.0 (Claude Code)');process.exit(0);}",
+  "if(process.argv[2]==='auth'){console.log(JSON.stringify({loggedIn:false}));process.exit(1);}",
+  'process.exit(2);',
+].join('\n');
+
+test('agents registry CLI and tray snapshot use live catalogs and a stable JSON contract', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-agents-cli-'));
+  const bin = join(root, 'bin');
+  const home = join(root, 'home');
+  await mkdir(bin);
+  await mkdir(home);
+  const agyLog = join(root, 'agy.log');
+  const codexLog = join(root, 'codex.log');
+  await writeFakeCommand(bin, 'agy', fakeAgy(agyLog));
+  await writeFakeCommand(bin, 'codex', fakeCodex(codexLog));
+  await writeFakeCommand(bin, 'claude', fakeClaude);
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase() === 'PATH' || key.toUpperCase().startsWith('AGENTMUX_')) continue;
+    env[key] = value;
+  }
+  env.PATH = bin + delimiter + dirname(process.execPath);
+  env.AGENTMUX_HOME = home;
+  env.AGENTMUX_STATE_PATH = join(home, 'state.json');
+  const registry = join(home, 'agents.json');
+
+  try {
+    await t.test('registration requires a default model and returns the live catalog', async () => {
+      const r = await cli(env, 'agents', 'register', 'agy', '--json');
+      assert.equal(r.code, 3, r.stderr);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.status, 'needs_input');
+      assert.equal(r.json.reason, 'model_unset');
+      assert.equal(r.json.error.code, 'model_unset');
+      assert.deepEqual(r.json.candidates.map((c: any) => c.value), ['gemini-3.8-flash', 'gemini-3.8-pro', 'gemini-3.8-pro-max']);
+      assert.deepEqual(r.json.thoughtLevels.map((c: any) => c.value), ['low', 'medium', 'high']);
+      assert.equal(existsSync(registry), false);
+    });
+
+    await t.test('ambiguous and unknown names are asked back, never guessed', async () => {
+      const ambiguous = await cli(env, 'agents', 'register', 'antigravity', '--model', 'gemini 3.8', '--json');
+      assert.equal(ambiguous.code, 3);
+      assert.equal(ambiguous.json.reason, 'model_ambiguous');
+      assert.deepEqual(ambiguous.json.candidates.map((c: any) => c.value).sort(), ['gemini-3.8-flash', 'gemini-3.8-pro', 'gemini-3.8-pro-max']);
+      const unknown = await cli(env, 'agents', 'register', 'agy', '--model', 'gpt 9', '--json');
+      assert.equal(unknown.code, 3);
+      assert.equal(unknown.json.reason, 'model_unknown');
+      const level = await cli(env, 'agents', 'register', 'agy', '--model', 'flash', '--thought', 'ludicrous', '--json');
+      assert.equal(level.code, 3);
+      assert.equal(level.json.reason, 'thought_unknown');
+      assert.equal(existsSync(registry), false);
+    });
+
+    await t.test('antigravity registers over ACP with an informal name (probe only, no prompt)', async () => {
+      const r = await cli(env, 'agents', 'register', 'agy', '--model', '3.8 flash high', '--json');
+      assert.equal(r.code, 0, r.stderr + r.stdout);
+      assert.equal(r.json.ok, true);
+      assert.equal(r.json.action, 'registered');
+      assert.equal(r.json.agent.kind, 'antigravity');
+      assert.equal(r.json.agent.transport, 'acp');
+      assert.equal(r.json.agent.enabled, true);
+      assert.deepEqual(r.json.agent.defaults, { model: 'gemini-3.8-flash', modelName: 'Gemini 3.8 Flash', thoughtLevel: 'high', thoughtLevelName: 'High' });
+      assert.deepEqual(r.json.agent.agentInfo, { name: 'Fake AGY', version: '9.9.9' });
+      assert.equal(r.json.agent.catalog.models.length, 3);
+      const log = await readFile(agyLog, 'utf8');
+      assert.match(log, /argv acp --sandbox/);
+      assert.match(log, /initialize\nsession\/new\nsession\/close/);
+      assert.doesNotMatch(log, /session\/prompt|session\/set_config_option/);
+    });
+
+    await t.test('codex registers from app-server model/list with reasoning efforts as thought levels', async () => {
+      const r = await cli(env, 'agents', 'register', 'codex', '--model', 'codex 5.5', '--thought', 'extra', '--json');
+      assert.equal(r.code, 0, r.stderr + r.stdout);
+      assert.equal(r.json.agent.transport, 'app-server');
+      assert.equal(r.json.agent.defaults.model, 'gpt-5.5-codex');
+      assert.equal(r.json.agent.defaults.thoughtLevel, 'xhigh');
+      assert.deepEqual(r.json.agent.catalog.thoughtLevels.map((l: any) => l.value), ['low', 'medium', 'high', 'xhigh']);
+      assert.deepEqual(r.json.agent.catalog.current, { model: 'gpt-5.5-codex', thoughtLevel: 'medium' });
+      const log = await readFile(codexLog, 'utf8');
+      assert.doesNotMatch(log, /thread\/start|turn\/start/);
+    });
+
+    await t.test('claude registers from the static alias catalog', async () => {
+      const r = await cli(env, 'agents', 'register', 'claude-code', '--model', 'claude opus 5.5', '--thought', 'max', '--json');
+      assert.equal(r.code, 0, r.stderr + r.stdout);
+      assert.equal(r.json.agent.transport, 'cli');
+      assert.equal(r.json.agent.defaults.model, 'claude-opus-5-5');
+      assert.equal(r.json.agent.defaults.thoughtLevel, 'max');
+      const alias = await cli(env, 'agents', 'set-default', 'claude', '--model', 'sonnet', '--json');
+      assert.equal(alias.code, 0, alias.stdout);
+      assert.equal(alias.json.agent.defaults.model, 'sonnet');
+      assert.equal(alias.json.agent.defaults.thoughtLevel, 'max');
+      const unsupported = await cli(env, 'agents', 'register', 'claude', '--transport', 'app-server', '--model', 'opus', '--json');
+      assert.equal(unsupported.code, 1);
+      assert.equal(unsupported.json.error.code, 'unsupported_transport');
+    });
+
+    await t.test('set-default, enable/disable, role defaults and remove go through the registry', async () => {
+      const ambiguous = await cli(env, 'agents', 'set-default', 'agy', '--model', 'gemini 3.8', '--json');
+      assert.equal(ambiguous.code, 3);
+      assert.equal(ambiguous.json.reason, 'model_ambiguous');
+      const set = await cli(env, 'agents', 'set-default', 'agy', '--model', '3.8 pro', '--thought', 'low', '--json');
+      assert.equal(set.code, 0, set.stdout);
+      assert.equal(set.json.agent.defaults.model, 'gemini-3.8-pro');
+      assert.equal(set.json.agent.defaults.thoughtLevel, 'low');
+      assert.equal(set.json.catalogRefreshed, false);
+
+      const disabled = await cli(env, 'agents', 'disable', 'codex', '--json');
+      assert.equal(disabled.json.agent.enabled, false);
+      const role = await cli(env, 'agents', 'role-default', 'reviewer', '--thought', 'HIGH', '--json');
+      assert.deepEqual(role.json.roleDefaults, { reviewer: { thoughtLevel: 'high' } });
+      const removed = await cli(env, 'agents', 'remove', 'claude', '--json');
+      assert.deepEqual(removed.json, { ok: true, action: 'removed', kind: 'claude' });
+      const missing = await cli(env, 'agents', 'enable', 'claude', '--json');
+      assert.equal(missing.code, 1);
+      assert.equal(missing.json.error.code, 'not_registered');
+
+      const list = await cli(env, 'agents', 'list', '--json');
+      assert.equal(list.code, 0);
+      assert.deepEqual(list.json.agents.map((a: any) => [a.kind, a.enabled]), [['codex', false], ['antigravity', true]]);
+      assert.deepEqual(list.json.roleDefaults, { reviewer: { thoughtLevel: 'high' } });
+      assert.deepEqual(list.json.kinds.map((k: any) => [k.kind, k.registered, k.defaultTransport]),
+        [['codex', true, 'app-server'], ['claude', false, 'cli'], ['antigravity', true, 'acp']]);
+      const stored = JSON.parse(await readFile(registry, 'utf8'));
+      assert.equal(stored.version, 1);
+      assert.equal(stored.agents.antigravity.defaults.model, 'gemini-3.8-pro');
+    });
+
+    await t.test('refresh re-probes the catalog and reports default validity', async () => {
+      const r = await cli(env, 'agents', 'refresh', 'agy', '--json');
+      assert.equal(r.code, 0, r.stdout);
+      assert.deepEqual(r.json.defaultsValid, { model: true, thoughtLevel: true });
+      assert.equal(r.json.source, 'acp');
+    });
+
+    await t.test('tray-snapshot summarizes agents, health, sessions, permissions and failures', async () => {
+      const now = Date.now();
+      const iso = (offset: number) => new Date(now - offset).toISOString();
+      const state = {
+        version: 5,
+        agents: {
+          a1: { id: 'a1', name: 'reviewer-1', provider: 'antigravity', cwd: root, access: 'read-only', status: 'running', activeJobId: 'j1', latestJobId: 'j1',
+            parentAgentId: 'p0', createdAt: iso(60_000), updatedAt: iso(1_000),
+            plan: { entries: [{ content: 'Read files', status: 'completed' }, { content: 'Write review', status: 'in_progress' }] },
+            contextUsage: { used: 25_000, size: 100_000, cost: { amount: 0.25, currency: 'USD' } } },
+          a2: { id: 'a2', provider: 'codex', cwd: root, access: 'workspace-write', status: 'idle', latestJobId: 'j2', createdAt: iso(120_000), updatedAt: iso(30_000) },
+          a3: { id: 'a3', provider: 'codex', cwd: root, access: 'read-only', status: 'stopped', createdAt: iso(120_000), updatedAt: iso(30_000) },
+        },
+        jobs: {
+          j1: { id: 'j1', agentId: 'a1', status: 'running', createdAt: iso(50_000), startedAt: iso(49_000), activity: { label: 'read_file', state: 'running', at: iso(2_000) } },
+          j2: { id: 'j2', agentId: 'a2', status: 'failed', createdAt: iso(40_000), finishedAt: iso(35_000), error: 'Quota exhausted',
+            failure: { code: 'QUOTA_EXHAUSTED', phase: 'execution', source: 'structured', message: 'quota', action: 'Wait for reset', retryable: true, safeToRetry: true, scope: 'provider' } },
+        },
+        teams: {}, messages: {}, delegations: {}, events: [], nextEventSeq: 1,
+        permissions: { p1: { id: 'p1', agentId: 'a1', status: 'pending' }, p2: { id: 'p2', agentId: 'a1', status: 'answered' } },
+      };
+      await writeFile(join(home, 'state.json'), JSON.stringify(state), 'utf8');
+      const r = await cli(env, 'tray-snapshot', '--json');
+      assert.equal(r.code, 0, r.stderr + r.stdout);
+      const s = r.json;
+      assert.equal(s.ok, true);
+      assert.equal(s.snapshotVersion, 1);
+      assert.equal(s.agentmux.registryExists, true);
+      assert.equal(s.agentmux.broker, 'not-running');
+      assert.deepEqual(s.summary, {
+        registeredAgents: 2, enabledAgents: 1, activeSessions: 1, running: 1, queued: 0,
+        awaitingPermission: 1, failedRecent: 1, loginRequired: ['claude'],
+      });
+      assert.deepEqual(s.providers.map((p: any) => [p.provider, p.installed, p.loginRequired]), [['codex', true, false], ['claude', true, true], ['antigravity', true, false]]);
+      assert.deepEqual(s.sessions.map((x: any) => x.id), ['a1', 'a2']);
+      const a1 = s.sessions[0];
+      assert.equal(a1.state, 'awaiting_permission');
+      assert.equal(a1.pendingPermissions, 1);
+      assert.equal(a1.parentAgentId, 'p0');
+      assert.deepEqual(a1.activity, { label: 'read_file', state: 'running', at: state.jobs.j1.activity.at });
+      assert.deepEqual(a1.plan, [{ content: 'Read files', status: 'completed' }, { content: 'Write review', status: 'in_progress' }]);
+      assert.deepEqual(a1.contextUsage, { used: 25_000, size: 100_000, percent: 25, cost: { amount: 0.25, currency: 'USD' }, observedAt: null });
+      assert.equal(s.sessions[1].latestJob.failureCode, 'QUOTA_EXHAUSTED');
+      assert.deepEqual(s.failures.map((f: any) => [f.id, f.failureCode, f.provider]), [['j2', 'QUOTA_EXHAUSTED', 'codex']]);
+      const agy = s.agents.find((a: any) => a.kind === 'antigravity');
+      assert.equal(agy.health.installed, true);
+      assert.equal(agy.usage.activeSessions, 1);
+      assert.deepEqual(agy.usage.cost, [{ currency: 'USD', amount: 0.25 }]);
+      assert.equal(agy.usage.context.percent, 25);
+      assert.ok(Array.isArray(agy.catalog.models));
+    });
+
+    await t.test('tray install writes the invocation config next to the executable', async () => {
+      if (process.platform !== 'win32') {
+        const r = await cli(env, 'tray', 'install', '--json');
+        assert.equal(r.code, 1);
+        assert.equal(r.json.error.code, 'unsupported_platform');
+        return;
+      }
+      const fakeExe = join(root, 'agentmux-tray.exe');
+      await writeFile(fakeExe, 'not a real executable', 'utf8');
+      const r = await cli(env, 'tray', 'install', '--from', fakeExe, '--no-shortcut', '--json');
+      assert.equal(r.code, 0, r.stderr + r.stdout);
+      assert.equal(r.json.autostart, false);
+      assert.equal(r.json.shortcut, null);
+      const config = JSON.parse(await readFile(join(home, 'tray', 'agentmux-tray.json'), 'utf8'));
+      assert.equal(config.version, 1);
+      assert.equal(config.command, process.execPath);
+      assert.equal(config.env.AGENTMUX_HOME, home);
+      assert.ok(existsSync(join(home, 'tray', 'agentmux-tray.exe')));
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
