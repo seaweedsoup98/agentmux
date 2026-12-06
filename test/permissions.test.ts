@@ -23,10 +23,10 @@ test('mode switches need full access, and paths outside the workspace are detect
   const { requiredAccess, outsideWorkspace, isRejectKind } = await import('../src/permissions.js');
   assert.equal(requiredAccess('switch_mode'), 'full');
   assert.equal(requiredAccess('read'), 'read-only');
-  const root = process.platform === 'win32' ? 'C:\work\repo' : '/work/repo';
+  const root = process.platform === 'win32' ? 'C:/work/repo' : '/work/repo';
   assert.equal(outsideWorkspace(root, [{ path: 'src/a.ts' }]), false);
   assert.equal(outsideWorkspace(root, [{ path: '../other/a.ts' }]), true);
-  assert.equal(outsideWorkspace(root, [{ path: process.platform === 'win32' ? 'D:\x.txt' : '/etc/passwd' }]), true);
+  assert.equal(outsideWorkspace(root, [{ path: process.platform === 'win32' ? 'D:/x.txt' : '/etc/passwd' }]), true);
   assert.equal(outsideWorkspace(root, undefined), false);
   // Unknown option kinds count as approvals, so the access check always applies to them.
   assert.equal(isRejectKind('approve_session'), false);
