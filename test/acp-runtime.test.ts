@@ -25,7 +25,7 @@ async function setup(defaults: { model?: string; thoughtLevel?: string } = {}) {
   await mkdir(bin);
   await mkdir(cwd);
   // Health probes of the native CLI; the turn itself runs over the ACP fixture.
-  await writeFakeCommand(bin, 'agy', '// conversation_id\nprocess.exit(0);\n');
+  await writeFakeCommand(bin, 'agy', '#!/usr/bin/env node\n// conversation_id\nprocess.exit(0);\n');
   const statePath = join(root, 'state.json');
   await updateRegistry(registryPath(statePath), (registry) => {
     const now = new Date().toISOString();
