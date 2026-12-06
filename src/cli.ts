@@ -319,7 +319,7 @@ function printHelp(): void {
       '  agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]',
       '  agentmux agents enable|disable|remove|refresh <kind>',
       '  agentmux agents role-default <role> --thought <level> | --clear',
-      '  agentmux agents worker-mcp claude agentmux|user  MCP servers Claude workers load (default: only AgentMux)',
+      '  agentmux agents worker-mcp claude|codex agentmux|user  MCP servers workers load (default: only AgentMux)',
       '  agentmux tray-snapshot --json [--usage]      Tray status document (agents, health, usage, sessions)',
       '  agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray',
       '  agentmux tray uninstall | start',

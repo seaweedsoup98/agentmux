@@ -73,6 +73,30 @@ export async function acpWorkerMcpServers(env: NodeJS.ProcessEnv): Promise<AcpMc
   return [{ name: 'agentmux', command: server.command, args: server.args, env: forwarded }];
 }
 
+/** Codex `thread/start` config overrides that leave a worker only AgentMux: each MCP server of the
+ * user's effective config (`config/read`) is turned off by name, as are plugins and ChatGPT apps,
+ * which bring their own servers. A table-level override such as `mcp_servers = {}` is merged, not
+ * replaced, and a name Codex does not already know becomes an invalid server entry, so only
+ * names from the user's config are touched. `mcp_servers.agentmux` is pointed at this build with
+ * the worker's identity. */
+export function codexWorkerConfig(userConfig: unknown, server: AcpMcpServer | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = { 'features.apps': false, 'features.plugins': false };
+  const servers = (userConfig as { mcp_servers?: unknown } | undefined)?.mcp_servers;
+  const entries = servers && typeof servers === 'object' ? servers as Record<string, unknown> : {};
+  for (const name of Object.keys(entries)) {
+    // Codex itself only accepts these names; anything else cannot be addressed by a dotted key.
+    if (name !== 'agentmux' && /^[A-Za-z0-9_-]+$/.test(name)) out['mcp_servers.' + name + '.enabled'] = false;
+  }
+  const own = entries.agentmux as { url?: unknown } | undefined;
+  if (server && !(own && typeof own === 'object' && own.url !== undefined)) {
+    out['mcp_servers.agentmux.command'] = server.command;
+    out['mcp_servers.agentmux.args'] = server.args;
+    out['mcp_servers.agentmux.env'] = Object.fromEntries(server.env.map((entry) => [entry.name, entry.value]));
+    out['mcp_servers.agentmux.enabled'] = true;
+  }
+  return out;
+}
+
 export interface WorkerMcpConfig { path?: string; warning?: string }
 
 /** The MCP config Claude Code workers use in place of the user's servers (`--strict-mcp-config`).

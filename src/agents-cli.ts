@@ -179,7 +179,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     return emit(out, {
       ok: true, registryPath: path, registryExists: Boolean(registry),
       agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
-      workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux' },
+      workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux', codex: settings.workerMcp?.codex ?? 'agentmux' },
     }, agents.length ? agents.map(describe).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
   }
 
@@ -310,8 +310,8 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
   if (sub === 'worker-mcp') {
     const kind = parseKind(args[0]);
     const mode = args[1]?.trim().toLowerCase();
-    if (kind !== 'claude' || (mode !== 'agentmux' && mode !== 'user')) {
-      throw new CliError('invalid_arguments', 'Use agentmux agents worker-mcp claude agentmux|user');
+    if ((kind !== 'claude' && kind !== 'codex') || (mode !== 'agentmux' && mode !== 'user')) {
+      throw new CliError('invalid_arguments', 'Use agentmux agents worker-mcp claude|codex agentmux|user');
     }
     // A preference, not a registration: it must not create agents.json, which would switch
     // every provider to registered-only model resolution.
@@ -323,7 +323,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       return { [kind]: mode };
     });
     return emit(out, { ok: true, action: 'worker-mcp-set', workerMcp },
-      mode === 'user' ? 'Claude workers load your own MCP servers as well as AgentMux' : 'Claude workers load only the AgentMux MCP server');
+      (kind === 'claude' ? 'Claude' : 'Codex') + (mode === 'user' ? ' workers load your own MCP servers as well as AgentMux' : ' workers load only the AgentMux MCP server'));
   }
 
   if (sub === 'role-default') {

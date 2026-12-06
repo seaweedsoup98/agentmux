@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   CodexAppServerPool, approvalPolicyForAccess, sandboxForAccess,
 } from '../src/codex/app-server.js';
+import { codexWorkerConfig } from '../src/worker-mcp.js';
 import type { AcpTurnRequest, NormalizedUpdate, PermissionRequest } from '../src/transport.js';
 
 /** Fake `codex app-server`: newline-delimited JSON-RPC over stdio speaking the subset AgentMux uses.
@@ -106,7 +107,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'model/list':
       if (!p.cursor) return reply({ data: [models[0]], nextCursor: 'page2' });
       return reply({ data: models.slice(1), nextCursor: null });
-    case 'thread/start': return reply(threadResult('thr-' + process.pid + '-' + (++threads), p));
+    case 'config/read':
+      if (process.env.FAKE_CODEX_CONFIG === 'fail') return fail('config unreadable');
+      return reply({ config: { mcp_servers: { notion: { url: 'https://n' }, 'bad.name': { command: 'x' }, agentmux: { command: 'old-node', args: ['/old/dist/index.js'] } } }, origins: {}, layers: null });
+    case 'thread/start':
+      // Like Codex, a key for an unknown server name is an invalid server entry.
+      if (process.env.FAKE_CODEX_CONFIG === 'reject' && p.config) return fail('invalid transport in mcp_servers.x');
+      return reply(threadResult('thr-' + process.pid + '-' + (++threads), p));
     case 'thread/resume':
       if (p.threadId === 'missing') return fail('thread not found: missing');
       return reply(threadResult(p.threadId, p));
@@ -414,4 +421,53 @@ test('failed turns, unknown models, unstreamed messages and launch failures are 
     assert.equal(missing.errorKind, 'exited');
     assert.match(missing.error!, /Codex app-server/);
   } finally { await cleanup(fx, pool); }
+});
+
+test('an isolated Codex worker turns off the user servers, plugins and apps and runs this AgentMux', async () => {
+  const fx = await fixture();
+  const pool = new CodexAppServerPool();
+  const server = { name: 'agentmux', command: 'node', args: ['/new/dist/index.js'], env: [{ name: 'AGENTMUX_AGENT_ID', value: 'a_1' }] };
+  try {
+    const result = await pool.runTurn(turn(fx, { prompt: 'one', isolateMcp: true, mcpServers: [server] }));
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.configWarnings, []);
+    const log = await readLog(fx);
+    assert.equal(log.find((m) => m.method === 'config/read').params.cwd, fx.root);
+    assert.deepEqual(log.find((m) => m.method === 'thread/start').params.config, {
+      'features.apps': false, 'features.plugins': false, 'mcp_servers.notion.enabled': false,
+      'mcp_servers.agentmux.command': 'node', 'mcp_servers.agentmux.args': ['/new/dist/index.js'],
+      'mcp_servers.agentmux.env': { AGENTMUX_AGENT_ID: 'a_1' }, 'mcp_servers.agentmux.enabled': true,
+    });
+    // Resuming on a fresh process applies the same overrides.
+    const resumed = await pool.runTurn(turn(fx, { prompt: 'two', nativeSessionId: result.nativeSessionId, access: 'read-only', isolateMcp: true, mcpServers: [server] }));
+    assert.equal(resumed.error, undefined);
+    assert.equal((await readLog(fx)).find((m) => m.method === 'thread/resume').params.config['features.plugins'], false);
+    // Without isolation the user's configuration is left alone.
+    await pool.closeAll();
+    await pool.runTurn(turn(fx, { prompt: 'three', agentId: 'codex-2' }));
+    assert.equal((await readLog(fx)).filter((m) => m.method === 'thread/start').at(-1).params.config, undefined);
+  } finally { await cleanup(fx, pool); }
+});
+
+test('a Codex that rejects the worker overrides or cannot read its config runs with the user config and a warning', async () => {
+  for (const mode of ['reject', 'fail']) {
+    const fx = await fixture();
+    const pool = new CodexAppServerPool();
+    try {
+      const launch = { command: process.execPath, args: [fx.script, fx.log], cwd: fx.root, env: { ...process.env, FAKE_CODEX_CONFIG: mode } };
+      const result = await pool.runTurn(turn(fx, { prompt: 'one', launch, isolateMcp: true }));
+      assert.equal(result.error, undefined, mode);
+      assert.equal(result.response, 'echo:one');
+      assert.match(result.configWarnings.join(' '), /this Codex worker loads your own MCP servers/);
+      const starts = (await readLog(fx)).filter((m) => m.method === 'thread/start');
+      assert.equal(starts.at(-1).params.config, undefined, mode);
+    } finally { await cleanup(fx, pool); }
+  }
+});
+
+test('codexWorkerConfig leaves a URL-based agentmux entry and unaddressable names alone', () => {
+  const server = { name: 'agentmux', command: 'node', args: ['x'], env: [] };
+  assert.deepEqual(codexWorkerConfig({ mcp_servers: { agentmux: { url: 'http://h' }, 'a.b': {}, ok_1: {} } }, server),
+    { 'features.apps': false, 'features.plugins': false, 'mcp_servers.ok_1.enabled': false });
+  assert.deepEqual(codexWorkerConfig(undefined, undefined), { 'features.apps': false, 'features.plugins': false });
 });

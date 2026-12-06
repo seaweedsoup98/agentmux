@@ -7,7 +7,7 @@ import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observ
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { acpWorkerMcpServers, claudeWorkerMcpConfig, type WorkerMcpConfig } from './worker-mcp.js';
+import { acpWorkerMcpServers, claudeWorkerMcpConfig, workerMcpMode, type WorkerMcpConfig } from './worker-mcp.js';
 import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
@@ -451,7 +451,21 @@ export class JobRuntime {
     // ACP agents get this build's AgentMux server for the session. AGY already starts the one its
     // own mcp_config.json registers (agentmux setup keeps it current), and a second server of
     // the same name would collide.
-    const mcpServers = kind === 'acp' && selected.provider !== 'antigravity' ? await acpWorkerMcpServers(env) : undefined;
+    // Codex app-server workers load only AgentMux unless the user chose their own servers.
+    const runWarnings: string[] = [];
+    let mcpServers: Awaited<ReturnType<typeof acpWorkerMcpServers>> | undefined;
+    let isolateMcp = false;
+    if (kind === 'acp' && selected.provider !== 'antigravity') mcpServers = await acpWorkerMcpServers(env);
+    else if (kind === 'app-server') {
+      const mode = await workerMcpMode(this.store.path, 'codex').catch((error) => {
+        runWarnings.push('Could not read AgentMux settings (' + (error instanceof Error ? error.message : String(error)) + '); this Codex worker loads your own MCP servers.');
+        return 'user' as const;
+      });
+      if (mode === 'agentmux') {
+        mcpServers = await acpWorkerMcpServers(env);
+        isolateMcp = true;
+      }
+    }
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
@@ -460,6 +474,7 @@ export class JobRuntime {
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       ...(mcpServers?.length ? { mcpServers } : {}),
+      ...(isolateMcp ? { isolateMcp } : {}),
       onUpdate: (update) => flusher.push(update),
       onSession: async (sessionId) => {
         // A resume that lands in a different conversation is never prompted or persisted.
@@ -499,7 +514,8 @@ export class JobRuntime {
       const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
       job.response = failure ? checkpoint.partialResponse : result.response ?? checkpoint.partialResponse;
       job.stderr = !ok && result.stderr.trim() ? redactDiagnostic(result.stderr, 8192) : undefined;
-      if (result.configWarnings.length) job.warnings = result.configWarnings.slice(0, 8);
+      const warnings = [...runWarnings, ...result.configWarnings];
+      if (warnings.length) job.warnings = warnings.slice(0, 8);
       job.pendingPermissionId = undefined;
       if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
       if (failure && !canceled) {

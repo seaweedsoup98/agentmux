@@ -38,7 +38,10 @@ test('worker-mcp is a preference in settings.json and never creates agents.json'
 
     assert.equal((await cli(home, 'agents', 'worker-mcp', 'claude', 'agentmux', '--json')).code, 0);
     assert.equal((await cli(home, 'agents', 'list', '--json')).json.workerMcp.claude, 'agentmux');
-    assert.notEqual((await cli(home, 'agents', 'worker-mcp', 'codex', 'user', '--json')).code, 0);
+    const codex = await cli(home, 'agents', 'worker-mcp', 'codex', 'user', '--json');
+    assert.equal(codex.code, 0);
+    assert.deepEqual((await cli(home, 'agents', 'list', '--json')).json.workerMcp, { claude: 'agentmux', codex: 'user' });
+    assert.notEqual((await cli(home, 'agents', 'worker-mcp', 'antigravity', 'user', '--json')).code, 0);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
