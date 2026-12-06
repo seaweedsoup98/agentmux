@@ -1,3 +1,6 @@
+import { loadRegistry, registryPath } from './agents.js';
+import { NeedsInputError, resolveSelection, type NeedsInput } from './model-policy.js';
+import { respondPermission } from './permissions.js';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -30,6 +33,7 @@ import type {
   AgentmuxState,
   ExecutionController,
   FallbackPolicy,
+  PendingPermission,
   ProviderName,
   WorkspaceMode,
 } from './types.js';
@@ -262,10 +266,19 @@ export class AgentManager {
       .map((team) => structuredClone(team));
   }
 
+  /** Registered agents resolve models against their catalog (asking back when needed); without a registry v0.2 behaviour applies. */
+  private async selection(options: SpawnOptions): Promise<{ model?: string; effort?: string; transport?: AgentSession['transport'] }> {
+    const registry = await loadRegistry(registryPath(this.store.path));
+    if (!registry) return { model: options.model, effort: options.effort };
+    const selected = resolveSelection(registry, options.provider, options);
+    return { model: selected.model, effort: selected.thoughtLevel, transport: selected.transport };
+  }
+
   async spawn(options: SpawnOptions): Promise<{ agent: AgentSession; job: AgentJob }> {
     if (options.fallbackPolicy === 'auto' && (!options.fallbackProviders?.length || options.model || options.effort)) {
       throw new Error('Auto fallback requires an explicit provider allowlist and no provider-specific model or effort');
     }
+    const selection = await this.selection(options);
     const spawned = await this.store.transaction(async (state) => {
       const now = new Date().toISOString();
       const agentId = this.id('a');
@@ -366,10 +379,11 @@ export class AgentManager {
         name: options.name,
         provider: options.provider,
         cwd,
-        model: options.model,
+        model: selection.model,
         fallbackPolicy: options.fallbackPolicy ?? 'suggest',
         fallbackProviders: options.fallbackProviders,
-        effort: options.effort,
+        effort: selection.effort,
+        ...(selection.transport ? { transport: selection.transport } : {}),
         role: options.role,
         access,
         timeoutMs,
@@ -432,6 +446,14 @@ export class AgentManager {
   }
 
   async spawnMany(options: SpawnOptions[]): Promise<SpawnManyResult[]> {
+    // Ask once for every unresolved model before starting any worker.
+    const unresolved: NeedsInput[] = [];
+    for (const [index, option] of options.entries()) {
+      try { await this.selection(option); } catch (error) {
+        if (error instanceof NeedsInputError) unresolved.push(...error.items.map((item) => ({ ...item, index })));
+      }
+    }
+    if (unresolved.length) throw new NeedsInputError(unresolved);
     const state = await this.store.load();
     const caller = this.caller(state);
     const effective = options.map((option) => {
@@ -1082,7 +1104,7 @@ export class AgentManager {
     jobIds: string[],
     timeoutMs = 30_000,
     options: { onProgress?:(jobs:JobProgress[])=>void|Promise<void>;signal?:AbortSignal } = {},
-  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
+  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[]; permissions?: PendingPermission[] }> {
     const ids = [...new Set(jobIds)];
     const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
     const deadline = Date.now() + timeout;
@@ -1148,6 +1170,9 @@ export class AgentManager {
           lastReport=now;lastKey=key;
         }
         if(terminal)return {jobs,timedOut:false,progress};
+        // A worker blocked on its parent's decision must not leave the parent waiting blindly.
+        const asking=Object.values(state.permissions??{}).filter(p=>p.status==='pending'&&ids.includes(p.jobId));
+        if(asking.length)return {jobs,timedOut:false,progress,permissions:asking.map(p=>structuredClone(p))};
         const remaining=deadline-Date.now();
         if(remaining<=0)return {jobs,timedOut:true,progress};
         await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
@@ -1161,6 +1186,29 @@ export class AgentManager {
         }
       });
     }
+  }
+
+  /** Pending worker permission requests this caller may answer. */
+  async permissionList(includeResolved = false): Promise<PendingPermission[]> {
+    const state = await this.store.load();
+    const caller = this.caller(state);
+    const me = this.mcpConnection || this.callerAgentId ? this.actor(state) : undefined;
+    return Object.values(state.permissions ?? {})
+      .filter((p) => includeResolved || p.status === 'pending')
+      .filter((p) => caller ? p.recipientId === caller.id : true)
+      .map((p) => ({ ...structuredClone(p), ...(me && p.recipientId === me ? { mine: true } : {}) }));
+  }
+
+  /** Answer a worker's permission request (the parent agent or an external control tower). */
+  async permissionRespond(requestId: string, optionId: string): Promise<PendingPermission> {
+    return this.store.transaction((state) => {
+      const caller = this.caller(state);
+      return respondPermission(state, requestId, optionId, {
+        id: caller?.id ?? (this.mcpConnection ? this.actor(state) : undefined),
+        access: caller?.access,
+        unrestricted: !caller,
+      });
+    });
   }
 
   async shutdown(): Promise<void> {

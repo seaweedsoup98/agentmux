@@ -1,0 +1,102 @@
+import { resolveModelName, resolveThoughtLevel, type CatalogChoice } from './acp/catalog.js';
+import type { AgentRegistry, RegisteredAgent } from './agents.js';
+import type { ProviderName } from './types.js';
+
+/** Model selection rule for registered agents:
+ * - an informal name is resolved against the agent's own catalog;
+ * - no name uses the default chosen when the agent was registered (tray or CLI);
+ * - an unknown, ambiguous or unset name is asked back: nothing starts, no quota is used. */
+
+export type NeedsInputReason = 'model_unset' | 'model_unknown' | 'model_ambiguous' | 'thought_level_unknown' | 'catalog_unavailable';
+
+export interface NeedsInput {
+  status: 'needs_input';
+  reason: NeedsInputReason;
+  agent: ProviderName;
+  requested?: string;
+  candidates: { id: string; displayName: string }[];
+  thoughtLevels: string[];
+  message: string;
+  index?: number;
+}
+
+export class NeedsInputError extends Error {
+  constructor(readonly items: NeedsInput[]) {
+    super(items.map((i) => i.message).join(' '));
+  }
+}
+
+export interface Selection { model: string; thoughtLevel?: string; transport: RegisteredAgent['transport'] }
+
+const show = (c: CatalogChoice) => ({ id: c.value, displayName: c.name });
+
+export function resolveSelection(
+  registry: AgentRegistry,
+  kind: ProviderName,
+  input: { model?: string; effort?: string; role?: string },
+): Selection {
+  const entry = registry.agents[kind];
+  if (!entry) {
+    const registered = Object.values(registry.agents).filter((a) => a?.enabled).map((a) => a!.kind);
+    throw new Error('Agent ' + kind + ' is not registered. Register it in the AgentMux tray or with `agentmux agents register ' + kind + ' --model <name>`.' +
+      (registered.length ? ' Registered: ' + registered.join(', ') + '.' : ''));
+  }
+  if (!entry.enabled) throw new Error('Agent ' + kind + ' is disabled. Enable it in the AgentMux tray or with `agentmux agents enable ' + kind + '`.');
+  const catalog = entry.catalog;
+  const levels = catalog?.thoughtLevels.map((l) => l.value) ?? [];
+  const ask = (reason: NeedsInputReason, message: string, candidates: CatalogChoice[], requested?: string): never => {
+    throw new NeedsInputError([{ status: 'needs_input', reason, agent: kind, ...(requested ? { requested } : {}),
+      candidates: candidates.slice(0, 12).map(show), thoughtLevels: levels, message }]);
+  };
+  if (!catalog || !catalog.models.length) {
+    ask('catalog_unavailable', 'The model list of ' + kind + ' is unknown. Run `agentmux agents refresh ' + kind + '` or refresh it in the tray, then retry.', []);
+  }
+  let model: string;
+  let thought: string | undefined;
+  if (input.model) {
+    const resolved = resolveModelName(input.model, catalog!);
+    if (resolved.status === 'ambiguous') {
+      ask('model_ambiguous', '"' + input.model + '" matches several ' + kind + ' models. Ask the user which one to use, then retry with its id.', resolved.candidates, input.model);
+    }
+    if (resolved.status === 'unknown') {
+      ask('model_unknown', '"' + input.model + '" is not in the ' + kind + ' model list. Ask the user to pick one of the candidates, then retry.', resolved.candidates, input.model);
+    }
+    const hit = resolved as Extract<typeof resolved, { status: 'resolved' }>;
+    model = hit.model.value;
+    thought = hit.thoughtLevel?.value;
+  } else if (entry.defaults.model) {
+    if (!catalog!.models.some((m) => m.value === entry.defaults.model)) {
+      ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model (and update the default in the tray).', catalog!.models, entry.defaults.model);
+    }
+    model = entry.defaults.model;
+  } else {
+    ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use (a default can be set in the tray).', catalog!.models);
+  }
+  if (input.effort) {
+    if (levels.length) {
+      const level = resolveThoughtLevel(input.effort, catalog!);
+      if (!level) {
+        throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort,
+          candidates: [], thoughtLevels: levels,
+          message: '"' + input.effort + '" is not a thought level of ' + kind + ' (' + levels.join(', ') + '). Ask the user, then retry.' }]);
+      }
+      thought = level.value;
+    } else thought = input.effort;
+  }
+  if (!thought && input.role) {
+    const roleLevel = matchRole(registry, input.role);
+    if (roleLevel) thought = levels.length ? resolveThoughtLevel(roleLevel, catalog!)?.value : roleLevel;
+  }
+  if (!thought && entry.defaults.thoughtLevel && (!levels.length || levels.includes(entry.defaults.thoughtLevel))) thought = entry.defaults.thoughtLevel;
+  return { model: model!, ...(thought ? { thoughtLevel: thought } : {}), transport: entry.transport };
+}
+
+function matchRole(registry: AgentRegistry, role: string): string | undefined {
+  const defaults = registry.roleDefaults ?? {};
+  const key = role.trim().toLowerCase();
+  if (defaults[key]?.thoughtLevel) return defaults[key].thoughtLevel;
+  for (const [name, value] of Object.entries(defaults)) {
+    if (value.thoughtLevel && key.includes(name.toLowerCase())) return value.thoughtLevel;
+  }
+  return undefined;
+}

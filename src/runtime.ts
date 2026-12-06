@@ -11,6 +11,11 @@ import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
+import { AcpSessionPool } from './acp/pool.js';
+import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
+import { discoverCommand } from './discovery.js';
+import { ceilingPolicy, createPermission, rejectDecision, settlePermission } from './permissions.js';
+import type { NormalizedUpdate, PermissionDecision, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
   AgentJob,
@@ -35,6 +40,7 @@ export class JobRuntime {
     private readonly store: StateStore,
     readonly owner: ExecutionOwner,
     private readonly runner = new ProcessRunner(),
+    private readonly transports: Partial<Record<'acp' | 'app-server', TurnTransport>> = defaultTransports(),
   ) {}
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
@@ -71,11 +77,13 @@ export class JobRuntime {
   }
 
   activeCount(): number {
-    return Math.max(this.runner.activeCount(), this.scheduled.size);
+    const native = Object.values(this.transports).reduce((n, t) => n + (t?.activeCount() ?? 0), 0);
+    return Math.max(this.runner.activeCount() + native, this.scheduled.size);
   }
 
   cancel(jobId: string): boolean {
-    return this.runner.cancel(jobId);
+    if (this.runner.cancel(jobId)) return true;
+    return Object.values(this.transports).some((t) => t?.cancel(jobId));
   }
 
   startScheduler(): void {
@@ -114,7 +122,10 @@ export class JobRuntime {
       if(this.closing)return;
       for (const job of Object.values(state.jobs)) {
         if (job.status === 'running' && job.ownerInstanceId === this.owner.instanceId &&
-            (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.runner.cancel(job.id);
+            (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.cancel(job.id);
+      }
+      for (const agent of Object.values(state.agents)) {
+        if (agent.status === 'stopped' && agent.transport && agent.transport !== 'cli') void this.transports[agent.transport]?.closeAgent(agent.id);
       }
       const seen = new Set<string>();
       // Insertion order is preserved by the JSON store and transactions.
@@ -196,7 +207,7 @@ export class JobRuntime {
             const job = state.jobs[jobId];
             const agent = state.agents[agentId];
             if (job?.cancelRequestedAt || job?.status === 'canceled' || agent?.status === 'stopped') {
-              this.runner.cancel(jobId);
+              this.cancel(jobId);
             }
           })
           .catch(() => undefined)
@@ -296,6 +307,10 @@ export class JobRuntime {
         await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_FAILED','preflight','runtime','Execution canceled or blocked before launch'),prompt,checkpoint);
         return;
       }
+      if (selected.transport && selected.transport !== 'cli') {
+        await this.executeNative(selected, request, probe.executable!, checkpoint);
+        return;
+      }
 
       const recentProgress = new Map<string, number>();
       let lastCheckpointWrite = 0;
@@ -392,6 +407,130 @@ export class JobRuntime {
     }
   }
 
+  /** One turn over a long-lived native transport (ACP or Codex app-server). */
+  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint): Promise<void> {
+    const { agentId, jobId, prompt, firstRun } = request;
+    let checkpoint = launchCheckpoint;
+    const kind = selected.transport as 'acp' | 'app-server';
+    const transport = this.transports[kind];
+    if (!transport) {
+      await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','runtime','Native transport unavailable in this execution owner: '+kind),prompt,checkpoint);
+      return;
+    }
+    const registry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
+    const entry = registry?.agents[selected.provider];
+    let command: string | undefined;
+    let args: string[];
+    if (kind === 'acp') {
+      const name = acpCommand({ kind: selected.provider, command: entry?.command });
+      command = selected.provider === 'antigravity' && !entry?.command ? executable : await discoverCommand(name);
+      args = acpLaunchArgs({ kind: selected.provider, args: entry?.args }, selected.access);
+    } else {
+      command = entry?.command ? await discoverCommand(entry.command) : executable;
+      args = entry?.args ?? ['app-server'];
+    }
+    if (!command) {
+      const hint = ACP_PACKAGES[selected.provider].install;
+      await this.recordFailure(agentId,jobId,{...makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe','ACP agent command not found for '+selected.provider),
+        ...(hint ? { action: 'Install it with: '+hint } : {})},prompt,checkpoint);
+      return;
+    }
+    const env = agentEnvironment(selected);
+    env.AGENTMUX_STATE_PATH = this.store.path;
+    const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
+    const result = await transport.runTurn({
+      agentId, jobId,
+      launch: { command, args, cwd: selected.cwd, env },
+      launchKey: JSON.stringify([command, args, selected.cwd, selected.access]),
+      nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
+      prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
+      timeoutMs: selected.timeoutMs ?? 30 * 60_000,
+      onUpdate: (update) => flusher.push(update),
+      onSession: async (sessionId) => {
+        checkpoint = { ...checkpoint, nativeSessionId: sessionId, updatedAt: new Date().toISOString() };
+        await this.store.transaction(state => {
+          const agent = state.agents[agentId], job = state.jobs[jobId];
+          if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId) return;
+          job.nativeSessionId = sessionId; agent.nativeSessionId = sessionId; job.checkpoint = checkpoint;
+          job.activity = { label: 'native session connected', at: checkpoint.updatedAt };
+        });
+      },
+      onPermission: (permission) => this.decidePermission(selected, jobId, permission),
+    });
+    await flusher.close();
+    const sessionMismatch = !firstRun && Boolean(result.nativeSessionId && selected.nativeSessionId && result.nativeSessionId !== selected.nativeSessionId);
+    if (result.nativeSessionId && !sessionMismatch) checkpoint = { ...checkpoint, nativeSessionId: result.nativeSessionId };
+    checkpoint = { ...checkpoint, ...(flusher.text ? { partialResponse: redactDiagnostic(flusher.text, 65536) } : {}), toolActivity: checkpoint.toolActivity || flusher.toolActivity, updatedAt: new Date().toISOString() };
+    const ok = !sessionMismatch && !result.error && !result.canceled && !result.timedOut && result.stopReason === 'end_turn' && Boolean(checkpoint.nativeSessionId);
+    let failure: ProviderFailure | undefined;
+    if (!ok) {
+      if (sessionMismatch) failure = makeFailure('PROTOCOL_MISMATCH','execution','runtime','Agent returned a different native session ID during resume');
+      else if (result.timedOut) failure = makeFailure('EXECUTION_TIMEOUT','execution','runtime','Native turn exceeded its deadline');
+      else if (result.errorKind === 'model') failure = makeFailure('MODEL_UNAVAILABLE','execution','runtime',result.error ?? 'Model could not be selected');
+      else if (result.errorKind === 'session') failure = makeFailure('SESSION_NOT_FOUND','execution','runtime',result.error ?? 'Native session could not be resumed');
+      else if (result.stopReason === 'max_tokens') failure = makeFailure('OUTPUT_LIMIT','execution','structured','Agent stopped: max_tokens');
+      else if (result.stopReason === 'refusal') failure = makeFailure('PROVIDER_FAILED','execution','structured','Agent refused the request');
+      else if (result.canceled) failure = makeFailure('PROVIDER_FAILED','execution','runtime','Turn ended as cancelled');
+      else failure = classifyFailure({ provider: selected.provider, stderr: result.stderr, parsedError: result.error ?? 'Native turn failed', phase: 'execution' });
+      if (!result.canceled || result.timedOut) this.invalidateAfterFailure(selected.provider, failure);
+    }
+    await this.store.transaction(state => {
+      const agent = state.agents[agentId], job = state.jobs[jobId];
+      if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
+      const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
+      job.response = failure ? checkpoint.partialResponse : result.response ?? checkpoint.partialResponse;
+      job.stderr = !ok && result.stderr.trim() ? redactDiagnostic(result.stderr, 8192) : undefined;
+      if (result.configWarnings.length) job.warnings = result.configWarnings.slice(0, 8);
+      job.pendingPermissionId = undefined;
+      if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
+      if (failure && !canceled) {
+        finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+        rememberFailure(state,agent.provider,agent.model,failure);
+        return;
+      }
+      job.finishedAt = new Date().toISOString();
+      job.status = canceled ? 'canceled' : 'succeeded';
+      job.request = undefined; job.waitingFor = undefined; job.waitUntil = undefined;
+      job.error = canceled ? job.error ?? 'Canceled by agentmux' : undefined;
+      job.checkpoint = canceled ? checkpoint : undefined;
+      job.recoveryPrompt = canceled && checkpoint.launchAttempted ? recoveryPrompt(prompt) : undefined;
+      job.activity = { label: canceled ? 'canceled' : 'completed', at: job.finishedAt };
+      if (!canceled) clearAuthBlock(state,agent.provider);
+      if (agent.status !== 'stopped') agent.status = canceled && !agent.nativeSessionId ? 'error' : 'idle';
+      agent.activeJobId = undefined; agent.updatedAt = job.finishedAt; agent.error = job.error;
+      appendEvent(state,{type:canceled?'job.canceled':'job.succeeded',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,
+        detail:canceled?{error:job.error!}:{transport:kind,...(result.stopReason?{stopReason:result.stopReason}:{})}});
+    });
+  }
+
+  /** Ceiling first; otherwise the parent decides through permission_respond. */
+  private async decidePermission(agent: AgentSession, jobId: string, request: PermissionRequest): Promise<PermissionDecision> {
+    const policy = ceilingPolicy(agent.access, request);
+    if (policy) {
+      await this.store.transaction(state => {
+        appendEvent(state,{type:'permission.resolved',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId:agent.id,jobId,
+          detail:{automatic:true,reason:policy.reason,outcome:policy.decision.outcome==='selected'?policy.decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
+      }).catch(() => undefined);
+      return policy.decision;
+    }
+    const created = await this.store.transaction(state => createPermission(state, {
+      agentId: agent.id, jobId, request, ownerMode: this.owner.mode, ownerPid: this.owner.pid, ownerInstanceId: this.owner.instanceId,
+    }));
+    if (!created) return rejectDecision(request);
+    void this.scan();
+    for (;;) {
+      await delay(300);
+      const state = await this.store.load().catch(() => undefined);
+      const live = state?.permissions?.[created.id];
+      const job = state?.jobs[jobId];
+      const stillWaiting = live?.status === 'pending' && Date.parse(live.expiresAt) > Date.now() && job && isPendingJob(job) && !job.cancelRequestedAt && !this.closing;
+      if (stillWaiting) continue;
+      const settled = await this.store.transaction(s => settlePermission(s, created.id)).catch(() => undefined);
+      if (!settled) return rejectDecision(request);
+      if (settled.decision) return settled.decision;
+    }
+  }
+
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
     executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
   }> {
@@ -417,7 +556,8 @@ export class JobRuntime {
     if (probe.failure) return {failure:probe.failure};
     let model = requested;
     try {
-      model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
+      // Native transports receive a model already resolved against the agent's own catalog at spawn.
+      if (!agent.transport || agent.transport === 'cli') model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});
@@ -473,6 +613,7 @@ export class JobRuntime {
         this.closing=false;return false;
       }
       if(this.scanTimer)clearInterval(this.scanTimer);
+      await Promise.all(Object.values(this.transports).map(t=>t?.closeAll().catch(()=>undefined)));
       return true;
     }catch(error){this.closing=false;throw error;}
   }
@@ -481,6 +622,7 @@ export class JobRuntime {
     this.closing = true;
     if (this.scanTimer) clearInterval(this.scanTimer);
     this.runner.cancelAll();
+    await Promise.all(Object.values(this.transports).map((t) => t?.closeAll().catch(() => undefined)));
     const now = new Date().toISOString();
     await this.store.transaction((state) => {
       for (const job of Object.values(state.jobs)) {
@@ -513,6 +655,84 @@ export class JobRuntime {
         agent.error = agent.nativeSessionId ? undefined : reason;
       }
     });
+  }
+}
+
+function defaultTransports(): Partial<Record<'acp' | 'app-server', TurnTransport>> {
+  return { acp: new AcpSessionPool() };
+}
+
+/** Batches native progress into bounded state writes and metadata-only events. */
+class NativeUpdateFlusher {
+  text = '';
+  toolActivity = false;
+  private activity?: { label: string; state?: string };
+  private plan?: { content: string; status: string }[];
+  private usage?: { used: number; size: number; cost?: { amount: number; currency: string } };
+  private events: { type: 'provider.tool_started' | 'provider.tool_completed' | 'provider.progress'; detail: Record<string, string | number | boolean | null> }[] = [];
+  private readonly toolsStarted = new Set<string>();
+  private readonly toolsDone = new Set<string>();
+  private timer?: ReturnType<typeof setTimeout>;
+  private chain: Promise<void> = Promise.resolve();
+  private dirty = false;
+
+  constructor(private readonly store: StateStore, private readonly ownerInstanceId: string, private readonly agentId: string, private readonly jobId: string, private readonly agent: AgentSession) {}
+
+  push(update: NormalizedUpdate): void {
+    switch (update.kind) {
+      case 'message': this.text += update.text; this.activity = { label: 'assistant output' }; break;
+      case 'thought': this.activity = { label: 'thinking' }; break;
+      case 'tool': {
+        this.toolActivity = true;
+        const label = redactDiagnostic(update.title ?? update.toolKind ?? 'tool', 120);
+        const done = update.status === 'completed' || update.status === 'failed';
+        this.activity = { label, state: update.status ?? (done ? 'completed' : 'in_progress') };
+        if (!done && !this.toolsStarted.has(update.id)) {
+          this.toolsStarted.add(update.id);
+          this.events.push({ type: 'provider.tool_started', detail: { provider: this.agent.provider, label, ...(update.toolKind ? { toolKind: update.toolKind } : {}) } });
+        }
+        if (done && !this.toolsDone.has(update.id)) {
+          this.toolsDone.add(update.id);
+          this.events.push({ type: 'provider.tool_completed', detail: { provider: this.agent.provider, label, state: update.status ?? 'completed' } });
+        }
+        break;
+      }
+      case 'plan':
+        this.plan = update.entries;
+        this.events.push({ type: 'provider.progress', detail: { provider: this.agent.provider, label: 'plan', entries: update.entries.length,
+          completed: update.entries.filter((e) => e.status === 'completed').length } });
+        break;
+      case 'usage': this.usage = { used: update.used, size: update.size, ...(update.cost ? { cost: update.cost } : {}) }; break;
+      default: return;
+    }
+    this.dirty = true;
+    if (!this.timer) {
+      this.timer = setTimeout(() => { this.timer = undefined; this.chain = this.chain.then(() => this.flush()); }, 750);
+      this.timer.unref();
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    this.chain = this.chain.then(() => this.flush());
+    await this.chain;
+  }
+
+  private async flush(): Promise<void> {
+    if (!this.dirty) return;
+    this.dirty = false;
+    const events = this.events.splice(0);
+    const activity = this.activity, plan = this.plan, usage = this.usage, text = this.text, toolActivity = this.toolActivity;
+    await this.store.transaction(state => {
+      const agent = state.agents[this.agentId], job = state.jobs[this.jobId];
+      if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.ownerInstanceId) return;
+      const at = new Date().toISOString();
+      if (activity && !job.pendingPermissionId) job.activity = { ...activity, at };
+      if (plan) job.plan = plan;
+      if (usage) job.contextUsage = { ...usage, at };
+      job.checkpoint = { ...(job.checkpoint ?? { updatedAt: at }), ...(text ? { partialResponse: redactDiagnostic(text, 65536) } : {}), toolActivity: Boolean(job.checkpoint?.toolActivity || toolActivity), updatedAt: at };
+      for (const event of events) appendEvent(state, { type: event.type, createdAt: at, teamId: agent.teamId, agentId: this.agentId, jobId: this.jobId, detail: event.detail });
+    }).catch(() => undefined);
   }
 }
 
