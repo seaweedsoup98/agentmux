@@ -235,7 +235,7 @@ test('Claude workers load only the AgentMux MCP server unless the user keeps the
     await updateSettings(settingsPath(x.store.path),settings=>{settings.workerMcp={claude:'user'};});
     const next=await x.manager.send(first.agent.id,'two');
     assert.equal((await terminal(x,next.id)).status,'succeeded');
-    assert.ok(!(await calls(x)).at(-1)!.args.some(arg=>arg.includes('mcp')));
+    assert.ok(!(await calls(x)).at(-1)!.args.includes('--strict-mcp-config'));
     await assert.rejects(readFile(join(dirname(x.store.path),'agents.json'),'utf8'));
 
     // Unreadable settings: the run keeps the user's servers and says so on the job.

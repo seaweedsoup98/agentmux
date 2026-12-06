@@ -171,10 +171,14 @@ function claudeMcpArgs(request: RunRequest): string[] {
   return request.mcpConfig ? ['--strict-mcp-config', '--mcp-config', request.mcpConfig] : [];
 }
 
+/** Headless Claude cannot ask anyone, so tools must be pre-approved. AgentMux's own tools are
+ * approved by server name: the AgentMux server enforces the worker's access ceiling itself.
+ * Read-only workers have only Read, Glob and Grep built in, and dontAsk denies everything else
+ * (plan mode used to block AgentMux's tools too, so a read-only worker could not report back). */
 function claudePermissionArgs(access: AccessMode): string[] {
-  if (access === 'read-only') return ['--permission-mode', 'plan', '--tools', 'Read,Glob,Grep'];
+  if (access === 'read-only') return ['--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep,mcp__agentmux'];
   if (access === 'full') return ['--dangerously-skip-permissions'];
-  return ['--permission-mode', 'acceptEdits'];
+  return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__agentmux'];
 }
 
 function claudeTerminal(values: Record<string, unknown>[]): Record<string, unknown> | undefined {

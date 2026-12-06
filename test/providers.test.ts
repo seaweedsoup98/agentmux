@@ -286,11 +286,12 @@ test('every provider sends multiline Unicode prompts through stdin rather than a
 });
 
 
-test('Claude read-only retains plan mode and a read-only built-in tool allowlist',()=>{
+test('Claude read-only denies everything but read tools and AgentMux, without plan mode',()=>{
   const provider=getProvider('claude');
   const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
   for(const spec of [provider.start(request),provider.resume(request,'native')]){
-    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'plan');
+    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'dontAsk');
+    assert.equal(spec.args[spec.args.indexOf('--allowedTools')+1],'Read,Glob,Grep,mcp__agentmux');
     assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
     assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
     assert.ok(!spec.args.includes('--strict-mcp-config'));
@@ -322,7 +323,8 @@ test('Claude runs with an MCP config replace the user servers only when one is g
   assert.ok(strict.includes('--strict-mcp-config'));
   assert.equal(strict[at + 1], '/state/claude-worker-mcp.json');
   assert.ok(adapter.resume({ ...request, mcpConfig: '/x.json' }, 's').args.includes('--strict-mcp-config'));
-  assert.ok(!adapter.start(request).args.some((arg) => arg.includes('mcp')));
+  const plain = adapter.start(request).args;
+  assert.ok(!plain.includes('--strict-mcp-config') && !plain.includes('--mcp-config'));
 });
 
 test('Claude parser keeps the cost of a run without context data and skips subagent messages', () => {
@@ -336,4 +338,10 @@ test('Claude parser keeps the cost of a run without context data and skips subag
       modelUsage: { 'claude-big': { contextWindow: 1000000 }, 'claude-small': { contextWindow: 200000 } } }),
   ].join('\n');
   assert.deepEqual(adapter.parse(output).usage, { used: 500, size: 1000000 });
+});
+
+test('Claude workspace-write pre-approves AgentMux tools only', () => {
+  const args = getProvider('claude').start({ ...request, access: 'workspace-write' }).args;
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__agentmux');
 });

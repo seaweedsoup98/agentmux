@@ -7,7 +7,7 @@ import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observ
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { claudeWorkerMcpConfig, type WorkerMcpConfig } from './worker-mcp.js';
+import { acpWorkerMcpServers, claudeWorkerMcpConfig, type WorkerMcpConfig } from './worker-mcp.js';
 import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
@@ -448,6 +448,10 @@ export class JobRuntime {
     const env = agentEnvironment(selected);
     env.AGENTMUX_STATE_PATH = this.store.path;
     const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
+    // ACP agents get this build's AgentMux server for the session. AGY already starts the one its
+    // own mcp_config.json registers (agentmux setup keeps it current), and a second server of
+    // the same name would collide.
+    const mcpServers = kind === 'acp' && selected.provider !== 'antigravity' ? await acpWorkerMcpServers(env) : undefined;
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
@@ -455,6 +459,7 @@ export class JobRuntime {
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
+      ...(mcpServers?.length ? { mcpServers } : {}),
       onUpdate: (update) => flusher.push(update),
       onSession: async (sessionId) => {
         // A resume that lands in a different conversation is never prompted or persisted.

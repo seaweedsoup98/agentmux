@@ -601,3 +601,15 @@ test('normalizeUpdate maps ACP session updates', () => {
   assert.deepEqual(normalizeUpdate({ sessionUpdate: 'usage_update', used: '5', size: 10 }), undefined);
   assert.deepEqual(normalizeUpdate({ sessionUpdate: 'available_commands_update', availableCommands: [] }), undefined);
 });
+
+test('MCP servers given for a turn are passed to new and resumed sessions', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, undefined, { FAKE_ACP_CAPS: JSON.stringify({ loadSession: true, sessionCapabilities: { resume: {} } }) });
+  const mcpServers = [{ name: 'agentmux', command: process.execPath, args: ['/agentmux/dist/index.js'], env: [{ name: 'AGENTMUX_AGENT_ID', value: 'a_1' }] }];
+  const first = await h.pool.runTurn(h.turn({ prompt: 'one', mcpServers }));
+  const [created] = await h.calls('session/new');
+  assert.deepEqual(created.params.mcpServers, mcpServers);
+  await h.pool.closeAgent('agent-1');
+  await h.pool.runTurn(h.turn({ prompt: 'two', mcpServers, nativeSessionId: first.nativeSessionId }));
+  const [resumed] = await h.calls('session/resume');
+  assert.deepEqual(resumed.params.mcpServers, mcpServers);
+});

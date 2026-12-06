@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import lockfile from 'proper-lockfile';
 import { replaceFile } from './agents.js';
 import type { ProviderName } from './types.js';
+import type { AcpMcpServer } from './transport.js';
 
 /** Which MCP servers a managed worker loads: only AgentMux (default), or the user's own as well. */
 export type WorkerMcp = 'agentmux' | 'user';
@@ -59,6 +60,17 @@ export async function agentmuxServerSpec(): Promise<{ command: string; args: str
   if (!(await exists(ts))) return undefined;
   // A source checkout: load tsx by absolute URL, since the worker's cwd is the user's repository.
   try { return { command: process.execPath, args: ['--import', import.meta.resolve('tsx'), ts] }; } catch { return undefined; }
+}
+
+/** AgentMux for an ACP worker session, with the worker's identity, since an ACP agent need not pass
+ * its own environment to the MCP servers it starts. Empty when no server command is found. */
+export async function acpWorkerMcpServers(env: NodeJS.ProcessEnv): Promise<AcpMcpServer[]> {
+  const server = await agentmuxServerSpec().catch(() => undefined);
+  if (!server) return [];
+  const forwarded = Object.entries(env)
+    .filter((entry): entry is [string, string] => entry[0].startsWith('AGENTMUX_') && typeof entry[1] === 'string')
+    .map(([name, value]) => ({ name, value }));
+  return [{ name: 'agentmux', command: server.command, args: server.args, env: forwarded }];
 }
 
 export interface WorkerMcpConfig { path?: string; warning?: string }
