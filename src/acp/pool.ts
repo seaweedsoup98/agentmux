@@ -13,12 +13,16 @@ interface ActiveTurn {
   loading: boolean;
   onUpdate?: (update: NormalizedUpdate) => void;
   onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
+  /** Resolvers of permission requests still waiting for a decision; answered "cancelled" on cancel. */
+  permissions: Set<() => void>;
   cancel: () => void;
 }
 
 interface Entry {
   conn: AcpConnection;
   launchKey: string;
+  /** Resolves once initialize succeeded; concurrent callers share it. */
+  ready: Promise<void>;
   init: any;
   sessionId?: string;
   catalog?: AgentCatalog;
@@ -26,16 +30,34 @@ interface Entry {
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 
-const INIT_TIMEOUT = 60_000;
-const SESSION_TIMEOUT = 120_000;
-const CONFIG_TIMEOUT = 30_000;
-const CANCEL_GRACE = 5_000;
+export interface AcpPoolOptions {
+  /** Close an agent process after this long without a turn (default 10 min). */
+  idleMs?: number;
+  /** After session/cancel, kill the agent if the turn has not ended within this time (default 5 s). */
+  cancelGraceMs?: number;
+  initTimeoutMs?: number;
+  sessionTimeoutMs?: number;
+  configTimeoutMs?: number;
+}
+
+const DEFAULTS: Required<AcpPoolOptions> = {
+  idleMs: 10 * 60_000,
+  cancelGraceMs: 5_000,
+  initTimeoutMs: 60_000,
+  sessionTimeoutMs: 120_000,
+  configTimeoutMs: 30_000,
+};
 
 export class AcpSessionPool implements TurnTransport {
   private readonly entries = new Map<string, Entry>();
   private readonly byJob = new Map<string, string>();
+  /** Jobs whose agent process is still starting; cancel() marks them so the turn never sends a prompt. */
+  private readonly starting = new Map<string, { canceled: boolean }>();
+  private readonly options: Required<AcpPoolOptions>;
 
-  constructor(private readonly idleMs = 10 * 60_000) {}
+  constructor(options: number | AcpPoolOptions = {}) {
+    this.options = { ...DEFAULTS, ...(typeof options === 'number' ? { idleMs: options } : options) };
+  }
 
   activeCount(): number {
     let n = 0;
@@ -44,6 +66,8 @@ export class AcpSessionPool implements TurnTransport {
   }
 
   cancel(jobId: string): boolean {
+    const starting = this.starting.get(jobId);
+    if (starting) { starting.canceled = true; return true; }
     const agentId = this.byJob.get(jobId);
     const active = agentId ? this.entries.get(agentId)?.active : undefined;
     if (!active || active.jobId !== jobId) return false;
@@ -70,7 +94,8 @@ export class AcpSessionPool implements TurnTransport {
       const init = await conn.request('initialize', initializeParams(), timeoutMs);
       checkProtocol(init);
       const created = await conn.request('session/new', { cwd: launch.cwd, mcpServers: [] }, timeoutMs);
-      if (created?.sessionId && init?.agentCapabilities?.sessionCapabilities?.close) {
+      if (!created || typeof created.sessionId !== 'string') throw new AcpError('session/new returned no session ID');
+      if (init?.agentCapabilities?.sessionCapabilities?.close) {
         await conn.request('session/close', { sessionId: created.sessionId }, 10_000).catch(() => undefined);
       }
       return {
@@ -79,7 +104,7 @@ export class AcpSessionPool implements TurnTransport {
         authMethods: Array.isArray(init?.authMethods) ? init.authMethods.map((m: any) => String(m?.id)) : [],
       };
     } catch (error) {
-      if (!conn.alive) throw new Error((error instanceof Error ? error.message : String(error)) + (conn.stderr.trim() ? ' — ' + conn.stderr.trim().slice(-400) : ''));
+      if (!conn.alive) throw new Error(message(error) + stderrSuffix(conn));
       throw error;
     } finally {
       await conn.close();
@@ -88,41 +113,59 @@ export class AcpSessionPool implements TurnTransport {
 
   async runTurn(request: AcpTurnRequest): Promise<AcpTurnResult> {
     const warnings: string[] = [];
+    const busy = this.entries.get(request.agentId);
+    if (busy?.active) return { error: 'Agent session already has an active turn', errorKind: 'protocol', stderr: '', configWarnings: warnings };
+
     let entry: Entry;
+    const startup = { canceled: false };
+    this.starting.set(request.jobId, startup);
     try {
       entry = await this.ensureEntry(request);
     } catch (error) {
-      return failure(error, 'exited', '', warnings);
+      return { ...failure(error, error instanceof TaggedError ? error.kind : 'exited', '', warnings), ...(startup.canceled ? { canceled: true } : {}) };
+    } finally {
+      this.starting.delete(request.jobId);
     }
     if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = undefined; }
     if (entry.active) return { error: 'Agent session already has an active turn', errorKind: 'protocol', stderr: '', configWarnings: warnings };
 
-    let canceled = false;
+    let canceled = startup.canceled;
     let timedOut = false;
+    let killed = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const requestCancel = () => {
+      // Pending permission requests must be answered "cancelled" before the agent can end the turn.
+      for (const resolve of [...active.permissions]) resolve();
       if (entry.sessionId) entry.conn.notify('session/cancel', { sessionId: entry.sessionId });
       if (!killTimer) {
-        killTimer = setTimeout(() => entry.conn.kill(), CANCEL_GRACE);
+        killTimer = setTimeout(() => { killed = true; entry.conn.kill(); }, this.options.cancelGraceMs);
         killTimer.unref();
       }
     };
     const active: ActiveTurn = {
       jobId: request.jobId, text: '', loading: false,
       onUpdate: request.onUpdate, onPermission: request.onPermission,
+      permissions: new Set(),
       cancel: () => { canceled = true; requestCancel(); },
     };
     entry.active = active;
     this.byJob.set(request.jobId, request.agentId);
-    const timer = setTimeout(() => { timedOut = true; requestCancel(); }, request.timeoutMs);
-    timer.unref();
+    const timer = Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+      ? setTimeout(() => { timedOut = true; requestCancel(); }, request.timeoutMs)
+      : undefined;
+    timer?.unref();
+    const stopIfCanceled = () => {
+      if (timedOut) throw new AcpError('Turn timed out before the prompt was sent');
+      if (canceled) throw new CanceledError('Canceled before the prompt was sent');
+    };
 
     try {
+      stopIfCanceled();
       await this.ensureSession(entry, request, active);
-      if (canceled || timedOut) throw new AcpError(timedOut ? 'Turn timed out before the prompt was sent' : 'Canceled before the prompt was sent');
+      stopIfCanceled();
       await request.onSession?.(entry.sessionId!, entry.catalog!);
       await this.applyConfig(entry, request, warnings);
-      if (canceled || timedOut) throw new AcpError(timedOut ? 'Turn timed out before the prompt was sent' : 'Canceled before the prompt was sent');
+      stopIfCanceled();
       const result = await entry.conn.request('session/prompt', {
         sessionId: entry.sessionId,
         prompt: [{ type: 'text', text: request.prompt }],
@@ -140,24 +183,27 @@ export class AcpSessionPool implements TurnTransport {
       } else if (!stopReason) { out.error = 'ACP prompt returned no stop reason'; out.errorKind = 'protocol'; }
       return out;
     } catch (error) {
-      const kind = error instanceof TaggedError ? error.kind : entry.conn.alive ? 'protocol' : 'exited';
+      const alive = entry.conn.alive;
+      const kind = error instanceof TaggedError ? error.kind : alive ? 'protocol' : 'exited';
       const res = failure(error, kind, entry.conn.stderr, warnings);
       res.nativeSessionId = entry.sessionId;
       res.response = active.text || undefined;
       res.canceled = canceled;
       res.timedOut = timedOut;
       res.catalog = entry.catalog;
-      if (timedOut) res.error = 'ACP turn timed out';
+      if (timedOut) res.error = 'ACP turn timed out' + (killed ? '; the agent ignored session/cancel and was terminated' : '');
+      else if (canceled && killed) res.error = 'ACP turn canceled; the agent ignored session/cancel and was terminated';
+      else if (error instanceof CanceledError) delete res.errorKind;
       return res;
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       entry.active = undefined;
       this.byJob.delete(request.jobId);
       if (!entry.conn.alive) {
         if (this.entries.get(request.agentId) === entry) this.entries.delete(request.agentId);
-      } else {
-        entry.idleTimer = setTimeout(() => { void this.closeAgent(request.agentId); }, this.idleMs);
+      } else if (this.entries.get(request.agentId) === entry) {
+        entry.idleTimer = setTimeout(() => { void this.closeAgent(request.agentId); }, this.options.idleMs);
         entry.idleTimer.unref();
       }
     }
@@ -165,22 +211,30 @@ export class AcpSessionPool implements TurnTransport {
 
   private async ensureEntry(request: AcpTurnRequest): Promise<Entry> {
     const existing = this.entries.get(request.agentId);
-    if (existing && existing.conn.alive && existing.launchKey === request.launchKey) return existing;
+    if (existing && existing.conn.alive && existing.launchKey === request.launchKey) {
+      await existing.ready;
+      return existing;
+    }
     if (existing) await this.closeAgent(request.agentId);
     const conn = new AcpConnection(request.launch);
-    const entry: Entry = { conn, launchKey: request.launchKey, init: undefined };
+    const entry: Entry = { conn, launchKey: request.launchKey, init: undefined, ready: Promise.resolve() };
     conn.onNotification('session/update', (params) => this.onUpdate(entry, params));
     conn.onRequest('session/request_permission', (params) => this.onPermission(entry, params));
     conn.onExit(() => { if (this.entries.get(request.agentId) === entry) this.entries.delete(request.agentId); });
     this.entries.set(request.agentId, entry);
-    try {
-      entry.init = await conn.request('initialize', initializeParams(), INIT_TIMEOUT);
-      checkProtocol(entry.init);
-    } catch (error) {
-      this.entries.delete(request.agentId);
-      await conn.close();
-      throw new Error((error instanceof Error ? error.message : String(error)) + (conn.stderr.trim() ? ' — ' + conn.stderr.trim().slice(-400) : ''));
-    }
+    entry.ready = (async () => {
+      try {
+        entry.init = await conn.request('initialize', initializeParams(), this.options.initTimeoutMs);
+        checkProtocol(entry.init);
+      } catch (error) {
+        const alive = conn.alive;
+        if (this.entries.get(request.agentId) === entry) this.entries.delete(request.agentId);
+        await conn.close();
+        // A version mismatch or a JSON-RPC error is a protocol failure; a dead process is an exit.
+        throw new TaggedError(message(error) + stderrSuffix(conn), alive ? 'protocol' : 'exited');
+      }
+    })();
+    await entry.ready;
     return entry;
   }
 
@@ -188,25 +242,28 @@ export class AcpSessionPool implements TurnTransport {
     if (entry.sessionId && (!request.nativeSessionId || request.nativeSessionId === entry.sessionId)) return;
     const caps = entry.init?.agentCapabilities ?? {};
     const cwd = request.launch.cwd;
+    const timeout = this.options.sessionTimeoutMs;
     let result: any;
     if (request.nativeSessionId) {
       try {
         if (caps.sessionCapabilities?.resume) {
-          result = await entry.conn.request('session/resume', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, SESSION_TIMEOUT);
+          result = await entry.conn.request('session/resume', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, timeout);
         } else if (caps.loadSession) {
           active.loading = true; // History replay is not part of this turn's output.
-          try { result = await entry.conn.request('session/load', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, SESSION_TIMEOUT); }
+          try { result = await entry.conn.request('session/load', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, timeout); }
           finally { active.loading = false; }
         } else {
           throw new TaggedError('Agent cannot resume or load sessions; the native conversation cannot continue', 'session');
         }
       } catch (error) {
         if (error instanceof TaggedError) throw error;
-        throw new TaggedError('Could not resume native session ' + request.nativeSessionId + ': ' + (error instanceof Error ? error.message : String(error)), 'session');
+        // A crash while resuming is an exit, not a lost session: the next turn can still resume it.
+        if (!entry.conn.alive) throw error;
+        throw new TaggedError('Could not resume native session ' + request.nativeSessionId + ': ' + message(error), 'session');
       }
       entry.sessionId = request.nativeSessionId;
     } else {
-      result = await entry.conn.request('session/new', { cwd, mcpServers: [] }, SESSION_TIMEOUT);
+      result = await entry.conn.request('session/new', { cwd, mcpServers: [] }, timeout);
       if (!result || typeof result.sessionId !== 'string') throw new TaggedError('session/new returned no session ID', 'protocol');
       entry.sessionId = result.sessionId;
     }
@@ -214,40 +271,54 @@ export class AcpSessionPool implements TurnTransport {
   }
 
   private async applyConfig(entry: Entry, request: AcpTurnRequest, warnings: string[]): Promise<void> {
-    const catalog = entry.catalog!;
     const sessionId = entry.sessionId!;
+    const timeout = this.options.configTimeoutMs;
+    const catalog = () => entry.catalog!;
     const set = async (configId: string, value: string) => {
-      const res = await entry.conn.request('session/set_config_option', { sessionId, configId, value }, CONFIG_TIMEOUT);
+      const res = await entry.conn.request('session/set_config_option', { sessionId, configId, value }, timeout);
       entry.catalog = mergeCatalog(entry.catalog, parseCatalog(res));
     };
-    const mode = modeForAccess(request.access, catalog.modes);
-    if (mode && catalog.current.mode !== mode.value) {
+    const mode = modeForAccess(request.access, catalog().modes);
+    if (!mode && catalog().modes.length) {
+      warnings.push('Agent exposes no mode matching access ' + request.access + ' (modes: ' + catalog().modes.map((m) => m.value).join(', ') + ')');
+    }
+    if (mode && catalog().current.mode !== mode.value) {
       try {
-        if (catalog.configIds.mode) await set(catalog.configIds.mode, mode.value);
-        else if (catalog.legacyModeState) await entry.conn.request('session/set_mode', { sessionId, modeId: mode.value }, CONFIG_TIMEOUT);
-        entry.catalog!.current.mode = mode.value;
+        if (catalog().configIds.mode) await set(catalog().configIds.mode!, mode.value);
+        else await entry.conn.request('session/set_mode', { sessionId, modeId: mode.value }, timeout);
+        catalog().current.mode = mode.value;
       } catch (error) {
+        if (!entry.conn.alive) throw error;
         // The access ceiling is still enforced by launch flags and the permission router.
         warnings.push('Could not select agent mode ' + mode.value + ': ' + message(error));
       }
     }
-    if (request.model && entry.catalog!.current.model !== request.model) {
+    // The agent is the authority on accepted values (it may accept models it does not list),
+    // so values are not pre-validated; a refusal names what the catalog offers.
+    const offered = (list: { value: string }[]) => list.length ? ' (available: ' + list.map((c) => c.value).join(', ') + ')' : '';
+    if (request.model && catalog().current.model !== request.model) {
       try {
-        if (entry.catalog!.configIds.model) await set(entry.catalog!.configIds.model, request.model);
-        else if (entry.catalog!.legacyModelState) await entry.conn.request('session/set_model', { sessionId, modelId: request.model }, CONFIG_TIMEOUT);
+        if (catalog().configIds.model) await set(catalog().configIds.model!, request.model);
+        else if (catalog().legacyModelState) await entry.conn.request('session/set_model', { sessionId, modelId: request.model }, timeout);
         else throw new Error('agent exposes no model selection');
-        entry.catalog!.current.model = request.model;
+        catalog().current.model = request.model;
       } catch (error) {
-        throw new TaggedError('Could not select model ' + request.model + ': ' + message(error), 'model');
+        if (!entry.conn.alive) throw error;
+        throw new TaggedError('Could not select model ' + request.model + ': ' + message(error) + offered(catalog().models), 'model');
       }
     }
-    if (request.thoughtLevel && entry.catalog!.current.thoughtLevel !== request.thoughtLevel) {
-      if (entry.catalog!.configIds.thoughtLevel) {
+    if (request.thoughtLevel && catalog().current.thoughtLevel !== request.thoughtLevel) {
+      if (!catalog().configIds.thoughtLevel) {
+        warnings.push('Agent exposes no thought level option; ' + request.thoughtLevel + ' was not applied');
+      } else {
         try {
-          await set(entry.catalog!.configIds.thoughtLevel, request.thoughtLevel);
-          entry.catalog!.current.thoughtLevel = request.thoughtLevel;
-        } catch (error) { warnings.push('Could not select thought level ' + request.thoughtLevel + ': ' + message(error)); }
-      } else warnings.push('Agent exposes no thought level option; ' + request.thoughtLevel + ' was not applied');
+          await set(catalog().configIds.thoughtLevel!, request.thoughtLevel);
+          catalog().current.thoughtLevel = request.thoughtLevel;
+        } catch (error) {
+          if (!entry.conn.alive) throw error;
+          warnings.push('Could not select thought level ' + request.thoughtLevel + ': ' + message(error) + offered(catalog().thoughtLevels));
+        }
+      }
     }
   }
 
@@ -270,12 +341,13 @@ export class AcpSessionPool implements TurnTransport {
     const normalized = normalizeUpdate(update);
     if (!normalized) return;
     if (normalized.kind === 'message') active.text += normalized.text;
-    active.onUpdate?.(normalized);
+    try { active.onUpdate?.(normalized); } catch { /* listener errors never break the turn */ }
   }
 
   private async onPermission(entry: Entry, params: any): Promise<{ outcome: PermissionDecision }> {
+    const cancelled = { outcome: { outcome: 'cancelled' as const } };
     const active = entry.active;
-    if (!active || !active.onPermission || params?.sessionId !== entry.sessionId) return { outcome: { outcome: 'cancelled' } };
+    if (!active || !active.onPermission || params?.sessionId !== entry.sessionId) return cancelled;
     const options: PermissionOption[] = Array.isArray(params.options)
       ? params.options.filter((o: any) => o && typeof o.optionId === 'string').map((o: any) => ({ optionId: o.optionId, name: String(o.name ?? o.optionId), kind: String(o.kind ?? '') }))
       : [];
@@ -290,12 +362,18 @@ export class AcpSessionPool implements TurnTransport {
       },
       options,
     };
+    let release!: () => void;
+    const aborted = new Promise<undefined>((resolve) => { release = () => resolve(undefined); });
+    active.permissions.add(release);
     try {
-      const decision = await active.onPermission(request);
-      if (decision.outcome === 'selected' && !options.some((o) => o.optionId === decision.optionId)) return { outcome: { outcome: 'cancelled' } };
-      return { outcome: decision };
+      const decision = await Promise.race([active.onPermission(request), aborted]);
+      if (!decision || entry.active !== active) return cancelled;
+      if (decision.outcome !== 'selected' || !options.some((o) => o.optionId === decision.optionId)) return cancelled;
+      return { outcome: { outcome: 'selected', optionId: decision.optionId } };
     } catch {
-      return { outcome: { outcome: 'cancelled' } };
+      return cancelled;
+    } finally {
+      active.permissions.delete(release);
     }
   }
 }
@@ -303,6 +381,8 @@ export class AcpSessionPool implements TurnTransport {
 class TaggedError extends Error {
   constructor(message: string, readonly kind: NonNullable<AcpTurnResult['errorKind']>) { super(message); }
 }
+
+class CanceledError extends Error {}
 
 export function normalizeUpdate(update: any): NormalizedUpdate | undefined {
   switch (update.sessionUpdate) {
@@ -351,6 +431,11 @@ function checkProtocol(init: any): void {
 }
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+
+function stderrSuffix(conn: AcpConnection): string {
+  const text = conn.stderr.trim();
+  return text ? ' — ' + text.slice(-400) : '';
+}
 
 function failure(error: unknown, kind: NonNullable<AcpTurnResult['errorKind']>, stderr: string, warnings: string[]): AcpTurnResult {
   return { error: message(error), errorKind: kind, stderr, configWarnings: warnings };

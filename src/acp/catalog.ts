@@ -43,7 +43,12 @@ export function parseCatalog(result: unknown, observedAt = new Date().toISOStrin
     if (!option || typeof option !== 'object' || option.type !== 'select' || typeof option.id !== 'string') continue;
     const category = typeof option.category === 'string' ? option.category : option.id;
     const slot = category === 'model' ? 'model' : category === 'thought_level' ? 'thoughtLevel' : category === 'mode' ? 'mode' : undefined;
-    if (!slot || catalog.configIds[slot]) continue;
+    if (!slot) continue;
+    // The first option of a category wins, unless a later one is literally named after the slot
+    // (codex-acp also exposes a collaboration_mode select next to its approval "mode").
+    const taken = catalog.configIds[slot];
+    if (taken && (taken === category || option.id !== category)) continue;
+    if (taken) delete catalog.current[slot];
     const list = choices(option.options);
     if (slot === 'model') catalog.models = list;
     else if (slot === 'thoughtLevel') catalog.thoughtLevels = list;
@@ -85,19 +90,27 @@ export function mergeCatalog(base: AgentCatalog | undefined, update: AgentCatalo
 
 // ---------------------------------------------------------------------------
 // Informal names
+//
+// Rules shared by every agent: case, spacing and punctuation are ignored; vendor or
+// agent words are optional; version numbers must match exactly; reasoning words are
+// split off only when the agent exposes a separate thought-level option. A name that
+// is unknown or ambiguous is never guessed: the caller asks the user again.
 
 const FILLER = new Set(['agy', 'antigravity', 'codex', 'claude', 'gemini', 'gpt', 'openai', 'google', 'anthropic', 'model', 'models', 'the', 'use', 'with']);
 const LEVEL_ALIASES: Record<string, string[]> = {
-  minimal: ['minimal', 'min', 'none'],
+  minimal: ['minimal', 'min'],
   low: ['low', 'lo'],
-  medium: ['medium', 'med', 'mid', 'normal', 'default'],
+  medium: ['medium', 'med', 'mid'],
   high: ['high', 'hi'],
-  xhigh: ['xhigh', 'extra', 'extrahigh', 'veryhigh', 'max', 'maximum', 'ultra'],
+  xhigh: ['xhigh', 'extra', 'extrahigh', 'veryhigh', 'ultrahigh', 'max', 'maximum', 'ultra'],
 };
+/** Words that turn a following "high" into "xhigh" ("extra high", "x-high", "very high"). */
+const XHIGH_PREFIXES = new Set(['x', 'extra', 'very', 'ultra']);
 
 /** Tokens: lowercase alphanumeric runs; numbers joined by . - _ become one version token ("5-5" == "5.5"). */
 export function tokens(text: string): string[] {
   const normalized = text.normalize('NFKD').toLowerCase()
+    .replace(/[._-](\d{6,})(?!\d)/g, ' $1') // A date stamp is not a version component.
     .replace(/(\d)\s*[._-]\s*(?=\d)/g, '$1.')
     .replace(/([a-z])(\d)/g, '$1 $2')
     .replace(/(\d)([a-z])/g, '$1 $2');
@@ -106,21 +119,32 @@ export function tokens(text: string): string[] {
 
 function compact(text: string): string { return tokens(text).join(''); }
 
+function isVersion(token: string): boolean { return /^\d/.test(token); }
+
 function choiceTokens(choice: CatalogChoice): Set<string> {
   return new Set([...tokens(choice.value), ...tokens(choice.name)]);
 }
 
+function joinLevelWords(query: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < query.length; i++) {
+    if (XHIGH_PREFIXES.has(query[i]) && query[i + 1] === 'high') { out.push('xhigh'); i++; }
+    else out.push(query[i]);
+  }
+  return out;
+}
+
 function matchLevel(token: string, levels: CatalogChoice[]): CatalogChoice | undefined {
+  if (!token) return undefined;
   const direct = levels.filter((l) => compact(l.value) === token || compact(l.name) === token);
-  if (direct.length === 1) return direct[0];
+  if (direct.length) return direct.length === 1 ? direct[0] : undefined;
   for (const [canonical, aliases] of Object.entries(LEVEL_ALIASES)) {
     if (!aliases.includes(token)) continue;
-    const hit = levels.filter((l) => {
-      const key = compact(l.value);
-      const name = compact(l.name);
-      return key === canonical || name === canonical || aliases.includes(key) || aliases.includes(name);
-    });
-    if (hit.length === 1) return hit[0];
+    // A level literally named after the canonical value wins over other aliases ("extra" -> xhigh, not max).
+    const named = levels.filter((l) => compact(l.value) === canonical || compact(l.name) === canonical);
+    if (named.length) return named.length === 1 ? named[0] : undefined;
+    const hit = levels.filter((l) => aliases.includes(compact(l.value)) || aliases.includes(compact(l.name)));
+    return hit.length === 1 ? hit[0] : undefined;
   }
   return undefined;
 }
@@ -135,69 +159,86 @@ function subsetMatches(query: string[], models: CatalogChoice[]): CatalogChoice[
   return models.filter((m) => { const set = choiceTokens(m); return query.every((t) => set.has(t)); });
 }
 
-/** Resolve an informal model name ("opus 5.5", "codex 5.5 high", "agy 3.8 flash") against a catalog. */
+/** Narrow several matches without guessing: prefer the entry the query names completely, then
+ * the single entry with no unmentioned words, unless another match carries a different version. */
+function narrow(query: string[], matches: CatalogChoice[]): CatalogChoice[] {
+  const named = matches.filter((m) => [...choiceTokens(m)].every((t) => query.includes(t) || FILLER.has(t)));
+  if (named.length === 1) return named;
+  const plain = matches.filter((m) => [...choiceTokens(m)].every((t) => query.includes(t) || FILLER.has(t) || isVersion(t)));
+  if (plain.length !== 1) return matches;
+  const versions = [...choiceTokens(plain[0])].filter(isVersion);
+  const otherVersion = matches.some((m) => m !== plain[0] && [...choiceTokens(m)].some((t) => isVersion(t) && !versions.includes(t)));
+  return otherVersion ? matches : plain;
+}
+
+/** Resolve an informal model name ("opus 5.5", "codex 6 luna", "agy gemini 4 carbon high") against a catalog. */
 export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'models' | 'thoughtLevels'>): NameResolution {
   const models = catalog.models;
   if (!models.length) return { status: 'unknown', candidates: [] };
   const exactKey = compact(input);
-  const exact = models.filter((m) => compact(m.value) === exactKey || compact(m.name) === exactKey);
-  if (exact.length === 1) return { status: 'resolved', model: exact[0] };
+  if (exactKey) {
+    const exact = models.filter((m) => compact(m.value) === exactKey || compact(m.name) === exactKey);
+    if (exact.length === 1) return { status: 'resolved', model: exact[0] };
+  }
 
-  let query = tokens(input);
-  // Split off a reasoning level only when the agent exposes it separately.
+  let query = joinLevelWords(tokens(input));
+  // Split off a reasoning level only when the agent exposes it separately and no model name uses the word.
   let thoughtLevel: CatalogChoice | undefined;
   if (catalog.thoughtLevels.length) {
     const rest: string[] = [];
     for (const token of query) {
-      const level = !thoughtLevel ? matchLevel(token, catalog.thoughtLevels) : undefined;
-      if (level && !models.some((m) => choiceTokens(m).has(token))) thoughtLevel = level;
-      else rest.push(token);
+      const level = models.some((m) => choiceTokens(m).has(token)) ? undefined : matchLevel(token, catalog.thoughtLevels);
+      if (level && (!thoughtLevel || thoughtLevel.value === level.value)) thoughtLevel = level;
+      else rest.push(token); // A second, conflicting level makes the name unknown.
     }
     query = rest;
   }
+
   let matches = subsetMatches(query, models);
   if (!matches.length) {
-    // Vendor or agent words are optional, but only when they are not part of a model name.
+    // Vendor or agent words are optional when the remaining words still name a model.
     const significant = query.filter((t) => !FILLER.has(t));
-    if (significant.length && significant.length !== query.length) matches = subsetMatches(significant, models);
-    if (matches.length) query = significant;
+    if (significant.length && significant.length !== query.length) {
+      const retry = subsetMatches(significant, models);
+      if (retry.length) { matches = retry; query = significant; }
+    }
   }
-  if (matches.length > 1) {
-    const tight = matches.filter((m) => {
-      const set = choiceTokens(m);
-      return [...set].every((t) => query.includes(t) || FILLER.has(t));
-    });
-    if (tight.length === 1) matches = tight;
-  }
+  if (matches.length > 1) matches = narrow(query, matches);
   if (matches.length === 1) return { status: 'resolved', model: matches[0], ...(thoughtLevel ? { thoughtLevel } : {}) };
   if (matches.length > 1) return { status: 'ambiguous', candidates: matches };
   return { status: 'unknown', candidates: nearest(query, models) };
 }
 
-/** Resolve an informal reasoning level ("high", "extra", "max") against the catalog. */
+/** Resolve an informal reasoning level ("high", "extra", "max", "x-high") against the catalog. */
 export function resolveThoughtLevel(input: string, catalog: Pick<AgentCatalog, 'thoughtLevels'>): CatalogChoice | undefined {
   if (!catalog.thoughtLevels.length) return undefined;
-  const key = compact(input);
-  return matchLevel(key, catalog.thoughtLevels);
+  return matchLevel(compact(input), catalog.thoughtLevels);
 }
 
 function nearest(query: string[], models: CatalogChoice[]): CatalogChoice[] {
+  const significant = query.filter((t) => !FILLER.has(t));
+  const words = significant.length ? significant : query;
   const ranked = models.map((m) => {
     const set = choiceTokens(m);
-    return { m, score: query.filter((t) => set.has(t)).length };
-  }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || a.m.value.localeCompare(b.m.value));
+    return { m, score: words.filter((t) => set.has(t)).length };
+  }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
   return (ranked.length ? ranked.map((x) => x.m) : models).slice(0, 8);
 }
 
+/** Modes that grant more than workspace-write; never chosen for a restricted access ceiling. */
+const FULL_ACCESS_MODE = [/bypass/, /full.?access/, /^full$/, /yolo/, /danger/, /skip.?permission/, /dont.?ask/];
+
 /** Pick the agent mode that best matches an AgentMux access mode. */
 export function modeForAccess(access: 'read-only' | 'workspace-write' | 'full', modes: CatalogChoice[]): CatalogChoice | undefined {
+  const matches = (pattern: RegExp, mode: CatalogChoice) => pattern.test(mode.value.toLowerCase()) || pattern.test(mode.name.toLowerCase());
+  const eligible = access === 'full' ? modes : modes.filter((m) => !FULL_ACCESS_MODE.some((p) => matches(p, m)));
   const patterns = access === 'read-only'
-    ? [/^plan$/, /read.?only/, /plan/, /ask/]
+    ? [/^plan$/, /read.?only/, /plan/, /^ask$/]
     : access === 'full'
-      ? [/bypass/, /full.?access/, /^full$/, /yolo/, /danger/, /^auto$/, /accept.?edits/]
-      : [/accept.?edits/, /^auto$/, /workspace/, /agent/, /^default$/];
+      ? [...FULL_ACCESS_MODE, /^auto$/, /accept.?edits/]
+      : [/accept.?edits/, /workspace/, /^agent$/, /^default$/];
   for (const pattern of patterns) {
-    const hit = modes.find((m) => pattern.test(m.value.toLowerCase()) || pattern.test(m.name.toLowerCase()));
+    const hit = eligible.find((m) => matches(pattern, m));
     if (hit) return hit;
   }
   return undefined;
