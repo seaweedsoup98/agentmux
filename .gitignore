@@ -4,3 +4,6 @@ dist/
 .DS_Store
 .agentmux/
 .claude/worktrees/
+tray/windows/bin/
+tray/windows/obj/
+tray/win-x64/
