@@ -167,6 +167,10 @@ const codex: ProviderAdapter = {
   },
 };
 
+function claudeMcpArgs(request: RunRequest): string[] {
+  return request.mcpConfig ? ['--strict-mcp-config', '--mcp-config', request.mcpConfig] : [];
+}
+
 function claudePermissionArgs(access: AccessMode): string[] {
   if (access === 'read-only') return ['--permission-mode', 'plan', '--tools', 'Read,Glob,Grep'];
   if (access === 'full') return ['--dangerously-skip-permissions'];
@@ -220,6 +224,7 @@ const claude: ProviderAdapter = {
       '--output-format',
       'stream-json',
       '--verbose',
+      ...claudeMcpArgs(request),
       ...claudePermissionArgs(request.access),
     ];
     if (request.model) args.push('--model', request.model);
@@ -234,6 +239,7 @@ const claude: ProviderAdapter = {
       '--verbose',
       '--resume',
       nativeSessionId,
+      ...claudeMcpArgs(request),
       ...claudePermissionArgs(request.access),
     ];
     if (request.model) args.push('--model', request.model);

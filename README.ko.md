@@ -109,6 +109,8 @@ Registry(`~/.agentmux/agents.json`)가 없으면 v0.2처럼 설치된 모든 pro
 
 관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job(`status`, `wait`, `team_status`)과 event stream에 기록됩니다.
 
+Claude Code worker는 Claude 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다(`--strict-mcp-config`). 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user`를 실행하고, 기본값으로 돌리려면 `agentmux agents worker-mcp claude agentmux`를 실행하세요.
+
 ### 부모 agent가 승인
 
 Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`가 `permissions`와 함께 바로 반환되고, `permission_request` 메시지가 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.

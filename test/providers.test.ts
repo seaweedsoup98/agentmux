@@ -314,3 +314,13 @@ test('Claude parser reads context fill from the last call, not the run totals', 
   const bare = JSON.stringify({ type: 'result', subtype: 'success', session_id: 's', result: 'ok', usage: { input_tokens: 5 } });
   assert.equal(adapter.parse(bare).usage, undefined);
 });
+
+test('Claude runs with an MCP config replace the user servers only when one is given', () => {
+  const adapter = getProvider('claude');
+  const strict = adapter.start({ ...request, mcpConfig: '/state/claude-worker-mcp.json' }).args;
+  const at = strict.indexOf('--mcp-config');
+  assert.ok(strict.includes('--strict-mcp-config'));
+  assert.equal(strict[at + 1], '/state/claude-worker-mcp.json');
+  assert.ok(adapter.resume({ ...request, mcpConfig: '/x.json' }, 's').args.includes('--strict-mcp-config'));
+  assert.ok(!adapter.start(request).args.some((arg) => arg.includes('mcp')));
+});

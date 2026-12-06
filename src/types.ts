@@ -253,6 +253,8 @@ export interface RunRequest {
   model?: string;
   effort?: string;
   access: AccessMode;
+  /** Claude Code: MCP config file that replaces the user's MCP servers for this run. */
+  mcpConfig?: string;
 }
 
 export interface ExecutionOwner {

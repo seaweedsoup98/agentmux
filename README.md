@@ -110,6 +110,8 @@ Version numbers must match. If no model is named, the default chosen at registra
 
 One agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. Tool calls, plans, context-window usage and cost are recorded on the job (`status`, `wait`, `team_status`) and in the event stream.
 
+Claude Code workers start with only the AgentMux MCP server (`--strict-mcp-config`), not every MCP server in your Claude settings. A large personal MCP setup can add well over 100k tokens of tool definitions to every worker turn. If your Claude workers need your own servers, run `agentmux agents worker-mcp claude user`; `agentmux agents worker-mcp claude agentmux` restores the default.
+
 ### Parent-approved permissions
 
 When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` returns early with `permissions`, a `permission_request` message is delivered, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.

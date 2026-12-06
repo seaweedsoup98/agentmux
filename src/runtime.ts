@@ -7,6 +7,9 @@ import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observ
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { resolveRuntimeSpec } from './setup.js';
 import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
@@ -37,6 +40,7 @@ export class JobRuntime {
   private readonly scheduled = new Set<string>();
   private readonly registry = new ProviderRegistry();
   private readonly usageProbes = new Map<ProviderName,Promise<UsageProbe>>();
+  private claudeMcp?: Promise<string | undefined>;
 
   constructor(
     private readonly store: StateStore,
@@ -261,8 +265,10 @@ export class JobRuntime {
       const selected = prepared;
       const provider = getProvider(selected.provider);
       checkpoint = { ...checkpoint, ...(selected.nativeSessionId ? {nativeSessionId:selected.nativeSessionId} : {}) };
+      const mcpConfig = selected.provider === 'claude' ? await this.claudeWorkerMcpConfig() : undefined;
       const runRequest: RunRequest = {
         prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        ...(mcpConfig ? { mcpConfig } : {}),
       };
       const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
       command.command = probe.executable!;
@@ -596,6 +602,17 @@ export class JobRuntime {
     if (failure.code === 'MODEL_UNAVAILABLE' && provider === 'antigravity') invalidateModelCatalog();
   }
 
+  /** Claude workers load only AgentMux's MCP server, unless the user registered Claude with
+   * `workerMcp: 'user'`: the user's own servers can add well over 100k tokens to every turn.
+   * If no AgentMux server command can be resolved, the run keeps the user's configuration. */
+  private async claudeWorkerMcpConfig(): Promise<string | undefined> {
+    const registry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
+    if (registry?.agents.claude?.workerMcp === 'user') return undefined;
+    const path = await (this.claudeMcp ??= writeClaudeWorkerMcp(this.store.path)).catch(() => undefined);
+    if (!path) this.claudeMcp = undefined;
+    return path;
+  }
+
   private async recordFailure(agentId: string,jobId: string,failure: ProviderFailure,prompt: string,checkpoint: JobCheckpoint): Promise<void> {
     await this.store.transaction(state => {
       const agent = state.agents[agentId],job = state.jobs[jobId];
@@ -748,6 +765,31 @@ class NativeUpdateFlusher {
       for (const event of events) appendEvent(state, { type: event.type, createdAt: at, teamId: agent.teamId, agentId: this.agentId, jobId: this.jobId, detail: event.detail });
     }).catch(() => undefined);
   }
+}
+
+/** The AgentMux MCP server a Claude worker launches: the same command `agentmux setup` registers,
+ * or the `agentmux` command on PATH when this is not an installed build. */
+async function workerMcpServer(): Promise<{ command: string; args: string[] } | undefined> {
+  try {
+    const spec = await resolveRuntimeSpec();
+    return { command: spec.command, args: spec.args };
+  } catch {
+    const shim = await discoverCommand('agentmux');
+    if (!shim) return undefined;
+    return process.platform === 'win32' && /\.(cmd|bat)$/i.test(shim) ? { command: 'cmd', args: ['/c', shim] } : { command: shim, args: [] };
+  }
+}
+
+/** Writes the MCP config Claude workers use in place of the user's servers, next to the state file. */
+async function writeClaudeWorkerMcp(statePath: string): Promise<string | undefined> {
+  const server = await workerMcpServer();
+  if (!server) return undefined;
+  const path = join(dirname(statePath), 'claude-worker-mcp.json');
+  const temp = path + '.' + process.pid + '.tmp';
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(temp, JSON.stringify({ mcpServers: { agentmux: { type: 'stdio', ...server } } }, null, 2) + '\n');
+  await rename(temp, path);
+  return path;
 }
 
 /** A CLI run reports only its own cost; add it to the session's earlier total so the job

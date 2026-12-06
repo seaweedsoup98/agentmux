@@ -24,9 +24,13 @@ export interface RegisteredAgent {
   defaults: { model?: string; thoughtLevel?: string };
   catalog?: AgentCatalog;
   agentInfo?: { name?: string; version?: string };
+  /** Claude Code CLI workers: 'agentmux' (default) loads only AgentMux's MCP server; 'user' also loads the user's own. */
+  workerMcp?: WorkerMcp;
   registeredAt: string;
   updatedAt: string;
 }
+
+export type WorkerMcp = 'agentmux' | 'user';
 
 export interface RoleDefault { thoughtLevel?: string }
 

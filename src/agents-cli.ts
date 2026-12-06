@@ -77,6 +77,7 @@ export function agentView(agent: RegisteredAgent) {
       thoughtLevelName: level?.name ?? agent.defaults.thoughtLevel ?? null,
     },
     agentInfo: agent.agentInfo ?? null,
+    ...(agent.kind === 'claude' ? { workerMcp: agent.workerMcp ?? 'agentmux' } : {}),
     catalog: catalogView(agent.catalog),
     registeredAt: agent.registeredAt,
     updatedAt: agent.updatedAt,
@@ -304,6 +305,24 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       'Refreshed ' + describe(agent) + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default is no longer in the catalog; run agentmux agents set-default.'));
   }
 
+  if (sub === 'worker-mcp') {
+    const kind = parseKind(args[0]);
+    const mode = args[1]?.trim().toLowerCase();
+    if (kind !== 'claude' || (mode !== 'agentmux' && mode !== 'user')) {
+      throw new CliError('invalid_arguments', 'Use agentmux agents worker-mcp claude agentmux|user');
+    }
+    if (!(await loadRegistry(path))?.agents[kind]) requireAgent({ version: 1, agents: {} }, kind);
+    const agent = await updateRegistry(path, (registry) => {
+      const live = requireAgent(registry, kind);
+      if (mode === 'user') live.workerMcp = 'user';
+      else delete live.workerMcp;
+      live.updatedAt = new Date().toISOString();
+      return live;
+    });
+    return emit(out, { ok: true, action: 'worker-mcp-set', agent: agentView(agent) },
+      mode === 'user' ? 'Claude workers load your own MCP servers as well as AgentMux' : 'Claude workers load only the AgentMux MCP server');
+  }
+
   if (sub === 'role-default') {
     const role = args[0];
     if (!role || !ROLE.test(role)) throw new CliError('invalid_arguments', 'Use agentmux agents role-default <role> --thought <level> | --clear');
@@ -325,7 +344,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       clear ? 'Cleared role default for ' + role : 'Role ' + role + ' uses thought level ' + level);
   }
 
-  throw new CliError('invalid_arguments', 'Unknown agents subcommand: ' + sub + '. Use list, probe, register, set-default, enable, disable, remove, refresh or role-default.');
+  throw new CliError('invalid_arguments', 'Unknown agents subcommand: ' + sub + '. Use list, probe, register, set-default, enable, disable, remove, refresh, worker-mcp or role-default.');
 }
 
 function parseKind(value: string | undefined): ProviderName {

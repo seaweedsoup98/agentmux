@@ -6,6 +6,7 @@ import { join,delimiter,dirname } from 'node:path';
 import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
 import { writeFakeCommand } from './helpers.js';
+import { registryPath, updateRegistry } from '../src/agents.js';
 
 async function fixture(run:(x:{root:string;bin:string;cwd:string;store:StateStore;manager:AgentManager;log:string;auth:string})=>Promise<void>){
   const root=await mkdtemp(join(tmpdir(),'agentmux-resilience-'));
@@ -213,5 +214,28 @@ test('Claude CLI jobs record context fill and the cumulative session cost',async
     assert.deepEqual(two.contextUsage?.cost,{amount:0.5,currency:'USD'});
     const plain=await x.manager.send(first.agent.id,'no usage');
     assert.equal((await terminal(x,plain.id)).contextUsage,undefined);
+  });
+});
+
+test('Claude workers load only the AgentMux MCP server unless the user keeps their own',async()=>{
+  await fixture(async x=>{
+    await install(x,'claude');
+    // Stands in for the installed agentmux when this checkout has no build.
+    await writeFakeCommand(x.bin,'agentmux','#!/usr/bin/env node\nprocess.exit(0);\n');
+    const first=await x.manager.spawn({provider:'claude',cwd:x.cwd,prompt:'one',access:'read-only'});
+    assert.equal((await terminal(x,first.job.id)).status,'succeeded');
+    const args=(await calls(x)).at(-1)!.args;
+    assert.ok(args.includes('--strict-mcp-config'));
+    const config=JSON.parse(await readFile(args[args.indexOf('--mcp-config')+1],'utf8'));
+    assert.deepEqual(Object.keys(config.mcpServers),['agentmux']);
+    assert.ok(config.mcpServers.agentmux.command);
+
+    await updateRegistry(registryPath(x.store.path),registry=>{
+      const now=new Date().toISOString();
+      registry.agents.claude={id:'claude',kind:'claude',enabled:true,transport:'cli',defaults:{},workerMcp:'user',registeredAt:now,updatedAt:now};
+    });
+    const next=await x.manager.send(first.agent.id,'two');
+    assert.equal((await terminal(x,next.id)).status,'succeeded');
+    assert.ok(!(await calls(x)).at(-1)!.args.some(arg=>arg.includes('mcp')));
   });
 });
