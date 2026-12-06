@@ -97,7 +97,7 @@ For registered agents, model names are matched against the list the agent itself
 "opus", "claude opus 5.5"                    -> the Opus entry
 ```
 
-Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "neon" matches two AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the control tower asks you to choose.
+Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "gemini 4" matches several AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the control tower asks you to choose.
 
 ## Native transports
 
@@ -115,7 +115,7 @@ One agent process per managed session is kept alive across turns and closed afte
 When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` returns early with `permissions`, a `permission_request` message is delivered, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
 
 - The access ceiling decides first: read-only workers are never allowed to write; `full` workers are approved automatically.
-- A parent cannot approve beyond its own access, and `allow_always` is offered only to parents with full access.
+- A parent cannot approve beyond its own access. A Codex request to run outside its sandbox needs `full`. `allow_always` is offered only to parents with full access.
 - Unanswered requests are rejected after 10 minutes.
 
 ### Dispatch-and-continue (Claude Code)

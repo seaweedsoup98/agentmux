@@ -1,4 +1,4 @@
-# Release validation (0.2.0)
+# Release validation (0.3.0)
 
 ## Zero-quota checks
 
@@ -28,6 +28,19 @@ If the native Codex configuration selects a model unavailable on the CLI account
 For all six ordered cross-provider directions, run `npm run e2e:real:mcp -- --providers codex,claude,antigravity`. Add `--include-same` to also exercise the three same-provider directions, or select one installed provider with `--include-same`. A native nested-session restriction is a real compatibility failure, not permission to bypass it. Include `claude` only if installed and authenticated. The second command verifies both directions of each selected provider pair. It uses disposable state and a temporary repository; a successful response alone is insufficient. The harness checks actual child creation, attribution, acknowledged messages, completed delegation, and continuity of the native session ID. The parent/child must themselves call the tools. If permission or environment propagation prevents MCP use, report failure instead of falling back to harness-impersonated calls.
 
 On Windows, additionally confirm actual process-tree termination after cancellation, provider read-only refusal for writes, and the absence of orphaned provider processes. Process-tree termination is best-effort; OS/provider sandboxing remains distinct from AgentMux's orchestration checks.
+
+## 0.3 native transports, registry and tray
+
+Zero-quota (CI and locally): `npm run check` covers the scripted ACP agent (`test/fixtures/fake-acp-agent.mjs`, `test/fixtures/acp-runtime-agent.mjs`), the catalog matcher, the session pool, Codex app-server over a fake server, parent-approved permissions, the agents CLI and `tray-snapshot`. On Windows, `npm run build:tray` and the tray `--smoke` run (also in CI) render the menu and every window from a real snapshot.
+
+Live, with minimal quota (one short read-only turn per provider):
+
+1. Register agents in a disposable home: `AGENTMUX_HOME=<tmp> agentmux agents register antigravity --model "<informal name>"` and the same for codex. Registration only probes catalogs (`initialize`, `session/new`, `session/close` or `model/list`); confirm no prompt is sent.
+2. `npx tsx src/e2e-acp-smoke.ts <cwd> "<model>" antigravity` and `... codex`: two turns, the second resuming the same native session in the same process, with usage recorded. Prior evidence: AGY 1.5.21 `gemini-4-neon` and Codex 0.155.1 `gpt-6-luna`, both passing on Windows 11.
+3. From a control tower, spawn with an unknown and an ambiguous model name; confirm `needs_input` with candidates and no job created.
+4. Spawn a workspace-write AGY worker asked to edit one file; confirm the request reaches the control tower (`wait` returns `permissions`), approve it with `permission_respond`, and confirm a read-only worker's write request is rejected without asking.
+5. Claude Code with `--claude-channel`: start `claude --dangerously-load-development-channels server:agentmux`, dispatch a short job, end the turn, and confirm the result arrives as a channel event that continues the conversation. Without the launch flag, confirm `continuation` guidance falls back to inbox.
+6. `agentmux tray install`, open the tray: register, change a default, disable and remove an agent; compare usage and sessions with `agentmux tray-snapshot --json`. `agentmux tray uninstall` removes the Run key and files.
 
 ## Compatibility and recovery validation
 
