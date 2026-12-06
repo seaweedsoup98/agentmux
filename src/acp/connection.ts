@@ -36,7 +36,10 @@ export class AcpConnection {
   private readonly exitListeners = new Set<(error: Error) => void>();
   readonly exited: Promise<Error>;
 
-  constructor(launch: AcpLaunch) {
+  /** `label` names the agent in start/exit errors (default "ACP agent"); the wire format is
+   * plain newline-delimited JSON-RPC, so other stdio JSON-RPC servers (Codex app-server) reuse it. */
+  constructor(launch: AcpLaunch, options: { label?: string } = {}) {
+    const label = options.label ?? 'ACP agent';
     this.child = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
       env: nativeProcessEnvironment(launch.command, launch.env ?? process.env),
@@ -45,7 +48,7 @@ export class AcpConnection {
       detached: process.platform !== 'win32',
     });
     const { stdout, stderr, stdin } = this.child;
-    if (!stdout || !stderr || !stdin) throw new Error('ACP agent process did not expose stdio pipes');
+    if (!stdout || !stderr || !stdin) throw new Error(label + ' process did not expose stdio pipes');
     stdout.setEncoding('utf8');
     stderr.setEncoding('utf8');
     stdout.on('data', (chunk: string) => this.onData(chunk));
@@ -62,9 +65,9 @@ export class AcpConnection {
         for (const listener of this.exitListeners) listener(error);
         resolve(error);
       };
-      this.child.once('error', (error) => finish(new AcpError('ACP agent failed to start: ' + error.message)));
+      this.child.once('error', (error) => finish(new AcpError(label + ' failed to start: ' + error.message)));
       this.child.once('close', (code, signal) => finish(new AcpError(
-        'ACP agent exited (' + (signal ?? 'code ' + code) + ')' + (this.stderrText.trim() ? ': ' + lastLines(this.stderrText) : ''))));
+        label + ' exited (' +(signal ?? 'code ' + code) + ')' + (this.stderrText.trim() ? ': ' + lastLines(this.stderrText) : ''))));
     });
   }
 
