@@ -103,10 +103,10 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
     });
 
     await t.test('ambiguous and unknown names are asked back, never guessed', async () => {
-      const ambiguous = await cli(env, 'agents', 'register', 'antigravity', '--model', 'pro', '--json');
+      const ambiguous = await cli(env, 'agents', 'register', 'antigravity', '--model', 'gemini 3.8', '--json');
       assert.equal(ambiguous.code, 3);
       assert.equal(ambiguous.json.reason, 'model_ambiguous');
-      assert.deepEqual(ambiguous.json.candidates.map((c: any) => c.value).sort(), ['gemini-3.8-pro', 'gemini-3.8-pro-max']);
+      assert.deepEqual(ambiguous.json.candidates.map((c: any) => c.value).sort(), ['gemini-3.8-flash', 'gemini-3.8-pro', 'gemini-3.8-pro-max']);
       const unknown = await cli(env, 'agents', 'register', 'agy', '--model', 'gpt 9', '--json');
       assert.equal(unknown.code, 3);
       assert.equal(unknown.json.reason, 'model_unknown');
@@ -161,7 +161,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
     });
 
     await t.test('set-default, enable/disable, role defaults and remove go through the registry', async () => {
-      const ambiguous = await cli(env, 'agents', 'set-default', 'agy', '--model', 'pro', '--json');
+      const ambiguous = await cli(env, 'agents', 'set-default', 'agy', '--model', 'gemini 3.8', '--json');
       assert.equal(ambiguous.code, 3);
       assert.equal(ambiguous.json.reason, 'model_ambiguous');
       const set = await cli(env, 'agents', 'set-default', 'agy', '--model', '3.8 pro', '--thought', 'low', '--json');

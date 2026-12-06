@@ -22,10 +22,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tray:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build tray/windows/AgentMuxTray.csproj -c Release -o tray/win-x64 -nologo
+      - uses: actions/upload-artifact@v5
+        with:
+          name: agentmux-tray
+          path: |
+            tray/win-x64/agentmux-tray.exe
+            tray/win-x64/agentmux-tray.exe.config
+          if-no-files-found: error
+
   publish:
+    needs: tray
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v5
+        with:
+          name: agentmux-tray
+          path: tray/win-x64
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -35,6 +56,9 @@ jobs:
       - run: npm run check
       - run: npm run release:check
       - run: npm pack --dry-run
+      - name: Check the Windows tray is packaged
+        shell: bash
+        run: npm pack --dry-run --json | grep -q 'tray/win-x64/agentmux-tray.exe'
 
       - name: Check release version
         id: release

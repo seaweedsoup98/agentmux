@@ -105,6 +105,7 @@ export async function runCli(argv: string[]): Promise<number> {
       hosts: hostsRaw ? parseHostList(hostsRaw.join(',')) : undefined,
       dryRun: argv.includes('--dry-run'),
       yes: argv.includes('--yes') || argv.includes('-y'),
+      claudeChannel: argv.includes('--claude-channel'),
     });
 
     process.stdout.write(
@@ -325,6 +326,8 @@ function printHelp(): void {
       '  agentmux setup --hosts codex,antigravity',
       '  agentmux setup --yes',
       '  agentmux setup --hosts claude --dry-run',
+      '  agentmux setup --hosts claude --claude-channel   (push results into Claude Code; start it with',
+      '                                                    claude --dangerously-load-development-channels server:agentmux)',
       '  agentmux plugins install --hosts codex antigravity --replace-mcp',
       '',
     ].join('\n'),
