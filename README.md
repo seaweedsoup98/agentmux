@@ -73,31 +73,69 @@ Have Codex review the resulting diff before applying it to the main workspace.
 
 Start work from one UI and let the local broker keep ownership if that UI or MCP process exits. Reconnect later through the shared state, job, delegation, and event APIs.
 
-## Model name resolution
+## Registered agents (0.3)
 
-For Antigravity, agentmux queries the installed CLI with `agy models` instead of hard-coding a model list. Informal names are resolved before a job is created:
+Register the agents you want to use once, in the Windows tray or from the CLI. Registration asks each agent for its own model and thought-level list (no prompt, no quota) and requires a default model:
 
-```text
-agy 3.8 flash high
-Gemini 3.8 Flash High
-gemini-3.8-flash-high
-        ↓
-gemini-3.8-flash-high
+```bash
+agentmux agents register antigravity --model "gemini 4 neon" --thought high
+agentmux agents register codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "5.6 luna"
+agentmux agents disable claude
+agentmux agents list
 ```
 
-If a request matches multiple installed models, agentmux returns the candidates instead of guessing. The MCP `models` tool can be used to inspect or disambiguate the current catalog. Codex can also read its native App Server model catalog on demand. Claude model IDs and aliases are passed through to the native CLI; no unverified account catalog is invented.
+Without a registry (`~/.agentmux/agents.json`) AgentMux keeps the v0.2 behaviour: every installed provider is usable through its headless CLI.
 
-### Optional persistent worker defaults
+### Informal model names
 
-If a native default is stale, ask your control tower to inspect the available models and remember a verified worker model once. It uses the MCP `models` tool with `default_model` only on explicit user request (null restores the native default). The same setting works for Codex, Claude and Antigravity. Explicit requests override it; existing sessions retain their recorded model. Native catalogs do not guarantee inference entitlement.
+For registered agents, model names are matched against the list the agent itself reports, for every provider:
 
-## Supported providers
+```text
+"gemini 4 neon", "agy gemini 4 neon high"   -> gemini-4-neon (+ thought level high)
+"6 luna", "codex 6 luna"                     -> gpt-6-luna
+"opus", "claude opus 5.5"                    -> the Opus entry
+```
 
-| Provider | Worker CLI | Native plugin | Native session resume |
+Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "neon" matches two AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the control tower asks you to choose.
+
+## Native transports
+
+| Provider | 0.3 transport | Native session | Mid-turn approvals |
 | --- | --- | --- | --- |
-| Codex | `codex` | ✓ | `thread_id` |
-| Claude Code | `claude` | ✓ | `session_id` |
-| Antigravity | `agy` | ✓ | `conversation_id` |
+| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` | ✓ |
+| Codex | Codex app-server (official JSON-RPC) | `thread_id` | ✓ |
+| Claude Code | headless CLI (`claude -p`, as in 0.2); `claude-agent-acp` optional | `session_id` | – |
+| Other ACP agents | Agent Client Protocol | agent session ID | ✓ |
+
+One agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. Tool calls, plans, context-window usage and cost are recorded on the job (`status`, `wait`, `team_status`) and in the event stream.
+
+### Parent-approved permissions
+
+When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` returns early with `permissions`, a `permission_request` message is delivered, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
+
+- The access ceiling decides first: read-only workers are never allowed to write; `full` workers are approved automatically.
+- A parent cannot approve beyond its own access, and `allow_always` is offered only to parents with full access.
+- Unanswered requests are rejected after 10 minutes.
+
+### Dispatch-and-continue (Claude Code)
+
+A Claude Code control tower can dispatch work, end its turn, and continue the same conversation when the result arrives, like a built-in background task. AgentMux pushes job receipts and permission requests as Claude Code channel events. Channels are a Claude Code research preview, so this is opt-in:
+
+```bash
+agentmux setup --hosts claude --claude-channel
+claude --dangerously-load-development-channels server:agentmux
+```
+
+Spawn results report `continuation: "push"` when this is active, and `"wait"` otherwise (Codex and Antigravity hosts keep waiting with progress snapshots).
+
+## Windows tray
+
+```bash
+agentmux tray install            # add --autostart to start with Windows
+```
+
+The tray registers and unregisters agents (choosing their default model and thought level), changes defaults later, and shows per-agent usage, running sessions and pending permissions. It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through `agentmux agents ... --json` and `agentmux tray-snapshot --json`. It never dispatches work or approves permissions.
 
 ## How it works
 
@@ -115,7 +153,7 @@ If a native default is stale, ask your control tower to inspect the available mo
 
 The interactive host can remain the external control tower, or a managed agent can supervise nested children. agentmux supplies the shared session, delegation, messaging, event, execution, and workspace layer rather than introducing another UI.
 
-> **Status:** early alpha. The core runtime and real Codex ↔ Antigravity delegation path are validated, but command surfaces and plugin integration may still evolve.
+> **Status:** early alpha. The 0.3 native transports were validated live on Windows with AGY 1.5.21 (ACP) and Codex 0.155.1 (app-server); Claude Code live coverage is pending. Command surfaces may still evolve.
 
 ## Current scope
 
