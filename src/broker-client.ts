@@ -7,6 +7,7 @@ import net from 'node:net';
 import lockfile from 'proper-lockfile';
 import {
   BROKER_PROTOCOL,
+  agentmuxVersion,
   brokerEndpoint,
   brokerTokenPath,
   ensureBrokerToken,
@@ -103,7 +104,8 @@ async function ensureBroker(
   token: string,
 ): Promise<ExecutionOwner> {
   const existing = await hello(endpoint, token).catch(() => undefined);
-  if (existing?.owner) return compatibleOwner(existing);
+  if (existing?.owner && existing.protocol === BROKER_PROTOCOL) return compatibleOwner(existing);
+  if (existing?.owner) await retireOldBroker(endpoint, token, existing);
 
   await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
   const release = await lockfile.lock(statePath, {
@@ -121,7 +123,8 @@ async function ensureBroker(
 
   try {
     const second = await hello(endpoint, token).catch(() => undefined);
-    if (second?.owner) return compatibleOwner(second);
+    if (second?.owner && second.protocol === BROKER_PROTOCOL) return compatibleOwner(second);
+    if (second?.owner) await retireOldBroker(endpoint, token, second);
 
     const launch = await brokerLaunchSpec();
     const child = spawn(process.execPath, [...launch.nodeArgs, launch.script], {
@@ -150,10 +153,33 @@ async function ensureBroker(
 }
 
 function compatibleOwner(response: BrokerResponse): ExecutionOwner {
-  if (!response.owner || response.protocol !== BROKER_PROTOCOL) {
-    throw new Error('Incompatible agentmux broker protocol; close old agentmux sessions and let the old broker exit before upgrading');
-  }
+  if (!response.owner || response.protocol !== BROKER_PROTOCOL) throw new Error(mismatchMessage(response));
   return response.owner;
+}
+
+/** Who the running broker is, for messages: AgentMux 0.2 brokers report only their protocol. */
+export function describeBroker(response: BrokerResponse): string {
+  const version = response.version ? 'AgentMux ' + response.version : 'an AgentMux broker with protocol ' + (response.protocol ?? 'unknown');
+  return version + (response.entry ? ' (' + response.entry + ')' : '') + (response.owner?.pid ? ', pid ' + response.owner.pid : '');
+}
+
+function mismatchMessage(response: BrokerResponse): string {
+  return 'The running broker is ' + describeBroker(response) + ', but this is AgentMux ' + agentmuxVersion() +
+    '. Hosts still registered to the old version start the old broker again: run "agentmux setup" from AgentMux ' +
+    agentmuxVersion() + ', restart Claude Code, Codex and Antigravity, then retry.';
+}
+
+/** A broker of another protocol is stopped when it is idle, so a host of this version can start
+ * its own. One with pending work is left alone and the error says who is running it. */
+async function retireOldBroker(endpoint: string, token: string, response: BrokerResponse): Promise<void> {
+  const reply = await requestBroker(endpoint, token, { type: 'stop-idle' }).catch(() => undefined);
+  if (!reply?.stopped) throw new Error(mismatchMessage(response) + ' It still has pending work, so it was not stopped.');
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (!(await hello(endpoint, token).catch(() => undefined))?.owner) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(mismatchMessage(response) + ' It did not exit after an idle stop.');
 }
 
 async function brokerLaunchSpec(): Promise<{
@@ -274,7 +300,7 @@ export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-ru
     const code=(error as NodeJS.ErrnoException).code;
     if(code==='ENOENT'||code==='ECONNREFUSED')return 'not-running';throw error;
   }
-  compatibleOwner(greeting);
+  // Any protocol: this is how an old broker is cleared out after an upgrade.
   const r=await requestBroker(endpoint,token,{type:'stop-idle'});
   if(!r.stopped)throw new Error('Broker still has pending work; wait or explicitly cancel the tasks first');
   return 'stopped';

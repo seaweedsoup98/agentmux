@@ -288,6 +288,11 @@ function printDoctor(
           ? 'plugin'
           : 'not configured';
     process.stdout.write(pad(label(host.host), 16) + status + '\n');
+    const target = host.agentmuxServer;
+    if (target?.status === 'other_version' || target?.status === 'missing_entry') {
+      process.stdout.write('  warning: launches ' + (target.status === 'missing_entry' ? 'a missing file ' : 'AgentMux ' + target.version + ' at ') +
+        (target.entry ?? target.command) + '; run agentmux setup from this version and restart the host\n');
+    }
   }
 }
 

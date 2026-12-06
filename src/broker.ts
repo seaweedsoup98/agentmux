@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, rm } from 'node:fs/promises';
 import net from 'node:net';
-import { BROKER_PROTOCOL, brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
+import { fileURLToPath } from 'node:url';
+import { BROKER_PROTOCOL, agentmuxVersion, brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
 import { JobRuntime } from './runtime.js';
 import { StateStore } from './state.js';
 import { reconcileExecutionState } from './reconciliation.js';
@@ -84,7 +85,10 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
     reply(socket,{id:'',ok:false,error:'Invalid broker request'});return;
   }
   const requestId=request.id;
-  lastRequestAt = Date.now();
+  // Observers (tray polls, doctor, status) must not keep an idle broker alive forever: only work
+  // and explicit refreshes count as activity. A broker with pending work never stops anyway.
+  if (request.type === 'run' || request.type === 'cancel' || request.type === 'models' ||
+    (request.type === 'providers' && request.options?.refresh)) lastRequestAt = Date.now();
 
   if (request.token !== token) {
     reply(socket, { id: request.id, ok: false, error: 'Unauthorized broker request' });
@@ -93,7 +97,7 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
 
   try {
     if (request.type === 'hello') {
-      reply(socket, { id: request.id, ok: true, owner, protocol: BROKER_PROTOCOL });
+      reply(socket, { id: request.id, ok: true, owner, protocol: BROKER_PROTOCOL, version: agentmuxVersion(), entry: fileURLToPath(import.meta.url) });
       return;
     }
     if (request.type === 'status') {

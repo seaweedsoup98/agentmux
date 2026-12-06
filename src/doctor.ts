@@ -6,6 +6,7 @@ import { listProviders } from './providers.js';
 import { discoverExecutable } from './discovery.js';
 import { jsonObject, redactDiagnostic } from './compatibility.js';
 import type { ProviderName } from './types.js';
+import { hostAgentmuxTarget, type HostAgentmuxTarget } from './host-targets.js';
 
 export type AuthState = 'ready' | 'required' | 'unknown' | 'not_applicable';
 export type ProviderState = 'ready' | 'installed' | 'auth_required' | 'missing' | 'unhealthy';
@@ -38,6 +39,8 @@ export interface HostHealth {
   mcpConfigured?: boolean;
   pluginConfigured?: boolean;
   detail?: string;
+  /** The AgentMux server this host's MCP registration launches, and whether it is this version. */
+  agentmuxServer?: HostAgentmuxTarget;
 }
 
 const VERSION_TIMEOUT_MS = 5_000;
@@ -63,13 +66,17 @@ export async function doctorHosts(
         };
       }
 
-      const configured = await detectHostConfig(provider.provider, homeDir, provider.executable ?? provider.command);
+      const [configured, agentmuxServer] = await Promise.all([
+        detectHostConfig(provider.provider, homeDir, provider.executable ?? provider.command),
+        hostAgentmuxTarget(provider.provider, homeDir),
+      ]);
       return {
         host: provider.provider,
         command: provider.command,
         installed: true,
         version: provider.version,
         ...configured,
+        ...(agentmuxServer.status === 'not_registered' ? {} : { agentmuxServer }),
       };
     }),
   );
