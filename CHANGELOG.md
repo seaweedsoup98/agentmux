@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Claude Code CLI jobs record context-window usage and cost, like ACP and Codex jobs, so the tray shows usage for Claude sessions. The fill is taken from the last model call of the run; the cost is the session total.
+
 ## 0.3.0
 
 ### Native transports
