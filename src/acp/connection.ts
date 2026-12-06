@@ -166,7 +166,8 @@ export class AcpConnection {
       this.write({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not supported by agentmux: ' + message.method } });
       return;
     }
-    handler(message.params).then(
+    // A handler that throws synchronously still answers the request instead of crashing the stream.
+    Promise.resolve().then(() => handler(message.params)).then(
       (result) => this.write({ jsonrpc: '2.0', id: message.id, result: result ?? null }),
       (error) => this.write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } }),
     );
