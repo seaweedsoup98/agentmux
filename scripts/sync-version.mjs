@@ -29,4 +29,10 @@ await writeFile(
   'utf8',
 );
 
-console.log('Synced native plugin manifests to ' + version + '.');
+for(const path of ['plugins/codex/mcp.json','plugins/codex/.mcp.json','plugins/claude/.mcp.json','plugins/antigravity/mcp_config.json']){
+  const value=JSON.parse(await readFile(path,'utf8'));
+  if(!value.mcpServers?.agentmux)throw new Error('Missing AgentMux MCP server in '+path);
+  value.mcpServers.agentmux.args=['-y',pkg.name+'@'+version];
+  await writeFile(path,JSON.stringify(value,null,2)+'\n','utf8');
+}
+console.log('Synced native plugin manifests and pinned MCP launchers to '+version+'.');

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.0
+
+### Native transports
+- Workers run over long-lived native protocols instead of one headless CLI process per turn: Antigravity over the Agent Client Protocol (`agy acp`), Codex over the official Codex app-server, and any other ACP agent. Claude Code keeps the v0.2 headless CLI by default; `claude-agent-acp` is optional.
+- One agent process per managed session, reused across turns, closed after 10 idle minutes and resumed with the native session ID afterwards.
+- Structured progress: tool calls, plans, context-window usage and cost are recorded on the job and in the event stream; job activity shows thinking, tool use, output or awaiting permission.
+- Validated live on Windows: AGY 1.5.21 over ACP and Codex 0.155.1 over app-server, read-only spawn and resume in the same native session.
+
+### Models
+- Informal model names for every registered agent ("opus", "gemini 4 neon", "codex 6 luna high"), matched against the model and thought-level list the agent itself reports. Version numbers must match.
+- Unknown, ambiguous or unset models return `status: needs_input` with candidates; nothing starts and no quota is used. `spawn_many` asks once for every unresolved item before starting any worker.
+- Default model and thought level are chosen when an agent is registered (tray or `agentmux agents register`) and can be changed later; optional per-role thought levels (for example reviewer = high).
+
+### Parent-approved permissions
+- A worker's permission request (ACP `session/request_permission`, Codex approval requests) goes to its parent agent or host mailbox as a `permission_request` message; idle managed parents are woken.
+- New MCP tools `permission_list` and `permission_respond`; `wait` returns early with pending permissions.
+- The access ceiling decides first: read-only workers cannot write, `full` workers are approved; a parent cannot approve beyond its own access; `allow_always` is offered only to parents with full access; unanswered requests are rejected after 10 minutes.
+
+### Dispatch-and-continue
+- Claude Code hosts can receive job receipts and permission requests as channel events (`notifications/claude/channel`) and continue the conversation without waiting. Opt in with `agentmux setup --claude-channel` and start Claude Code with `--dangerously-load-development-channels server:agentmux` (research preview). Spawn results report `continuation: "push" | "wait"`.
+
+### Registry and tray
+- Agent registry `~/.agentmux/agents.json`: register, enable, disable or remove agents and set defaults. Without a registry AgentMux keeps v0.2 behaviour.
+- Windows tray app (`agentmux tray install`) to register and unregister agents, change default models and see usage and running sessions.
+
+## 0.2.0
+
+- Final Windows local validation of Codex/AGY bidirectional and same-provider native MCP round trips (baseline 1ff7c54); Claude login detection only, authenticated live coverage pending.
+- Prefer one direct MCP setup path with personal skills for all three providers, AGY read-only profile, safe plugin fallback and scoped Codex forwarding. Pin plugin/runtime versions; preserve existing configuration and approvals where supported.
+- Add persistent per-provider worker model defaults and optional Codex native model catalog; no hard-coded model substitution.
+- Keep all ordinary use inside native harnesses: MCP activity/progress snapshots, automatic durable terminal-result receipts, optional named independent MCP host mailboxes and bounded inbox waiting. Remove standalone watch/status/session/model-management CLI commands. Hide Windows Git subprocesses.
+- Use short observable waits without a progress token, distinguish Codex diagnostics from tool completions, accept AGY as a spawn provider alias, and carry configured provider paths into Codex MCP startup.
+- Prevent the AGY updater console in AgentMux-launched Windows processes and record external mailbox disconnection when the host closes MCP stdin.
+
+- Keep MCP, native CLIs, the detached local broker and JSON state; add no runtime dependencies.
+- Persist per-session FIFO turns before dispatch; support busy-session follow-ups, explicit message acknowledgement, atomic delegation links and conservative unknown-execution recovery.
+- Bound execution time, pending turns and nesting; inherit access/workspace ceilings; reject circular blocking waits.
+- Transport prompts over stdin, preserve UTF-8 across chunks, and request process-tree cancellation across platforms.
+- Simplify ordinary orchestration: spawn or spawn_many, then wait; teams are automatic for independent batches.
+- Add deterministic runtime regressions and an opt-in live cross-provider MCP round-trip harness. Live provider validation is a release gate, not asserted by fake-CLI CI.
+- Discover installed CLIs and absolute paths; cache zero-inference auth/capability probes in the actual execution owner and distinguish unknown information.
+- Normalize provider failure codes, apply scoped cooldowns, preserve partial checkpoints and stop dependent queued work on failure.
+- Add explicit retry/resume/handoff with linked job IDs and workspace/access retention. Permit opt-in pre-launch fallback only to explicitly allowed, confirmed subscription candidates without known API overrides.
+- Add on-demand native Codex quota RPC, Claude stream/statusline observations and guarded AGY /usage reports. Label unavailable/stale usage; never read provider OAuth credentials.
+- Keep installation, optional native statusline usage capture, broker-aware doctor, and idle-only broker stop as maintenance interfaces. Reconcile interrupted execution on broker startup.
+- Broker protocol 5 requires closing old sessions and allowing the previous broker to exit before upgrading.
+
 ## 0.1.4
 
 ### Antigravity read-only execution

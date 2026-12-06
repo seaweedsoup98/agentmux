@@ -1,6 +1,6 @@
 {
   "name": "@jiho.ko/agentmux",
-  "version": "0.1.4",
+  "version": "0.3.0",
   "description": "Use any coding agent as a subagent of another — across Codex, Claude Code, Gemini, and more.",
   "type": "module",
   "bin": {
@@ -9,6 +9,11 @@
   "files": [
     "dist",
     "plugins",
+    "tray/win-x64/agentmux-tray.exe",
+    "tray/win-x64/agentmux-tray.exe.config",
+    "tray/windows/*.cs",
+    "tray/windows/*.csproj",
+    "tray/windows/app.manifest",
     ".agents",
     ".claude-plugin",
     "README.md",
@@ -21,6 +26,7 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc -p tsconfig.json",
+    "build:tray": "dotnet build tray/windows/AgentMuxTray.csproj -c Release -o tray/win-x64 -nologo",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node test/run.mjs",
     "check": "npm run typecheck && npm test && npm run build",
@@ -28,6 +34,7 @@
     "prepublishOnly": "npm run check",
     "e2e:real": "tsx src/e2e-real.ts",
     "e2e:real:matrix": "tsx src/e2e-real.ts --matrix",
+    "e2e:real:mcp": "tsx src/e2e-real.ts --mcp",
     "release:check": "node scripts/release-check.mjs",
     "version": "node scripts/sync-version.mjs"
   },

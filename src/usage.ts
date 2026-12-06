@@ -1,0 +1,175 @@
+import spawn from 'cross-spawn';
+import { createInterface } from 'node:readline';
+import { homedir } from 'node:os';
+import { runCommand } from './command.js';
+import { jsonObject, object, redactDiagnostic } from './compatibility.js';
+import { terminateTree } from './process.js';
+import type { UsageSnapshot, UsageWindow } from './types.js';
+
+type Obj = Record<string,unknown>;
+export interface UsageProbe { snapshot?: UsageSnapshot; note?: string }
+
+function resetTime(value: unknown): string | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 8.64e12) return undefined;
+  return new Date(value*1000).toISOString();
+}
+function percent(value:unknown): number|undefined {
+  return typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100 ? value:undefined;
+}
+function safeLabel(value: unknown, fallback:string):string {
+  return typeof value==='string' ? redactDiagnostic(value,96):fallback;
+}
+
+export function parseCodexRateLimits(result: unknown, observedAt=new Date().toISOString()): UsageSnapshot|undefined {
+  const r=object(result);
+  if(!r) return undefined;
+  const multi=object(r.rateLimitsByLimitId);
+  const single=object(r.rateLimits);
+  const buckets=multi&&Object.keys(multi).length ? Object.entries(multi):single?[[String(single.limitId??'codex'),single]]:[];
+  const windows:UsageWindow[]=[];
+  for(const [key,raw] of buckets){
+    const b=object(raw);if(!b)continue;
+    for(const name of ['primary','secondary']){
+      const w=object(b[name]);if(!w)continue;
+      const usedPercent=percent(w.usedPercent),resetsAt=resetTime(w.resetsAt);
+      const durationMinutes=typeof w.windowDurationMins==='number'&&Number.isFinite(w.windowDurationMins)&&w.windowDurationMins>0?w.windowDurationMins:undefined;
+      if(usedPercent===undefined&&!resetsAt)continue;
+      windows.push({pool:safeLabel(b.limitId,String(key)),window:name,usedPercent,resetsAt,durationMinutes,observedAt,
+        ...(typeof b.rateLimitReachedType==='string'?{status:safeLabel(b.rateLimitReachedType,'unknown')}:{}),
+      });
+    }
+  }
+  if(!windows.length)return undefined;
+  return {provider:'codex',source:'codex-app-server',observedAt,windows:windows.slice(0,16)};
+}
+
+/** Official stdio RPCs only. No thread/turn/login/reset request is issued.
+ * Account identity and credentials are never returned or persisted. */
+async function readCodexMetadata(
+  executable:string,kind:'usage'|'models',timeoutMs:number,cwd:string,
+):Promise<{result?:Obj;note?:string}>{
+  return new Promise(resolve=>{
+    const child=spawn(executable,['app-server'],{
+      cwd,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',
+    });
+    let settled=false,stage=0,chars=0;
+    const reader=child.stdout?createInterface({input:child.stdout,crlfDelay:Infinity}):undefined;
+    const finish=(result:{result?:Obj;note?:string})=>{
+      if(settled)return;settled=true;clearTimeout(timer);
+      reader?.close();child.stdin?.end();terminateTree(child);
+      child.stdout?.destroy();child.stderr?.destroy();child.unref();resolve(result);
+    };
+    const send=(message:Obj)=>{if(!settled)child.stdin?.write(JSON.stringify(message)+'\n');};
+    const timer=setTimeout(()=>finish({note:'Codex App Server metadata probe timed out'}),timeoutMs);
+    child.stderr?.resume();
+    child.stdin?.on('error',()=>finish({note:'Codex App Server input closed'}));
+    child.once('error',()=>finish({note:'Codex App Server could not be started'}));
+    child.once('close',()=>finish({note:'Codex App Server exited before returning metadata'}));
+    const data:unknown[]=[];
+    const cursors=new Set<string>();
+    reader?.on('line',line=>{
+      chars+=line.length;
+      if(chars>512*1024){finish({note:'Codex App Server probe output exceeded limit'});return;}
+      const event=jsonObject(line);if(!event||event.id!==stage)return;
+      if(event.error){finish({note:'Codex App Server rejected the metadata request'});return;}
+      const result=object(event.result);
+      if(stage===0){
+        stage=1;send({method:'initialized',params:{}});
+        if(kind==='usage')send({method:'account/read',id:1,params:{refreshToken:false}});
+        else send({method:'model/list',id:1,params:{limit:100,includeHidden:false}});
+      }else if(kind==='usage'&&stage===1){
+        const account=object(result?.account);
+        if(!account||!['chatgpt','chatgptAuthTokens'].includes(String(account.type))){
+          finish({note:'Current native Codex account did not confirm ChatGPT-backed authentication'});return;
+        }
+        stage=2;send({method:'account/rateLimits/read',id:2});
+      }else if(kind==='models'){
+        if(!Array.isArray(result?.data)){finish({note:'Codex returned an unrecognized model list'});return;}
+        data.push(...result.data);
+        const cursor=result.nextCursor;
+        if(typeof cursor==='string'&&cursor&&!cursors.has(cursor)&&cursors.size<4){
+          cursors.add(cursor);stage++;send({method:'model/list',id:stage,params:{limit:100,includeHidden:false,cursor}});
+        }else{
+          finish({result:{data},...(cursor?{note:'Catalog pagination was bounded'}:{})});
+        }
+      }else finish({result});
+    });
+    if(!reader||!child.stdin){finish({note:'Codex App Server stdio unavailable'});return;}
+    send({method:'initialize',id:0,params:{clientInfo:{name:'agentmux',title:'AgentMux',version:'0.2.0'}}});
+  });
+}
+
+export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=homedir()):Promise<UsageProbe>{
+  const response=await readCodexMetadata(executable,'usage',timeoutMs,cwd);
+  const snapshot=parseCodexRateLimits(response.result);
+  return snapshot?{snapshot}:{note:response.note??'Codex returned no recognized rate-limit windows'};
+}
+
+export interface CodexCatalogModel {
+  id:string;displayName:string;isDefault?:boolean;
+  /** Reasoning efforts advertised by model/list (supportedReasoningEfforts), when present. */
+  reasoningEfforts?:string[];
+  defaultReasoningEffort?:string;
+}
+const EFFORT=/^[a-z][a-z0-9_-]{0,31}$/;
+function reasoningEfforts(value:unknown):string[]{
+  if(!Array.isArray(value))return [];
+  const out:string[]=[];
+  for(const raw of value){
+    const effort=typeof raw==='string'?raw:typeof object(raw)?.reasoningEffort==='string'?String(object(raw)!.reasoningEffort):undefined;
+    if(effort&&EFFORT.test(effort)&&!out.includes(effort))out.push(effort);
+  }
+  return out.slice(0,16);
+}
+export function parseCodexModels(result:unknown):CodexCatalogModel[]{
+  const data=object(result)?.data;
+  if(!Array.isArray(data))return [];
+  const models=new Map<string,CodexCatalogModel>();
+  for(const raw of data){
+    const m=object(raw);
+    if(!m||m.hidden===true)continue;
+    const id=typeof m.model==='string'?m.model:typeof m.id==='string'?m.id:undefined;
+    if(!id||!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(id))continue;
+    const efforts=reasoningEfforts(m.supportedReasoningEfforts);
+    const defaultEffort=typeof m.defaultReasoningEffort==='string'&&EFFORT.test(m.defaultReasoningEffort)?m.defaultReasoningEffort:undefined;
+    models.set(id,{id,displayName:safeLabel(m.displayName,id),...(m.isDefault===true?{isDefault:true}:{}),
+      ...(efforts.length?{reasoningEfforts:efforts}:{}),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
+  }
+  return [...models.values()];
+}
+export async function readCodexModels(executable:string,timeoutMs=8000,cwd=homedir()):Promise<{models:CodexCatalogModel[];note?:string}>{
+  const r=await readCodexMetadata(executable,'models',timeoutMs,cwd);
+  const models=parseCodexModels(r.result);
+  return {models,note:r.note??(!models.length?'Native catalog unavailable':undefined)};
+}
+
+/** /usage is a CLI-handled command, not an agent turn. Require the explicit
+ * slash-command switch so a user setting cannot send /usage to the model.
+ * The text report has no stable JSON schema, so do not infer quota fractions. */
+export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir()):Promise<UsageProbe>{
+  const help=await runCommand(executable,['--help'],{cwd,timeoutMs:3000,maxOutput:64*1024});
+  if(help.exitCode!==0||!(/--disable-slash-commands\b/.test(help.stdout+'\n'+help.stderr))){
+    return {note:'AGY /usage probe skipped: explicit slash-command handling could not be verified; use native /usage'};
+  }
+  const r=await runCommand(executable,['-p','/usage','--disable-slash-commands=false','--output-format','text'],{cwd,timeoutMs,maxOutput:16384});
+  if(r.exitCode!==0||r.timedOut||r.error||!/\b(?:quota|usage|reset|remaining)\b/i.test(r.stdout)){
+    return {note:'AGY did not return a recognized native quota report; use native /usage'};
+  }
+  // Do not store email addresses or known credential patterns in the report.
+  const report=redactDiagnostic(r.stdout,8192).replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,'[account]');
+  return {snapshot:{provider:'antigravity',source:'agy-report',observedAt:new Date().toISOString(),windows:[],report}};
+}
+
+/** Optional official statusline feed; callers supply only the native JSON. */
+export function parseClaudeStatusline(input:unknown,observedAt=new Date().toISOString()):UsageSnapshot|undefined{
+  const limits=object(object(input)?.rate_limits);
+  if(!limits)return undefined;
+  const windows:UsageWindow[]=[];
+  for(const name of ['five_hour','seven_day','spend_limit']){
+    const w=object(limits[name]);if(!w)continue;
+    const usedPercent=percent(w.used_percentage),resetsAt=resetTime(w.resets_at);
+    if(usedPercent===undefined&&!resetsAt)continue;
+    windows.push({pool:name==='spend_limit'?'gateway-spend':'claude',window:name,usedPercent,resetsAt,observedAt});
+  }
+  return windows.length?{provider:'claude',source:'claude-statusline',observedAt,windows}:undefined;
+}

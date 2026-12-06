@@ -16,7 +16,7 @@ async function waitForJob(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const job = await manager.result(jobId);
-    if (job.status !== 'running') return job;
+    if (job.status !== 'running' && job.status !== 'queued') return job;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error('Timed out waiting for job ' + jobId);

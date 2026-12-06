@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@jiho.ko/agentmux@latest"
+        "@jiho.ko/agentmux@0.3.0"
       ]
     }
   }

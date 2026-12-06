@@ -1,4 +1,6 @@
 import spawn from 'cross-spawn';
+import { terminateTree } from './process.js';
+import { nativeProcessEnvironment } from './provider-env.js';
 
 export interface CommandResult {
   command: string;
@@ -26,8 +28,9 @@ export async function runCommand(
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: options.env ?? process.env,
+      env: nativeProcessEnvironment(command, options.env),
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, detached: process.platform !== 'win32',
     });
 
     let stdout = '';
@@ -36,8 +39,7 @@ export async function runCommand(
     let spawnError: string | undefined;
     let timedOut = false;
 
-    const collect = (target: 'stdout' | 'stderr', chunk: Buffer): void => {
-      const value = chunk.toString('utf8');
+    const collect = (target: 'stdout' | 'stderr', value: string): void => {
       if (target === 'stdout' && stdout.length < maxOutput) {
         stdout += value.slice(0, maxOutput - stdout.length);
       }
@@ -46,12 +48,14 @@ export async function runCommand(
       }
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => collect('stdout', chunk));
-    child.stderr?.on('data', (chunk: Buffer) => collect('stderr', chunk));
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => collect('stdout', chunk));
+    child.stderr?.on('data', (chunk: string) => collect('stderr', chunk));
     child.once('error', (error) => {
       spawnError = error.message;
     });
-    child.once('close', (exitCode) => {
+    const finish = (exitCode: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -64,11 +68,16 @@ export async function runCommand(
         error: spawnError,
         timedOut,
       });
-    });
+    };
+    child.once('close', finish);
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill();
+      terminateTree(child);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      finish(null);
     }, timeoutMs);
     timer.unref();
   });

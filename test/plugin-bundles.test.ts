@@ -27,6 +27,7 @@ test('native plugin marketplaces point at bundled agentmux plugins', async () =>
 });
 
 test('all native plugin bundles launch the published agentmux package', async () => {
+  const packageVersion=(await json('package.json')).version;
   const paths = [
     join('plugins', 'codex', 'mcp.json'),
     join('plugins', 'codex', '.mcp.json'),
@@ -41,7 +42,7 @@ test('all native plugin bundles launch the published agentmux package', async ()
       { command: string; args: string[]; type?: string }
     >;
     assert.equal(servers.agentmux?.command, 'npx');
-    assert.deepEqual(servers.agentmux?.args, ['-y', '@jiho.ko/agentmux@latest']);
+    assert.deepEqual(servers.agentmux?.args, ['-y', '@jiho.ko/agentmux@'+packageVersion]);
     if (path.endsWith(join('codex', 'mcp.json'))) {
       assert.equal(servers.agentmux?.type, 'stdio');
       assert.equal(
