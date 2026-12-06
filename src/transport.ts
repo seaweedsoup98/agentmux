@@ -18,6 +18,9 @@ export interface PermissionOption { optionId: string; name: string; kind: string
 export interface PermissionRequest {
   toolCall: { toolCallId: string; title?: string; kind?: string; locations?: { path: string }[]; rawInput?: unknown };
   options: PermissionOption[];
+  /** Access the approval effectively grants when it exceeds what the tool kind implies
+   * (for example a Codex sandbox escalation). Defaults to requiredAccess(toolCall.kind). */
+  requires?: 'read-only' | 'workspace-write' | 'full';
 }
 export type PermissionDecision = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 

@@ -239,7 +239,7 @@ export class AcpSessionPool implements TurnTransport {
   }
 
   private async ensureSession(entry: Entry, request: AcpTurnRequest, active: ActiveTurn): Promise<void> {
-    if (entry.sessionId && (!request.nativeSessionId || request.nativeSessionId === entry.sessionId)) return;
+    if (entry.sessionId && request.nativeSessionId === entry.sessionId) return;
     const caps = entry.init?.agentCapabilities ?? {};
     const cwd = request.launch.cwd;
     const timeout = this.options.sessionTimeoutMs;

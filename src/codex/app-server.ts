@@ -287,7 +287,7 @@ export class CodexAppServerPool implements TurnTransport {
   }
 
   private async ensureThread(entry: Entry, request: AcpTurnRequest): Promise<void> {
-    if (entry.threadId && (!request.nativeSessionId || request.nativeSessionId === entry.threadId)) return;
+    if (entry.threadId && request.nativeSessionId === entry.threadId) return;
     if (request.model) this.checkModel(entry, request.model);
     const common = {
       cwd: request.launch.cwd,
@@ -477,6 +477,8 @@ export class CodexAppServerPool implements TurnTransport {
         rawInput: compactObject({ command, cwd: params?.cwd, reason: params?.reason, kind: params?.kind, networkApprovalContext: params?.networkApprovalContext }),
       },
       options: STANDARD_OPTIONS,
+      // Under approvalPolicy on-request an approved command runs outside the sandbox.
+      requires: 'full',
     };
     const answer = await this.ask(entry, params, request);
     return { decision: answer.optionId ?? (answer.turnAborted ? 'cancel' : 'decline') };
@@ -493,6 +495,8 @@ export class CodexAppServerPool implements TurnTransport {
         rawInput: compactObject({ reason: params?.reason, grantRoot: params?.grantRoot }),
       },
       options: STANDARD_OPTIONS,
+      // A grant root allows writes outside the workspace for the rest of the session.
+      ...(params?.grantRoot ? { requires: 'full' as const } : {}),
     };
     const answer = await this.ask(entry, params, request);
     return { decision: answer.optionId ?? (answer.turnAborted ? 'cancel' : 'decline') };
@@ -509,6 +513,7 @@ export class CodexAppServerPool implements TurnTransport {
         rawInput: compactObject({ permissions: requested, cwd: params?.cwd, reason: params?.reason }),
       },
       options: PERMISSION_OPTIONS,
+      requires: 'full',
     };
     const answer = await this.ask(entry, params, request);
     if (answer.optionId !== 'grant_turn' && answer.optionId !== 'grant_session') return { permissions: {}, scope: 'turn' };
@@ -533,6 +538,7 @@ export class CodexAppServerPool implements TurnTransport {
         rawInput: compactObject({ command: params?.command, cwd: params?.cwd, reason: params?.reason }),
       },
       options: STANDARD_OPTIONS,
+      ...(kind === 'exec' || params?.grantRoot ? { requires: 'full' as const } : {}),
     };
     const answer = active ? await this.ask(entry, shaped, request) : { turnAborted: true };
     if (answer.optionId === 'accept') return { decision: 'approved' };

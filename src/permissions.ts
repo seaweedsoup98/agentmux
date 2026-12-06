@@ -17,6 +17,11 @@ export function requiredAccess(kind: string | undefined): AccessMode {
   return ['read', 'search', 'think', 'fetch', 'switch_mode'].includes(kind) ? 'read-only' : 'workspace-write';
 }
 
+/** Access an approval grants: an explicit escalation, otherwise what the tool kind implies. */
+export function accessFor(request: { requires?: AccessMode; toolCall: { kind?: string } }): AccessMode {
+  return request.requires ?? requiredAccess(request.toolCall.kind);
+}
+
 function pick(request: PermissionRequest, kinds: string[]): PermissionDecision {
   for (const kind of kinds) {
     const option = request.options.find((o) => o.kind === kind);
@@ -31,7 +36,7 @@ export type PolicyOutcome = { decision: PermissionDecision; reason: string } | u
 
 /** Decide without the parent when the access ceiling already settles it. */
 export function ceilingPolicy(access: AccessMode, request: PermissionRequest): PolicyOutcome {
-  if (RANK[requiredAccess(request.toolCall.kind)] > RANK[access]) {
+  if (RANK[accessFor(request)] > RANK[access]) {
     return { decision: rejectDecision(request), reason: 'exceeds ' + access + ' access ceiling' };
   }
   if (access === 'full') return { decision: allowOnceDecision(request), reason: 'full access' };
@@ -68,10 +73,13 @@ export function createPermission(
       ...(input.request.toolCall.locations?.length ? { paths: input.request.toolCall.locations.slice(0, 5).map((l) => l.path) } : {}),
       ...(summarizeInput(input.request.toolCall.rawInput) ? { input: summarizeInput(input.request.toolCall.rawInput) } : {}),
     },
+    ...(input.request.requires ? { requiredAccess: input.request.requires } : {}),
     options, status: 'pending', createdAt,
     expiresAt: new Date(now + PERMISSION_TIMEOUT_MS).toISOString(),
   };
   const permissions = state.permissions ??= {};
+  // Settle requests left pending by a runtime that crashed or restarted.
+  for (const stale of Object.values(permissions)) if (stale.status === 'pending') settlePermission(state, stale.id, now);
   permissions[permission.id] = permission;
   prunePermissions(state, now);
   job.pendingPermissionId = permission.id;
@@ -146,12 +154,15 @@ export function respondPermission(
   const permission = state.permissions?.[id];
   if (!permission) throw new Error('Unknown permission request: ' + id);
   if (!responder.unrestricted && responder.id !== permission.recipientId) throw new Error('Only the requesting worker\'s parent may answer ' + id);
-  if (permission.status !== 'pending') throw new Error('Permission request ' + id + ' is already ' + permission.status);
+  // Expire or cancel first, so an answer is never reported as accepted when nobody is waiting for it.
+  if (permission.status === 'pending') settlePermission(state, id);
+  if (permission.status !== 'pending') throw new Error('Permission request ' + id + ' is already ' + permission.status + (permission.reason ? ' (' + permission.reason + ')' : ''));
   const option = permission.options.find((o) => o.optionId === optionId);
   if (!option) throw new Error('Unknown option ' + optionId + '; choose one of ' + permission.options.map((o) => o.optionId).join(', '));
   const allow = option.kind.startsWith('allow');
-  if (allow && responder.access && RANK[requiredAccess(permission.toolCall.kind)] > RANK[responder.access]) {
-    throw new Error('Your ' + responder.access + ' access cannot approve a ' + (permission.toolCall.kind ?? 'write') + ' action');
+  const needed = permission.requiredAccess ?? requiredAccess(permission.toolCall.kind);
+  if (allow && responder.access && RANK[needed] > RANK[responder.access]) {
+    throw new Error('Your ' + responder.access + ' access cannot approve a ' + needed + ' action (' + (permission.toolCall.kind ?? 'tool') + ')');
   }
   permission.status = allow ? 'approved' : 'rejected';
   permission.optionId = optionId;

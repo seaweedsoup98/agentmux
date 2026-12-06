@@ -20,6 +20,7 @@ const POLL_MS = 1500;
 export class HostPush {
   private timer?: ReturnType<typeof setInterval>;
   private readonly pushed = new Set<string>();
+  private pushedOrder: string[] = [];
   private readonly since = new Date().toISOString();
   private polling = false;
 
@@ -27,7 +28,11 @@ export class HostPush {
 
   /** Push is used only for a Claude Code client whose user opted in to the channel. */
   get active(): boolean {
-    if (this.env.AGENTMUX_CLAUDE_CHANNEL !== '1' || this.env.AGENTMUX_AGENT_ID) return false;
+    if (this.env.AGENTMUX_AGENT_ID) return false;
+    // A client that advertises the channel capability is trusted; otherwise only an explicit opt-in.
+    const caps = this.server.server.getClientCapabilities() as { experimental?: Record<string, unknown> } | undefined;
+    if (caps?.experimental?.[CHANNEL_CAPABILITY]) return true;
+    if (this.env.AGENTMUX_CLAUDE_CHANNEL !== '1') return false;
     const client = this.server.server.getClientVersion()?.name ?? '';
     return /claude/i.test(client);
   }
@@ -53,6 +58,8 @@ export class HostPush {
         if (this.pushed.has(message.id) || message.createdAt < this.since) continue;
         if (message.kind !== 'job_result' && message.kind !== 'permission_request') continue;
         this.pushed.add(message.id);
+        this.pushedOrder.push(message.id);
+        if (this.pushedOrder.length > 2000) for (const id of this.pushedOrder.splice(0, 1000)) this.pushed.delete(id);
         await this.server.server.notification({
           method: 'notifications/claude/channel',
           params: { content: render(message), meta: meta(message) },

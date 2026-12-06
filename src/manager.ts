@@ -99,6 +99,7 @@ type SpawnManyResult =
 
 export class AgentManager {
   private mcpConnection=false;
+  private readonly surfacedPermissions=new Set<string>();
   private readonly connectionId='h_'+randomUUID().replaceAll('-','');
   private hostSessionId=this.connectionId;
   private registering=false;
@@ -516,6 +517,10 @@ export class AgentManager {
   /** Keep the logical worker/worktree; create a new audited job. Only
    * handoff replaces its native conversation. Original jobs stay terminal. */
   async recover(options: RecoverOptions): Promise<{agent:AgentSession;job:AgentJob}> {
+    // A handoff resolves the new provider's model and transport like spawn does.
+    const handoff = options.mode==='handoff' && options.provider
+      ? await this.selection({ provider: options.provider, model: options.model } as SpawnOptions)
+      : undefined;
     const created = await this.store.transaction(async state => {
       const old=state.jobs[options.jobId];
       if (!old) throw new Error('Unknown job: '+options.jobId);
@@ -580,8 +585,9 @@ export class AgentManager {
         agent.provider=options.provider!;
         agent.nativeSessionId=undefined;
         agent.executionProfile=undefined;
-        agent.model=options.model;
-        agent.effort=undefined;
+        agent.model=handoff?.model;
+        agent.effort=handoff?.effort;
+        agent.transport=handoff?.transport;
       }
       const job=this.newJob(state,agent.id,now,prompt,firstRun);
       job.provider=agent.provider;job.recoveryOf=old.id;job.refreshAuth=options.refreshAuth??true;
@@ -1171,8 +1177,15 @@ export class AgentManager {
         }
         if(terminal)return {jobs,timedOut:false,progress};
         // A worker blocked on its parent's decision must not leave the parent waiting blindly.
-        const asking=Object.values(state.permissions??{}).filter(p=>p.status==='pending'&&ids.includes(p.jobId));
-        if(asking.length)return {jobs,timedOut:false,progress,permissions:asking.map(p=>structuredClone(p))};
+        // Only requests this caller must answer, and each one only once, so a caller that
+        // chooses not to answer is not returned to in a tight loop.
+        const me=this.callerAgentId??(this.mcpConnection?this.hostSessionId:undefined);
+        const asking=Object.values(state.permissions??{}).filter(p=>p.status==='pending'&&ids.includes(p.jobId)&&
+          (me===undefined||p.recipientId===me)&&!this.surfacedPermissions.has(p.id));
+        if(asking.length){
+          for(const p of asking)this.surfacedPermissions.add(p.id);
+          return {jobs,timedOut:false,progress,permissions:asking.map(p=>structuredClone(p))};
+        }
         const remaining=deadline-Date.now();
         if(remaining<=0)return {jobs,timedOut:true,progress};
         await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
@@ -1188,21 +1201,33 @@ export class AgentManager {
     }
   }
 
+  /** Whether this caller may answer a request: its own requests; for an external host also requests
+   * whose control tower is gone; for the local CLI operator (no MCP connection) any request. */
+  private mayAnswer(state: AgentmuxState, permission: PendingPermission): boolean {
+    if (this.callerAgentId) return permission.recipientId === this.callerAgentId;
+    if (!this.mcpConnection) return true;
+    if (permission.recipientId === this.hostSessionId) return true;
+    if (state.agents[permission.recipientId]) return false;
+    const host = state.hostSessions?.[permission.recipientId];
+    return !host || Boolean(host.disconnectedAt);
+  }
+
   /** Pending worker permission requests this caller may answer. */
   async permissionList(includeResolved = false): Promise<PendingPermission[]> {
     const state = await this.store.load();
-    const caller = this.caller(state);
-    const me = this.mcpConnection || this.callerAgentId ? this.actor(state) : undefined;
     return Object.values(state.permissions ?? {})
-      .filter((p) => includeResolved || p.status === 'pending')
-      .filter((p) => caller ? p.recipientId === caller.id : true)
-      .map((p) => ({ ...structuredClone(p), ...(me && p.recipientId === me ? { mine: true } : {}) }));
+      .filter((p) => includeResolved || (p.status === 'pending' && Date.parse(p.expiresAt) > Date.now() &&
+        Boolean(state.jobs[p.jobId] && isPendingJob(state.jobs[p.jobId]))))
+      .filter((p) => this.mayAnswer(state, p))
+      .map((p) => ({ ...structuredClone(p), ...(p.recipientId === (this.callerAgentId ?? this.hostSessionId) ? { mine: true } : {}) }));
   }
 
   /** Answer a worker's permission request (the parent agent or an external control tower). */
   async permissionRespond(requestId: string, optionId: string): Promise<PendingPermission> {
     return this.store.transaction((state) => {
       const caller = this.caller(state);
+      const permission = state.permissions?.[requestId];
+      if (permission && !this.mayAnswer(state, permission)) throw new Error('Only the parent of the requesting worker may answer ' + requestId);
       return respondPermission(state, requestId, optionId, {
         id: caller?.id ?? (this.mcpConnection ? this.actor(state) : undefined),
         access: caller?.access,

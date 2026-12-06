@@ -123,20 +123,23 @@ test('reuses one agent process and session across turns', TEST_TIMEOUT, async (t
   const h = await harness(t);
   const first = await h.pool.runTurn(h.turn({ prompt: 'one' }));
   assert.equal(h.pool.activeCount(), 0);
-  const second = await h.pool.runTurn(h.turn({ prompt: 'two' }));
+  const second = await h.pool.runTurn(h.turn({ prompt: 'two', nativeSessionId: first.nativeSessionId }));
   assert.equal(second.error, undefined, second.error);
   assert.equal(pidOf(second.response), pidOf(first.response));
   assert.equal(second.nativeSessionId, first.nativeSessionId);
   assert.match(second.response ?? '', /turn=2 .*echo=two$/);
-  // Passing the known session ID explicitly reuses it as well.
   const third = await h.pool.runTurn(h.turn({ prompt: 'three', nativeSessionId: first.nativeSessionId }));
   assert.equal(pidOf(third.response), pidOf(first.response));
   assert.match(third.response ?? '', /turn=3 /);
+  // No requested session (a first run or handoff) always starts a new one in the same process.
+  const fresh = await h.pool.runTurn(h.turn({ prompt: 'four' }));
+  assert.equal(pidOf(fresh.response), pidOf(first.response));
+  assert.notEqual(fresh.nativeSessionId, first.nativeSessionId);
   assert.equal((await h.calls('initialize')).length, 1);
-  assert.equal((await h.calls('session/new')).length, 1);
+  assert.equal((await h.calls('session/new')).length, 2);
   assert.equal((await h.calls('session/load')).length, 0);
-  // The access mode was selected once and is not re-sent while unchanged.
-  assert.equal((await h.calls('session/set_config_option')).length, 1);
+  // The access mode is selected once per session and not re-sent while unchanged.
+  assert.equal((await h.calls('session/set_config_option')).length, 2);
 });
 
 test('ignores stdout noise, other sessions and keeps thoughts out of the response', TEST_TIMEOUT, async (t) => {
@@ -285,7 +288,7 @@ test('applies mode for access, model and thought level through set_config_option
   assert.deepEqual(sets, [['mode', 'plan'], ['model', 'claude-opus-5-5'], ['thought_level', 'xhigh']]);
 
   // A later turn only sends what changed.
-  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', model: 'claude-opus-5-5', thoughtLevel: 'low' }));
+  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', model: 'claude-opus-5-5', thoughtLevel: 'low', nativeSessionId: result.nativeSessionId }));
   assert.equal(full.response, 'model=claude-opus-5-5 thought=low mode=auto');
   const later = (await h.calls('session/set_config_option')).slice(3).map((c) => [c.params.configId, c.params.value]);
   assert.deepEqual(later, [['mode', 'auto'], ['thought_level', 'low']]);
@@ -297,7 +300,7 @@ test('codex-acp: workspace-write mode and a warning for the missing thought leve
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'model=gpt-6-luna thought=undefined mode=workspace-write');
   assert.deepEqual(result.configWarnings, ['Agent exposes no thought level option; high was not applied']);
-  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full' }));
+  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', nativeSessionId: result.nativeSessionId }));
   assert.equal(full.response, 'model=gpt-6-luna thought=undefined mode=agent-full-access');
   // collaboration_mode is never touched.
   assert.ok((await h.calls('session/set_config_option')).every((c) => c.params.configId !== 'collaboration_mode'));
@@ -488,7 +491,7 @@ test('an agent that ignores cancel is killed after the grace period', TEST_TIMEO
 test('an agent crash mid-turn is reported as exited and the next turn restarts it', TEST_TIMEOUT, async (t) => {
   const h = await harness(t);
   const first = await h.pool.runTurn(h.turn());
-  const crashed = await h.pool.runTurn(h.turn({ prompt: 'CRASH' }));
+  const crashed = await h.pool.runTurn(h.turn({ prompt: 'CRASH', nativeSessionId: first.nativeSessionId }));
   assert.equal(crashed.errorKind, 'exited');
   assert.match(crashed.error ?? '', /ACP agent exited \(code 3\): fatal: simulated crash/);
   assert.match(crashed.stderr, /simulated crash/);

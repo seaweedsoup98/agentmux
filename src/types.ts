@@ -188,6 +188,8 @@ export interface PendingPermission {
   /** Mailbox that must answer: parent agent ID or external host session ID. */
   recipientId: string;
   toolCall: { title?: string; kind?: string; paths?: string[]; input?: string };
+  /** Access an approval effectively grants (set for sandbox escalations); defaults to what toolCall.kind implies. */
+  requiredAccess?: AccessMode;
   options: { optionId: string; name: string; kind: string }[];
   status: PermissionStatus;
   createdAt: string;

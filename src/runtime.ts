@@ -415,7 +415,7 @@ export class JobRuntime {
     const kind = selected.transport as 'acp' | 'app-server';
     const transport = this.transports[kind];
     if (!transport) {
-      await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','runtime','Native transport unavailable in this execution owner: '+kind),prompt,checkpoint);
+      await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','runtime','Native transport unavailable in this execution owner: '+kind),prompt,{...checkpoint,launchAttempted:false});
       return;
     }
     const registry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
@@ -433,7 +433,7 @@ export class JobRuntime {
     if (!command) {
       const hint = ACP_PACKAGES[selected.provider].install;
       await this.recordFailure(agentId,jobId,{...makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe','ACP agent command not found for '+selected.provider),
-        ...(hint ? { action: 'Install it with: '+hint } : {})},prompt,checkpoint);
+        ...(hint ? { action: 'Install it with: '+hint } : {})},prompt,{...checkpoint,launchAttempted:false});
       return;
     }
     const env = agentEnvironment(selected);
@@ -521,6 +521,7 @@ export class JobRuntime {
     void this.scan();
     for (;;) {
       await delay(300);
+      if (this.closing) return rejectDecision(request);
       const state = await this.store.load().catch(() => undefined);
       const live = state?.permissions?.[created.id];
       const job = state?.jobs[jobId];
@@ -623,7 +624,6 @@ export class JobRuntime {
     this.closing = true;
     if (this.scanTimer) clearInterval(this.scanTimer);
     this.runner.cancelAll();
-    await Promise.all(Object.values(this.transports).map((t) => t?.closeAll().catch(() => undefined)));
     const now = new Date().toISOString();
     await this.store.transaction((state) => {
       for (const job of Object.values(state.jobs)) {
@@ -656,6 +656,9 @@ export class JobRuntime {
         agent.error = agent.nativeSessionId ? undefined : reason;
       }
     });
+    // Close native agents only after their jobs are marked, so a turn ended by the close is
+    // recorded as unknown (like the CLI path) rather than as an agent failure.
+    await Promise.all(Object.values(this.transports).map((t) => t?.closeAll().catch(() => undefined)));
   }
 }
 
