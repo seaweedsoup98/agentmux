@@ -46,7 +46,10 @@ async function install(x:Fixture,provider:'codex'|'claude'|'antigravity'){
     "  console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',id:'one'}}));",
     "  setTimeout(()=>{console.log(JSON.stringify({type:'turn.failed',error:{message:'You hit your usage limit'}}));process.exitCode=1;},450);",
     " }else{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));console.log(JSON.stringify({type:'turn.completed'}));}",
-    "}else if(provider==='claude'){console.log(JSON.stringify({type:'system',subtype:'init',session_id:id}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,session_id:id,result:'ok'}));}",
+    "}else if(provider==='claude'){",
+    " const usage=prompt.startsWith('usage')?{usage:{input_tokens:4,iterations:[{input_tokens:2,cache_read_input_tokens:1000,cache_creation_input_tokens:500,output_tokens:8}]},modelUsage:{'claude-x':{contextWindow:200000}},total_cost_usd:0.25}:{};",
+    " console.log(JSON.stringify({type:'system',subtype:'init',session_id:id}));console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,session_id:id,result:'ok',...usage}));",
+    "}",
     "else{console.log(JSON.stringify({event:'init',conversation_id:id}));console.log(JSON.stringify({event:'result',result:{conversation_id:id,status:'SUCCESS',response:'ok'}}));}",
   ].join('\n');
   await writeFakeCommand(x.bin,command,src);
@@ -191,5 +194,24 @@ test('shared defaults apply to all providers only for new sessions; explicit mod
     assert.equal((await terminal(x,agy.job.id)).status,'succeeded');
     assert.deepEqual((await calls(x)).map(c=>c.args[c.args.indexOf('--model')+1]),['codex-default','codex-default','custom-model','sonnet','gemini-3.8-flash']);
     assert.equal((await x.manager.status(first.agent.id)).agent.model,'codex-default');
+  });
+});
+
+test('Claude CLI jobs record context fill and the cumulative session cost',async()=>{
+  await fixture(async x=>{
+    await install(x,'claude');
+    const first=await x.manager.spawn({provider:'claude',cwd:x.cwd,prompt:'usage one',access:'read-only'});
+    const one=await terminal(x,first.job.id);
+    assert.equal(one.status,'succeeded',one.error);
+    assert.equal(one.contextUsage?.used,1510);
+    assert.equal(one.contextUsage?.size,200000);
+    assert.deepEqual(one.contextUsage?.cost,{amount:0.25,currency:'USD'});
+    const next=await x.manager.send(first.agent.id,'usage two');
+    const two=await terminal(x,next.id);
+    assert.equal(two.status,'succeeded',two.error);
+    assert.equal(two.nativeSessionId,one.nativeSessionId);
+    assert.deepEqual(two.contextUsage?.cost,{amount:0.5,currency:'USD'});
+    const plain=await x.manager.send(first.agent.id,'no usage');
+    assert.equal((await terminal(x,plain.id)).contextUsage,undefined);
   });
 });

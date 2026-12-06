@@ -173,12 +173,43 @@ function claudePermissionArgs(access: AccessMode): string[] {
   return ['--permission-mode', 'acceptEdits'];
 }
 
-function claudeTerminal(stdout: string): Record<string, unknown> | undefined {
-  const values = parseJsonLines(stdout);
+function claudeTerminal(values: Record<string, unknown>[]): Record<string, unknown> | undefined {
   return lastMatching(values, (value) => value.type === 'result') ??
     lastMatching(values, (value) => value.type === undefined &&
       (typeof value.result === 'string' || value.is_error === true) &&
       (typeof value.session_id === 'string' || value.is_error === true));
+}
+
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function usageField(usage: ProviderOutput['usage']): Pick<ProviderOutput, 'usage'> {
+  return usage ? { usage } : {};
+}
+
+const CONTEXT_TOKEN_FIELDS = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
+
+/** Context fill after the last model call, the model's context window, and the run's cost.
+ * `usage` and `modelUsage` on the result add up every call of the run, so the fill comes from
+ * the last iteration (or the last assistant message), not from the totals. */
+function claudeUsage(values: Record<string, unknown>[], terminal: Record<string, unknown>): ProviderOutput['usage'] {
+  const totals = objectValue(terminal.usage);
+  const iterations = Array.isArray(totals?.iterations) ? totals.iterations : [];
+  const assistant = objectValue(lastMatching(values, (value) => value.type === 'assistant' && Boolean(objectValue(objectValue(value.message)?.usage)))?.message);
+  const last = objectValue(iterations.at(-1)) ?? objectValue(assistant?.usage);
+  if (!last) return undefined;
+  const used = CONTEXT_TOKEN_FIELDS.reduce((sum, key) => sum + (typeof last[key] === 'number' ? last[key] as number : 0), 0);
+
+  const models = objectValue(terminal.modelUsage) ?? {};
+  const model = typeof assistant?.model === 'string' ? assistant.model : undefined;
+  const windows = Object.values(models).map((entry) => objectValue(entry)?.contextWindow).filter((size): size is number => typeof size === 'number' && size > 0);
+  const named = model ? objectValue(models[model])?.contextWindow : undefined;
+  const size = typeof named === 'number' && named > 0 ? named : windows.length ? Math.max(...windows) : undefined;
+  if (!(used > 0) || size === undefined) return undefined;
+  const cost = typeof terminal.total_cost_usd === 'number' && Number.isFinite(terminal.total_cost_usd)
+    ? { amount: terminal.total_cost_usd, currency: 'USD' } : undefined;
+  return { used, size, ...(cost ? { cost } : {}) };
 }
 
 const claude: ProviderAdapter = {
@@ -210,7 +241,8 @@ const claude: ProviderAdapter = {
     return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
-    const value = claudeTerminal(stdout);
+    const values = parseJsonLines(stdout);
+    const value = claudeTerminal(values);
     if (!value) {
       return { success: false, error: 'Claude Code returned no JSON result' };
     }
@@ -227,6 +259,7 @@ const claude: ProviderAdapter = {
           Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
         : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
       success: terminalSuccess,
+      ...usageField(claudeUsage(values, value)),
     };
   },
   parseProgressLine(line): ProviderProgress[] {

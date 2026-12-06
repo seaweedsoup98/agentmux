@@ -24,6 +24,7 @@ import type {
   JobCheckpoint,
   ProviderFailure,
   ProviderName,
+  ProviderOutput,
   ExecutionOwner,
   ExecutionRequest,
   RunRequest,
@@ -380,6 +381,7 @@ export class JobRuntime {
           job.nativeSessionId = checkpoint.nativeSessionId;
           agent.nativeSessionId = checkpoint.nativeSessionId;
         }
+        if (parsed.usage && !sessionMismatch) job.contextUsage = sessionUsage(state,job,parsed.usage);
         if (failure && !canceled) {
           finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
           rememberFailure(state,agent.provider,agent.model,failure);
@@ -746,6 +748,21 @@ class NativeUpdateFlusher {
       for (const event of events) appendEvent(state, { type: event.type, createdAt: at, teamId: agent.teamId, agentId: this.agentId, jobId: this.jobId, detail: event.detail });
     }).catch(() => undefined);
   }
+}
+
+/** A CLI run reports only its own cost; add it to the session's earlier total so the job
+ * carries the session's cumulative cost, as ACP agents report it. */
+function sessionUsage(state: AgentmuxState, job: AgentJob, usage: NonNullable<ProviderOutput['usage']>): NonNullable<AgentJob['contextUsage']> {
+  const at = new Date().toISOString();
+  if (!usage.cost || !job.nativeSessionId) return { ...usage, at };
+  let previous: AgentJob | undefined;
+  for (const other of Object.values(state.jobs)) {
+    if (other.id === job.id || other.agentId !== job.agentId || other.nativeSessionId !== job.nativeSessionId) continue;
+    if (other.contextUsage?.cost?.currency !== usage.cost.currency) continue;
+    if (!previous || other.createdAt > previous.createdAt) previous = other;
+  }
+  const earlier = previous && previous.createdAt <= job.createdAt ? previous.contextUsage!.cost!.amount : 0;
+  return { ...usage, cost: { amount: earlier + usage.cost.amount, currency: usage.cost.currency }, at };
 }
 
 function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {

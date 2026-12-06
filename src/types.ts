@@ -364,6 +364,8 @@ export interface ProviderOutput {
   response?: string;
   error?: string;
   success: boolean;
+  /** Context-window fill after the last model call of this run, and this run's own cost. */
+  usage?: { used: number; size: number; cost?: { amount: number; currency: string } };
 }
 
 export interface ProviderAdapter {

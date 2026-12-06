@@ -296,3 +296,21 @@ test('Claude read-only retains plan mode and a read-only built-in tool allowlist
     assert.ok(!spec.args.includes('--strict-mcp-config'));
   }
 });
+
+test('Claude parser reads context fill from the last call, not the run totals', () => {
+  const adapter = getProvider('claude');
+  const output = [
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 10, output_tokens: 1 }, content: [] } }),
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 3, cache_read_input_tokens: 900, cache_creation_input_tokens: 90, output_tokens: 7 }, content: [] } }),
+    JSON.stringify({
+      type: 'result', subtype: 'success', is_error: false, session_id: 's', result: 'ok',
+      usage: { input_tokens: 13, output_tokens: 8 },
+      modelUsage: { 'claude-small': { contextWindow: 200000 }, 'claude-big': { contextWindow: 1000000 } },
+      total_cost_usd: 0.02,
+    }),
+  ].join('\n');
+  assert.deepEqual(adapter.parse(output).usage, { used: 1000, size: 1000000, cost: { amount: 0.02, currency: 'USD' } });
+  // Without a context window there is nothing to report.
+  const bare = JSON.stringify({ type: 'result', subtype: 'success', session_id: 's', result: 'ok', usage: { input_tokens: 5 } });
+  assert.equal(adapter.parse(bare).usage, undefined);
+});
