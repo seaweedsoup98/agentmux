@@ -109,7 +109,7 @@ Registry(`~/.agentmux/agents.json`)가 없으면 v0.2처럼 설치된 모든 pro
 
 관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job(`status`, `wait`, `team_status`)과 event stream에 기록됩니다.
 
-Claude Code와 Codex worker는 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다. 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker는 `--strict-mcp-config`를 쓰고, Codex worker는 내 MCP server, plugin, ChatGPT app을 끄고 AgentMux를 실행 중인 버전으로 지정한 채 thread를 시작합니다(`config.toml`은 바뀌지 않고, service tier 같은 다른 설정은 유지됩니다). worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user` 또는 `agentmux agents worker-mcp codex user`를 실행하고, 기본값으로 돌리려면 `... agentmux`를 실행하세요. 이 설정은 agent registry와 별도로 `~/.agentmux/settings.json`에 저장됩니다. 다른 ACP worker(자체 설정에 AgentMux가 이미 등록된 AGY 제외)는 session에서 AgentMux server를 받으므로 `whoami`, `message_send`, `spawn`도 호출할 수 있습니다.
+Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다. 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker는 `--strict-mcp-config`를 쓰고, Codex worker는 내 MCP server, plugin, ChatGPT app을 끄고 AgentMux를 실행 중인 버전으로 지정한 채 thread를 시작합니다(`config.toml`은 바뀌지 않고, service tier 같은 다른 설정은 유지됩니다). worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user` 또는 `agentmux agents worker-mcp codex user`를 실행하고, 기본값으로 돌리려면 `... agentmux`를 실행하세요. 다른 transport로 등록한 Codex는 내 server를 그대로 불러옵니다. 이 설정은 agent registry와 별도로 `~/.agentmux/settings.json`에 저장됩니다. 다른 ACP worker(자체 설정에 AgentMux가 이미 등록된 AGY 제외)는 session에서 AgentMux server를 받으므로 `whoami`, `message_send`, `spawn`도 호출할 수 있습니다.
 
 ### 부모 agent가 승인
 
@@ -543,7 +543,7 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 
 | agentmux | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
-| `read-only` | `read-only` sandbox | `dontAsk`, Read·Glob·Grep과 AgentMux tool만 허용 | `plan` + sandbox + read-only tool profile |
+| `read-only` | `read-only` sandbox | `dontAsk`, Read·Glob·Grep과 AgentMux tool만 허용(worker가 내 MCP server를 불러오면 `plan`) | `plan` + sandbox + read-only tool profile |
 | `workspace-write` | `workspace-write` sandbox | `acceptEdits`, AgentMux tool 사전 허용 | `accept-edits` + terminal sandbox |
 | `full` | `danger-full-access` | permission prompt 생략 | `accept-edits` + permission prompt 생략 |
 

@@ -465,6 +465,17 @@ test('a Codex that rejects the worker overrides or cannot read its config runs w
   }
 });
 
+test('a session error on resume is not blamed on the worker overrides and is not retried', async () => {
+  const fx = await fixture();
+  const pool = new CodexAppServerPool();
+  try {
+    const result = await pool.runTurn(turn(fx, { prompt: 'one', nativeSessionId: 'missing', isolateMcp: true }));
+    assert.match(result.error ?? '', /Could not resume Codex thread missing/);
+    assert.ok(!result.configWarnings.some((w) => /rejected the worker MCP overrides/.test(w)));
+    assert.equal((await readLog(fx)).filter((m) => m.method === 'thread/resume').length, 1);
+  } finally { await cleanup(fx, pool); }
+});
+
 test('codexWorkerConfig leaves a URL-based agentmux entry and unaddressable names alone', () => {
   const server = { name: 'agentmux', command: 'node', args: ['x'], env: [] };
   assert.deepEqual(codexWorkerConfig({ mcp_servers: { agentmux: { url: 'http://h' }, 'a.b': {}, ok_1: {} } }, server),

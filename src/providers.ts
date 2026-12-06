@@ -175,7 +175,10 @@ function claudeMcpArgs(request: RunRequest): string[] {
  * approved by server name: the AgentMux server enforces the worker's access ceiling itself.
  * Read-only workers have only Read, Glob and Grep built in, and dontAsk denies everything else
  * (plan mode used to block AgentMux's tools too, so a read-only worker could not report back). */
-function claudePermissionArgs(access: AccessMode): string[] {
+function claudePermissionArgs(access: AccessMode, strictMcp: boolean): string[] {
+  // dontAsk honours the user's own allow rules, which may cover write-capable MCP tools of their
+  // servers; only with the AgentMux-only config is that safe. Otherwise keep plan mode.
+  if (access === 'read-only' && !strictMcp) return ['--permission-mode', 'plan'];
   if (access === 'read-only') return ['--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep,mcp__agentmux'];
   if (access === 'full') return ['--dangerously-skip-permissions'];
   return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__agentmux'];
@@ -230,7 +233,7 @@ const claude: ProviderAdapter = {
       'stream-json',
       '--verbose',
       ...claudeMcpArgs(request),
-      ...claudePermissionArgs(request.access),
+      ...claudePermissionArgs(request.access, Boolean(request.mcpConfig)),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
@@ -245,7 +248,7 @@ const claude: ProviderAdapter = {
       '--resume',
       nativeSessionId,
       ...claudeMcpArgs(request),
-      ...claudePermissionArgs(request.access),
+      ...claudePermissionArgs(request.access, Boolean(request.mcpConfig)),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);

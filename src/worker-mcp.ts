@@ -62,14 +62,22 @@ export async function agentmuxServerSpec(): Promise<{ command: string; args: str
   try { return { command: process.execPath, args: ['--import', import.meta.resolve('tsx'), ts] }; } catch { return undefined; }
 }
 
+const WORKER_ENV = [
+  'AGENTMUX_AGENT_ID', 'AGENTMUX_TEAM_ID', 'AGENTMUX_PARENT_AGENT_ID', 'AGENTMUX_ROLE',
+  'AGENTMUX_STATE_PATH', 'AGENTMUX_HOME', 'AGENTMUX_BROKER_IDLE_MS',
+  'AGENTMUX_CODEX_PATH', 'AGENTMUX_CLAUDE_PATH', 'AGENTMUX_AGY_PATH',
+];
+
 /** AgentMux for an ACP worker session, with the worker's identity, since an ACP agent need not pass
  * its own environment to the MCP servers it starts. Empty when no server command is found. */
 export async function acpWorkerMcpServers(env: NodeJS.ProcessEnv): Promise<AcpMcpServer[]> {
   const server = await agentmuxServerSpec().catch(() => undefined);
   if (!server) return [];
-  const forwarded = Object.entries(env)
-    .filter((entry): entry is [string, string] => entry[0].startsWith('AGENTMUX_') && typeof entry[1] === 'string')
-    .map(([name, value]) => ({ name, value }));
+  // Identity and state only: the broker's own token and endpoint never leave the broker, and
+  // protocol params (Codex thread config in particular) may be persisted with the session.
+  const forwarded = WORKER_ENV
+    .filter((name) => typeof env[name] === 'string' && env[name] !== '')
+    .map((name) => ({ name, value: env[name] as string }));
   return [{ name: 'agentmux', command: server.command, args: server.args, env: forwarded }];
 }
 

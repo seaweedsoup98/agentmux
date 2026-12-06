@@ -288,13 +288,24 @@ test('every provider sends multiline Unicode prompts through stdin rather than a
 
 test('Claude read-only denies everything but read tools and AgentMux, without plan mode',()=>{
   const provider=getProvider('claude');
-  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
+  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const,mcpConfig:'/s/claude-worker-mcp.json'};
   for(const spec of [provider.start(request),provider.resume(request,'native')]){
     assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'dontAsk');
     assert.equal(spec.args[spec.args.indexOf('--allowedTools')+1],'Read,Glob,Grep,mcp__agentmux');
     assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
     assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
-    assert.ok(!spec.args.includes('--strict-mcp-config'));
+    assert.ok(spec.args.includes('--strict-mcp-config'));
+  }
+});
+
+test('Claude read-only keeps plan mode when the worker loads the user MCP servers',()=>{
+  // dontAsk would honour the user's allow rules for write-capable tools of their own servers.
+  const provider=getProvider('claude');
+  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
+  for(const spec of [provider.start(request),provider.resume(request,'native')]){
+    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'plan');
+    assert.ok(!spec.args.includes('dontAsk'));
+    assert.ok(!spec.args.includes('--allowedTools'));
   }
 });
 

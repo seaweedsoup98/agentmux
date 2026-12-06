@@ -305,7 +305,10 @@ export class CodexAppServerPool implements TurnTransport {
       try {
         return await entry.conn.request(method, { ...params, config }, THREAD_TIMEOUT);
       } catch (error) {
-        if (!entry.conn.alive) throw error;
+        // Only a JSON-RPC error about the configuration: after a timeout Codex may still open
+        // the thread, and a session error (thread not found) is not the overrides' fault.
+        if (!entry.conn.alive || !(error instanceof AcpError) || error.code === undefined
+            || !/config|mcp_servers|feature|plugin|transport/i.test(error.message)) throw error;
         warnings.push('Codex rejected the worker MCP overrides (' + message(error) + '); this Codex worker loads your own MCP servers.');
         return entry.conn.request(method, params, THREAD_TIMEOUT);
       }

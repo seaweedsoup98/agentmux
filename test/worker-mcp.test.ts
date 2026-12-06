@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { claudeWorkerMcpConfig, settingsPath, updateSettings } from '../src/worker-mcp.js';
+import { acpWorkerMcpServers, claudeWorkerMcpConfig, settingsPath, updateSettings } from '../src/worker-mcp.js';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const entry = join(repo, 'src', 'index.ts');
@@ -64,4 +64,15 @@ test('the Claude worker MCP config is rewritten only when it changes and comes b
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('worker MCP servers get the worker identity but never the broker token', async () => {
+  const [server] = await acpWorkerMcpServers({
+    AGENTMUX_AGENT_ID: 'a_1', AGENTMUX_TEAM_ID: 't_1', AGENTMUX_STATE_PATH: '/s/state.json',
+    AGENTMUX_BROKER_TOKEN: 'secret', AGENTMUX_BROKER_ENDPOINT: 'pipe', AGENTMUX_ROLE: '', PATH: '/bin',
+  });
+  assert.deepEqual(server.env, [
+    { name: 'AGENTMUX_AGENT_ID', value: 'a_1' }, { name: 'AGENTMUX_TEAM_ID', value: 't_1' },
+    { name: 'AGENTMUX_STATE_PATH', value: '/s/state.json' },
+  ]);
 });
