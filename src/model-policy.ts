@@ -81,7 +81,11 @@ export function resolveSelection(
           message: '"' + input.effort + '" is not a thought level of ' + kind + ' (' + levels.join(', ') + '). Ask the user, then retry.' }]);
       }
       thought = level.value;
-    } else thought = input.effort;
+    } else {
+      throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort,
+        candidates: [], thoughtLevels: [],
+        message: kind + ' does not offer a thought-level setting, so "' + input.effort + '" cannot be applied. Ask the user whether to continue without it, then retry without effort.' }]);
+    }
   }
   if (!thought && input.role) {
     const roleLevel = matchRole(registry, input.role);
@@ -95,7 +99,8 @@ function matchRole(registry: AgentRegistry, role: string): string | undefined {
   const defaults = registry.roleDefaults ?? {};
   const key = role.trim().toLowerCase();
   if (defaults[key]?.thoughtLevel) return defaults[key].thoughtLevel;
-  for (const [name, value] of Object.entries(defaults)) {
+  // Longest role name first, so overlapping names resolve deterministically.
+  for (const [name, value] of Object.entries(defaults).sort((a, b) => b[0].length - a[0].length)) {
     if (value.thoughtLevel && key.includes(name.toLowerCase())) return value.thoughtLevel;
   }
   return undefined;

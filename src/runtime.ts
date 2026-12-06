@@ -15,7 +15,7 @@ import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
-import { ceilingPolicy, createPermission, rejectDecision, settlePermission } from './permissions.js';
+import { accessFor, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
 import type { NormalizedUpdate, PermissionDecision, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
@@ -448,6 +448,10 @@ export class JobRuntime {
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       onUpdate: (update) => flusher.push(update),
       onSession: async (sessionId) => {
+        // A resume that lands in a different conversation is never prompted or persisted.
+        if (!firstRun && selected.nativeSessionId && sessionId !== selected.nativeSessionId) {
+          throw new Error('Agent opened native session ' + sessionId + ' instead of ' + selected.nativeSessionId);
+        }
         checkpoint = { ...checkpoint, nativeSessionId: sessionId, updatedAt: new Date().toISOString() };
         await this.store.transaction(state => {
           const agent = state.agents[agentId], job = state.jobs[jobId];
@@ -505,7 +509,10 @@ export class JobRuntime {
   }
 
   /** Ceiling first; otherwise the parent decides through permission_respond. */
-  private async decidePermission(agent: AgentSession, jobId: string, request: PermissionRequest): Promise<PermissionDecision> {
+  private async decidePermission(agent: AgentSession, jobId: string, original: PermissionRequest): Promise<PermissionDecision> {
+    // A change outside the worker's workspace needs full access, whatever the tool kind.
+    const request = !original.requires && accessFor(original) !== 'read-only' && outsideWorkspace(agent.cwd, original.toolCall.locations)
+      ? { ...original, requires: 'full' as const } : original;
     const policy = ceilingPolicy(agent.access, request);
     if (policy) {
       await this.store.transaction(state => {
@@ -523,13 +530,14 @@ export class JobRuntime {
       await delay(300);
       if (this.closing) return rejectDecision(request);
       const state = await this.store.load().catch(() => undefined);
+      if (!state) continue; // transient read error: keep waiting
       const live = state?.permissions?.[created.id];
       const job = state?.jobs[jobId];
       const stillWaiting = live?.status === 'pending' && Date.parse(live.expiresAt) > Date.now() && job && isPendingJob(job) && !job.cancelRequestedAt && !this.closing;
       if (stillWaiting) continue;
       const settled = await this.store.transaction(s => settlePermission(s, created.id)).catch(() => undefined);
-      if (!settled) return rejectDecision(request);
-      if (settled.decision) return settled.decision;
+      if (settled?.decision) return settled.decision;
+      if (!settled && !state.permissions?.[created.id]) return rejectDecision(request);
     }
   }
 

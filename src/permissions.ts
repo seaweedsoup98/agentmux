@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { appendEvent } from './events.js';
 import { redactDiagnostic } from './compatibility.js';
 import type { PermissionDecision, PermissionRequest } from './transport.js';
@@ -11,11 +12,28 @@ import { isPendingJob, type AccessMode, type AgentJob, type AgentmuxState, type 
 export const PERMISSION_TIMEOUT_MS = 10 * 60_000;
 const RANK: Record<AccessMode, number> = { 'read-only': 0, 'workspace-write': 1, full: 2 };
 
-/** Access a tool call needs. Unknown kinds are treated as writes (conservative). */
+/** Access a tool call needs. Unknown kinds are treated as writes (conservative). A mode switch
+ * can leave plan/read-only mode or enable auto-approval, so it needs full access. */
 export function requiredAccess(kind: string | undefined): AccessMode {
   if (!kind) return 'workspace-write';
-  return ['read', 'search', 'think', 'fetch', 'switch_mode'].includes(kind) ? 'read-only' : 'workspace-write';
+  if (kind === 'switch_mode') return 'full';
+  return ['read', 'search', 'think', 'fetch'].includes(kind) ? 'read-only' : 'workspace-write';
 }
+
+/** Whether any reported location lies outside the workspace (relative paths are resolved against it). */
+export function outsideWorkspace(cwd: string, locations: { path: string }[] | undefined): boolean {
+  if (!locations?.length) return false;
+  const fold = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
+  const root = resolve(cwd);
+  return locations.some((l) => {
+    if (typeof l?.path !== 'string' || !l.path) return false;
+    const rel = relative(fold(root), fold(resolve(root, l.path)));
+    return rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel);
+  });
+}
+
+/** Only rejections are rejections: any other option kind (including unknown ones) is treated as an approval. */
+export const isRejectKind = (kind: string) => kind === 'reject_once' || kind === 'reject_always';
 
 /** Access an approval grants: an explicit escalation, otherwise what the tool kind implies. */
 export function accessFor(request: { requires?: AccessMode; toolCall: { kind?: string } }): AccessMode {
@@ -62,15 +80,17 @@ export function createPermission(
   if (!parent && !state.hostSessions?.[recipientId]) return undefined;
   const now = input.now ?? Date.now();
   const createdAt = new Date(now).toISOString();
-  // allow_always is offered only to a parent that could grant full access itself.
-  const options = input.request.options.filter((o) => o.kind !== 'allow_always' || !parent || parent.access === 'full');
+  // Lasting approvals (allow_always or any non-standard approval kind) are offered only to a
+  // parent that could grant full access itself.
+  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || !parent || parent.access === 'full');
+  if (!options.some((o) => !isRejectKind(o.kind))) return undefined;
   const permission: PendingPermission = {
     id: 'perm_' + randomUUID().replaceAll('-', '').slice(0, 12),
     agentId: agent.id, jobId: job.id, teamId: agent.teamId, recipientId,
     toolCall: {
       ...(input.request.toolCall.title ? { title: redactDiagnostic(input.request.toolCall.title, 300) } : {}),
       ...(input.request.toolCall.kind ? { kind: input.request.toolCall.kind } : {}),
-      ...(input.request.toolCall.locations?.length ? { paths: input.request.toolCall.locations.slice(0, 5).map((l) => l.path) } : {}),
+      ...(input.request.toolCall.locations?.length ? { paths: input.request.toolCall.locations.slice(0, 5).map((l) => redactDiagnostic(String(l.path).replace(/\s+/g, ' '), 300)) } : {}),
       ...(summarizeInput(input.request.toolCall.rawInput) ? { input: summarizeInput(input.request.toolCall.rawInput) } : {}),
     },
     ...(input.request.requires ? { requiredAccess: input.request.requires } : {}),
@@ -140,7 +160,7 @@ export function settlePermission(state: AgentmuxState, id: string, now = Date.no
   const request = { toolCall: { toolCallId: '' }, options: permission.options };
   const decision: PermissionDecision = permission.status === 'approved' && permission.optionId
     ? { outcome: 'selected', optionId: permission.optionId }
-    : permission.status === 'rejected' && permission.optionId
+    : permission.status === 'rejected' && permission.optionId && isRejectKind(permission.options.find((o) => o.optionId === permission.optionId)?.kind ?? '')
       ? { outcome: 'selected', optionId: permission.optionId }
       : rejectDecision(request);
   return { permission: structuredClone(permission), decision };
@@ -159,7 +179,7 @@ export function respondPermission(
   if (permission.status !== 'pending') throw new Error('Permission request ' + id + ' is already ' + permission.status + (permission.reason ? ' (' + permission.reason + ')' : ''));
   const option = permission.options.find((o) => o.optionId === optionId);
   if (!option) throw new Error('Unknown option ' + optionId + '; choose one of ' + permission.options.map((o) => o.optionId).join(', '));
-  const allow = option.kind.startsWith('allow');
+  const allow = !isRejectKind(option.kind);
   const needed = permission.requiredAccess ?? requiredAccess(permission.toolCall.kind);
   if (allow && responder.access && RANK[needed] > RANK[responder.access]) {
     throw new Error('Your ' + responder.access + ' access cannot approve a ' + needed + ' action (' + (permission.toolCall.kind ?? 'tool') + ')');
@@ -167,6 +187,10 @@ export function respondPermission(
   permission.status = allow ? 'approved' : 'rejected';
   permission.optionId = optionId;
   permission.decidedBy = responder.id ?? 'external';
+  permission.resolvedAt = new Date().toISOString();
+  appendEvent(state, { type: 'permission.resolved', createdAt: permission.resolvedAt, teamId: permission.teamId, agentId: permission.agentId, jobId: permission.jobId,
+    ...(responder.id && state.agents[responder.id] ? { actorAgentId: responder.id } : {}),
+    detail: { permissionId: permission.id, status: permission.status, optionId, decidedBy: permission.decidedBy } });
   for (const message of Object.values(state.messages)) {
     if (message.permissionId === id && !message.readAt) message.readAt = new Date().toISOString();
   }

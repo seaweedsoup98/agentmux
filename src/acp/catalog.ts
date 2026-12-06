@@ -96,13 +96,20 @@ export function mergeCatalog(base: AgentCatalog | undefined, update: AgentCatalo
 // split off only when the agent exposes a separate thought-level option. A name that
 // is unknown or ambiguous is never guessed: the caller asks the user again.
 
+/** Words ignored when comparing candidates (narrowing and suggestions). */
 const FILLER = new Set(['agy', 'antigravity', 'codex', 'claude', 'gemini', 'gpt', 'openai', 'google', 'anthropic', 'model', 'models', 'the', 'use', 'with']);
+/** Words that never name a model. */
+const GENERIC = new Set(['model', 'models', 'the', 'use', 'with']);
+/** Agent or vendor words that may lead a name ("codex 6 luna", "agy gemini 4 neon"). They are dropped
+ * only there, and only when no model in the catalog uses them (then they select a model family). */
+const BRAND = new Set(['agy', 'antigravity', 'codex', 'claude', 'openai', 'google', 'anthropic']);
 const LEVEL_ALIASES: Record<string, string[]> = {
   minimal: ['minimal', 'min'],
   low: ['low', 'lo'],
   medium: ['medium', 'med', 'mid'],
   high: ['high', 'hi'],
-  xhigh: ['xhigh', 'extra', 'extrahigh', 'veryhigh', 'ultrahigh', 'max', 'maximum', 'ultra'],
+  // "max" and "ultra" are not aliases: they are also model tier names. A level literally named "max" still matches.
+  xhigh: ['xhigh', 'extra', 'extrahigh', 'veryhigh', 'ultrahigh'],
 };
 /** Words that turn a following "high" into "xhigh" ("extra high", "x-high", "very high"). */
 const XHIGH_PREFIXES = new Set(['x', 'extra', 'very', 'ultra']);
@@ -112,12 +119,15 @@ export function tokens(text: string): string[] {
   const normalized = text.normalize('NFKD').toLowerCase()
     .replace(/[._-](\d{6,})(?!\d)/g, ' $1') // A date stamp is not a version component.
     .replace(/(\d)\s*[._-]\s*(?=\d)/g, '$1.')
-    .replace(/([a-z])(\d)/g, '$1 $2')
-    .replace(/(\d)([a-z])/g, '$1 $2');
-  return normalized.match(/\d+(?:\.\d+)*|[a-z]+/g) ?? [];
+    .replace(/([a-z])(\d)/g, '$1 $2');
+  // A digit run followed by letters stays one token ("4o", "1m", "70b"), so "gpt 4" never matches "gpt-4o".
+  return normalized.match(/\d+(?:\.\d+)*[a-z]*|[a-z]+/g) ?? [];
 }
 
-function compact(text: string): string { return tokens(text).join(''); }
+/** Comparable form of a whole name; token boundaries are kept so "4 1m" never equals "41m". */
+function compact(text: string): string { return tokens(text).join(' '); }
+/** Level names are single words once spacing is removed ("Extra High" -> "extrahigh"). */
+function compactLevel(text: string): string { return tokens(text).join(''); }
 
 function isVersion(token: string): boolean { return /^\d/.test(token); }
 
@@ -134,16 +144,20 @@ function joinLevelWords(query: string[]): string[] {
   return out;
 }
 
-function matchLevel(token: string, levels: CatalogChoice[]): CatalogChoice | undefined {
+/** "max effort" usually means the highest level; accepted only as a separate word, never inside a model slug ("codex-max"). */
+const LOOSE_XHIGH = ['max', 'maximum'];
+
+function matchLevel(token: string, levels: CatalogChoice[], loose = true): CatalogChoice | undefined {
   if (!token) return undefined;
-  const direct = levels.filter((l) => compact(l.value) === token || compact(l.name) === token);
+  const direct = levels.filter((l) => compactLevel(l.value) === token || compactLevel(l.name) === token);
   if (direct.length) return direct.length === 1 ? direct[0] : undefined;
-  for (const [canonical, aliases] of Object.entries(LEVEL_ALIASES)) {
+  const table = loose ? { ...LEVEL_ALIASES, xhigh: [...LEVEL_ALIASES.xhigh, ...LOOSE_XHIGH] } : LEVEL_ALIASES;
+  for (const [canonical, aliases] of Object.entries(table)) {
     if (!aliases.includes(token)) continue;
     // A level literally named after the canonical value wins over other aliases ("extra" -> xhigh, not max).
-    const named = levels.filter((l) => compact(l.value) === canonical || compact(l.name) === canonical);
+    const named = levels.filter((l) => compactLevel(l.value) === canonical || compactLevel(l.name) === canonical);
     if (named.length) return named.length === 1 ? named[0] : undefined;
-    const hit = levels.filter((l) => aliases.includes(compact(l.value)) || aliases.includes(compact(l.name)));
+    const hit = levels.filter((l) => aliases.includes(compactLevel(l.value)) || aliases.includes(compactLevel(l.name)));
     return hit.length === 1 ? hit[0] : undefined;
   }
   return undefined;
@@ -186,8 +200,9 @@ export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'mod
   let thoughtLevel: CatalogChoice | undefined;
   if (catalog.thoughtLevels.length) {
     const rest: string[] = [];
+    const words = new Set(input.toLowerCase().split(/\s+/));
     for (const token of query) {
-      const level = models.some((m) => choiceTokens(m).has(token)) ? undefined : matchLevel(token, catalog.thoughtLevels);
+      const level = models.some((m) => choiceTokens(m).has(token)) ? undefined : matchLevel(token, catalog.thoughtLevels, words.has(token));
       if (level && (!thoughtLevel || thoughtLevel.value === level.value)) thoughtLevel = level;
       else rest.push(token); // A second, conflicting level makes the name unknown.
     }
@@ -196,8 +211,11 @@ export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'mod
 
   let matches = subsetMatches(query, models);
   if (!matches.length) {
-    // Vendor or agent words are optional when the remaining words still name a model.
-    const significant = query.filter((t) => !FILLER.has(t));
+    // Generic words, and leading agent or vendor words that no model uses, are optional.
+    const used = (t: string) => models.some((m) => choiceTokens(m).has(t));
+    let lead = 0;
+    while (lead < query.length && (GENERIC.has(query[lead]) || (BRAND.has(query[lead]) && !used(query[lead])))) lead++;
+    const significant = query.filter((t, i) => i >= lead && !GENERIC.has(t));
     if (significant.length && significant.length !== query.length) {
       const retry = subsetMatches(significant, models);
       if (retry.length) { matches = retry; query = significant; }
@@ -212,7 +230,7 @@ export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'mod
 /** Resolve an informal reasoning level ("high", "extra", "max", "x-high") against the catalog. */
 export function resolveThoughtLevel(input: string, catalog: Pick<AgentCatalog, 'thoughtLevels'>): CatalogChoice | undefined {
   if (!catalog.thoughtLevels.length) return undefined;
-  return matchLevel(compact(input), catalog.thoughtLevels);
+  return matchLevel(compactLevel(input), catalog.thoughtLevels);
 }
 
 function nearest(query: string[], models: CatalogChoice[]): CatalogChoice[] {

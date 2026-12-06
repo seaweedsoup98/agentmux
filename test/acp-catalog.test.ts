@@ -305,3 +305,22 @@ test('modeForAccess never maps a restricted access to a full-access mode', () =>
   assert.equal(modeForAccess('workspace-write', [{ value: 'bypassPermissions', name: 'Bypass' }, { value: 'default', name: 'Default' }])?.value, 'default');
   assert.equal(modeForAccess('read-only', []), undefined);
 });
+
+test('never guesses across families, model tiers or variant suffixes (review cases)', () => {
+  const multi = { models: [
+    { value: 'gemini-3-pro', name: 'Gemini 3 Pro' }, { value: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5' },
+    { value: 'gpt-4o', name: 'GPT-4o' }, { value: 'claude-sonnet-4.5-1m', name: 'Claude Sonnet 4.5 (1M)' },
+  ], thoughtLevels: [{ value: 'low', name: 'Low' }, { value: 'xhigh', name: 'Extra high' }] };
+  assert.equal(resolveModelName('claude 3 pro', multi).status, 'unknown');
+  assert.equal(resolveModelName('gpt 4', multi).status, 'unknown');
+  assert.equal(resolveModelName('claude sonnet 1', multi).status, 'unknown');
+  assert.equal(resolveModelName('claude sonnet 41m', multi).status, 'unknown');
+  assert.deepEqual(resolved(resolveModelName('gpt 4o', multi)), { model: 'gpt-4o' });
+  assert.deepEqual(resolved(resolveModelName('sonnet 4.5 1m', multi)), { model: 'claude-sonnet-4.5-1m' });
+  const codex = { models: [{ value: 'gpt-5.2-codex', name: 'gpt-5.2-codex' }, { value: 'gpt-6-luna', name: 'GPT-6 Luna' }],
+    thoughtLevels: [{ value: 'low', name: 'Low' }, { value: 'xhigh', name: 'Extra high' }] };
+  assert.equal(resolveModelName('gpt-5.2-codex-max', codex).status, 'unknown');
+  assert.equal(resolveModelName('gemini 6 luna', codex).status, 'unknown');
+  assert.deepEqual(resolved(resolveModelName('6 luna max', codex)), { model: 'gpt-6-luna', thoughtLevel: 'xhigh' });
+  assert.equal(resolveModelName('6 luna ultra', codex).status, 'unknown');
+});

@@ -52,6 +52,8 @@ export function buildServer(manager: AgentManager): McpServer {
     },
   );
   const push = new HostPush(server, manager);
+  const previousClose = server.server.onclose;
+  server.server.onclose = () => { push.stop(); previousClose?.(); };
 
   server.registerTool(
     'whoami',
