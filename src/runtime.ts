@@ -469,7 +469,8 @@ export class JobRuntime {
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
-      launchKey: JSON.stringify([command, args, selected.cwd, selected.access]),
+      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it.
+      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
@@ -804,6 +805,9 @@ function sessionUsage(state: AgentmuxState, job: AgentJob, usage: NonNullable<Pr
 
 function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // The broker's credentials are its own; a worker's AgentMux server reads the token file.
+  delete env.AGENTMUX_BROKER_TOKEN;
+  delete env.AGENTMUX_BROKER_ENDPOINT;
   delete env.AGENTMUX_AGENT_ID;
   delete env.AGENTMUX_TEAM_ID;
   delete env.AGENTMUX_PARENT_AGENT_ID;

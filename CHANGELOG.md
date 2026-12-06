@@ -13,7 +13,9 @@
 - `agentmux setup` updates an existing Claude Code user `agentmux` entry in place (with a backup), keeping its env, instead of refusing.
 - Tray polls no longer keep an idle broker alive.
 - Codex workers on the app-server transport load only the AgentMux MCP server: the thread starts with the user's MCP servers (by name, from `config/read`), plugins and ChatGPT apps turned off and `mcp_servers.agentmux` pointed at the running AgentMux. `config.toml` is not changed. A one-word turn went from about 20k to 14k tokens of context. `agentmux agents worker-mcp codex user` keeps the user's servers; a Codex that rejects the overrides runs with the user's configuration and a job warning.
-- A stale `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH` or `AGENTMUX_AGY_PATH` (a deleted file) falls back to the CLI on PATH, with a warning in `doctor` and the tray.
+- A stale `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH` or `AGENTMUX_AGY_PATH` (a deleted file) falls back to the CLI on PATH, with a warning in `doctor` and the tray; it no longer counts toward the execution profile, so removing it keeps sessions resumable.
+- The Windows tray shows snapshot warnings (old broker, hosts that launch another AgentMux version, stale path overrides) in its menu and dashboard, with the attention icon.
+- Workers no longer inherit the broker's token and endpoint environment variables.
 
 ## 0.3.0
 

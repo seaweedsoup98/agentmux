@@ -1,5 +1,5 @@
 import { access, stat } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, accessSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -60,6 +60,15 @@ export async function discoverCommand(command: string, env = process.env): Promi
   if (isAbsolute(command)) return (await executable(command)) ? command : undefined;
   return searchPath(command, env);
 }
+/** An override that discovery would actually use; a stale one resolves through PATH, as if unset. */
+function usableOverride(path: string | undefined): string | undefined {
+  if (!path || !isAbsolute(path)) return path;
+  try {
+    if (!statSync(path).isFile()) return undefined;
+    if (process.platform !== 'win32') accessSync(path, constants.X_OK);
+    return path;
+  } catch { return undefined; }
+}
 /** Scope observations to the execution profile, not globally across homes. Never hash credentials. */
 export function profileKey(provider: ProviderName, env = process.env): string {
   const keys = provider === 'codex' ? ['CODEX_HOME','OPENAI_BASE_URL','OPENAI_API_KEY']
@@ -67,7 +76,7 @@ export function profileKey(provider: ProviderName, env = process.env): string {
     : ['GEMINI_CONFIG_DIR','GEMINI_API_KEY','GOOGLE_API_KEY'];
   return createHash('sha256').update(JSON.stringify([
     provider, envValue(env,'HOME') ?? envValue(env,'USERPROFILE') ?? homedir(),
-    envValue(env, OVERRIDES[provider]) ?? '',
+    usableOverride(envValue(env, OVERRIDES[provider])) ?? '',
     ...keys.map(k => /KEY|TOKEN/.test(k) ? Boolean(envValue(env,k)) : envValue(env,k) ?? ''),
   ])).digest('hex').slice(0,24);
 }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { AgentCatalogError, probeAgentCatalog } from '../src/agent-catalog.js';
-import { discoverExecutable } from '../src/discovery.js';
+import { discoverExecutable, profileKey } from '../src/discovery.js';
 import { doctorProviders } from '../src/doctor.js';
 import { ProviderRegistry } from '../src/provider-health.js';
 import { traySnapshot } from '../src/tray-cli.js';
@@ -272,6 +272,20 @@ test('doctor, provider health, and tray snapshot surface stale override warnings
         assert.ok(claude?.error?.includes(missing));
       },
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a stale override does not change the execution profile, so unsetting it keeps sessions resumable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-discovery-profile-'));
+  try {
+    await writeFakeCommand(root, 'claude', fakeClaude());
+    const base: NodeJS.ProcessEnv = { HOME: root, USERPROFILE: root };
+    const missing = join(root, 'deleted', 'claude.exe');
+    assert.equal(profileKey('claude', { ...base, AGENTMUX_CLAUDE_PATH: missing }), profileKey('claude', base));
+    const valid = cmdPath(root, 'claude');
+    assert.notEqual(profileKey('claude', { ...base, AGENTMUX_CLAUDE_PATH: valid }), profileKey('claude', base));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

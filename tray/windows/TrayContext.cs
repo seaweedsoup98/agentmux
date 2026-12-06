@@ -233,6 +233,15 @@ namespace AgentMux.Tray
             }
         }
 
+        /// <summary>Snapshot notes (broker, registry, host versions) and provider warnings (stale path overrides).</summary>
+        public static List<string> Warnings(Dictionary<string, object> snapshot)
+        {
+            var list = new List<string>(J.Strings(snapshot, "notes"));
+            foreach (var p in J.List(snapshot, "providers"))
+                foreach (var w in J.Strings(p, "warnings")) list.Add(KindLabel(J.Str(p, "provider")) + ": " + w);
+            return list;
+        }
+
         // ------------------------------------------------------------------ menu
 
         private void Rebuild()
@@ -259,6 +268,8 @@ namespace AgentMux.Tray
                 var detail = new List<string>();
                 if (login.Count > 0) detail.Add("Login required: " + string.Join(", ", login.Select(KindLabel)));
                 if (LastError != null) detail.Add("Last refresh failed: " + J.Clip(LastError, 60));
+                var warnings = Warnings(Snapshot);
+                if (warnings.Count > 0) detail.Add("Warning: " + J.Clip(warnings[0], 70) + (warnings.Count > 1 ? " (+" + (warnings.Count - 1) + " more in Dashboard)" : ""));
                 _detail.Text = string.Join(" · ", detail);
                 _detail.Visible = detail.Count > 0;
             }
@@ -281,7 +292,7 @@ namespace AgentMux.Tray
                 var awaiting = (int)(J.Num(summary, "awaitingPermission") ?? 0);
                 var login = J.Strings(summary, "loginRequired").Count;
                 if (_unacknowledgedFailures > 0) icon = TrayIcons.Error;
-                else if (login > 0 || awaiting > 0) icon = TrayIcons.Attention;
+                else if (login > 0 || awaiting > 0 || Warnings(Snapshot).Count > 0) icon = TrayIcons.Attention;
                 else if (running > 0) icon = TrayIcons.Busy;
                 else icon = TrayIcons.Ok;
                 tip = "AgentMux: " + running + " running" + (awaiting > 0 ? ", " + awaiting + " waiting" : "") +
