@@ -276,6 +276,9 @@ function printDoctor(
     if (provider.error && provider.state !== 'missing') {
       process.stdout.write('  note: ' + provider.error + '\n');
     }
+    for (const warning of provider.warnings ?? []) {
+      process.stdout.write('  warning: ' + warning + '\n');
+    }
   }
 
   process.stdout.write('\nMCP hosts\n');

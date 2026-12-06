@@ -143,6 +143,7 @@ function providerView(p: RuntimeProviderHealth) {
     authMethod: p.authMethod ?? null, version: p.version ?? null, available: p.available, availability: p.availability ?? 'unknown',
     loginRequired, loginHint: p.loginHint ?? null, installHint: p.installHint ?? null,
     error: p.error ? redactDiagnostic(p.error, 300) : null,
+    warnings: (p.warnings ?? []).map((w) => redactDiagnostic(w, 500)),
     blocks: p.blocks.map((b) => ({ code: b.failure.code, model: b.model ?? null, until: b.until, message: redactDiagnostic(b.failure.message, 200) })),
     usage: {
       freshness: p.usageFreshness ?? 'unknown',
@@ -208,7 +209,8 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
       ...agentView(agent),
       health: provider ? {
         installed: provider.installed, state: provider.state, auth: provider.auth, available: provider.available,
-        availability: provider.availability, version: provider.version, loginRequired: provider.loginRequired, blocks: provider.blocks,
+        availability: provider.availability, version: provider.version, loginRequired: provider.loginRequired,
+        warnings: provider.warnings, blocks: provider.blocks,
       } : null,
       usage: {
         quota: provider?.usage ?? null,

@@ -1,9 +1,14 @@
 import { access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import type { ProviderName } from './types.js';
+
+export interface StaleOverride {
+  envVar: string;
+  path: string;
+}
 
 const COMMANDS: Record<ProviderName, string> = { codex: 'codex', claude: 'claude', antigravity: 'agy' };
 const OVERRIDES: Record<ProviderName, string> = { codex: 'AGENTMUX_CODEX_PATH', claude: 'AGENTMUX_CLAUDE_PATH', antigravity: 'AGENTMUX_AGY_PATH' };
@@ -17,15 +22,7 @@ async function executable(path: string): Promise<boolean> {
     return true;
   } catch { return false; }
 }
-export async function discoverExecutable(provider: ProviderName, env = process.env): Promise<{
-  command: string; executable?: string; override?: string; invalidOverride?: boolean;
-}> {
-  const command = COMMANDS[provider];
-  const override = envValue(env, OVERRIDES[provider]);
-  if (override) {
-    if (!isAbsolute(override) || !(await executable(override))) return { command, override: OVERRIDES[provider], invalidOverride: true };
-    return { command, executable: override, override: OVERRIDES[provider] };
-  }
+async function searchPath(command: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   const suffixes = process.platform === 'win32'
     ? (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(s => /^\.[a-z0-9]+$/i.test(s))
     : [''];
@@ -36,26 +33,32 @@ export async function discoverExecutable(provider: ProviderName, env = process.e
     if (!dir || !isAbsolute(dir)) continue;
     for (const suffix of suffixes) {
       const path = join(dir, command + suffix);
-      if (await executable(path)) return { command, executable: path };
+      if (await executable(path)) return path;
     }
   }
+  return undefined;
+}
+export async function discoverExecutable(provider: ProviderName, env = process.env): Promise<{
+  command: string; executable?: string; override?: string; invalidOverride?: boolean; staleOverride?: StaleOverride;
+}> {
+  const command = COMMANDS[provider];
+  const envVar = OVERRIDES[provider];
+  const override = envValue(env, envVar);
+  let staleOverride: StaleOverride | undefined;
+  if (override) {
+    if (!isAbsolute(override)) return { command, override: envVar, invalidOverride: true };
+    if (await executable(override)) return { command, executable: override, override: envVar };
+    staleOverride = { envVar, path: override };
+  }
+  const found = await searchPath(command, env);
+  if (found) return { command, executable: found, ...(staleOverride ? { staleOverride } : {}) };
+  if (staleOverride) return { command, override: envVar, invalidOverride: true, staleOverride };
   return { command };
 }
 /** Find a named command on PATH (never the current directory). Absolute paths are checked directly. */
 export async function discoverCommand(command: string, env = process.env): Promise<string | undefined> {
   if (isAbsolute(command)) return (await executable(command)) ? command : undefined;
-  const suffixes = process.platform === 'win32'
-    ? (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(s => /^\.[a-z0-9]+$/i.test(s))
-    : [''];
-  for (const entry of (envValue(env, 'PATH') ?? '').split(delimiter)) {
-    const dir = entry.replace(/^"|"$/g, '');
-    if (!dir || !isAbsolute(dir)) continue;
-    for (const suffix of suffixes) {
-      const path = join(dir, command + suffix);
-      if (await executable(path)) return path;
-    }
-  }
-  return undefined;
+  return searchPath(command, env);
 }
 /** Scope observations to the execution profile, not globally across homes. Never hash credentials. */
 export function profileKey(provider: ProviderName, env = process.env): string {

@@ -20,6 +20,7 @@ export interface ProviderHealth {
   auth: AuthState;
   version?: string;
   error?: string;
+  warnings?: string[];
   loginHint?: string;
   installHint?: string;
   executable?: string;
@@ -95,10 +96,17 @@ export async function checkProvider(
     state: resolved.invalidOverride ? 'unhealthy' : 'missing',
     auth: 'not_applicable', authMethod: 'unknown', checkedAt,
     compatibility: 'untested', availability: 'unknown',
-    error: resolved.invalidOverride ? 'Invalid absolute executable override: ' + resolved.override : 'Executable not found on PATH',
+    error: resolved.staleOverride
+      ? redactDiagnostic('Invalid absolute executable override: ' + resolved.staleOverride.envVar + ' (' + resolved.staleOverride.path + '); ' + command + ' was not found on PATH', 500)
+      : resolved.invalidOverride
+        ? 'Invalid absolute executable override: ' + resolved.override
+        : 'Executable not found on PATH',
     loginHint: loginHint(provider), installHint: installHint(provider),
   };
   const executable = resolved.executable;
+  const warnings = resolved.staleOverride
+    ? [redactDiagnostic(resolved.staleOverride.envVar + ' points to a missing file (' + resolved.staleOverride.path + '); using ' + executable + ' from PATH. Remove or update the variable.', 500)]
+    : undefined;
   const version = await runCommand(executable, ['--version'], {
     timeoutMs: VERSION_TIMEOUT_MS,
     maxOutput: 64 * 1024,
@@ -114,6 +122,7 @@ export async function checkProvider(
       state: 'unhealthy',
       auth: 'not_applicable',
       error: redactDiagnostic(version.error),
+      ...(warnings ? { warnings } : {}),
       loginHint: loginHint(provider),
       installHint: installHint(provider),
     };
@@ -131,6 +140,7 @@ export async function checkProvider(
       error: version.timedOut
         ? 'Timed out while running ' + command + ' --version'
         : redactDiagnostic(version.stderr || version.stdout || 'Exited with code ' + version.exitCode),
+      ...(warnings ? { warnings } : {}),
       loginHint: loginHint(provider),
       installHint: installHint(provider),
     };
@@ -164,6 +174,7 @@ export async function checkProvider(
     auth: auth.state,
     version: versionText ? redactDiagnostic(versionText, 160) : undefined,
     error: auth.error,
+    ...(warnings ? { warnings } : {}),
     loginHint: loginHint(provider),
   };
 }

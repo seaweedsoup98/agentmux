@@ -96,12 +96,14 @@ export function claudeStaticCatalog(observedAt = new Date().toISOString()): Agen
   };
 }
 
-async function requireExecutable(kind: ProviderName): Promise<string> {
-  const found = await discoverExecutable(kind);
+async function requireExecutable(kind: ProviderName, env?: NodeJS.ProcessEnv): Promise<string> {
+  const found = await discoverExecutable(kind, env);
   if (found.executable) return found.executable;
-  throw new AgentCatalogError('not_installed', found.invalidOverride
-    ? found.override + ' does not point to an executable file'
-    : KIND_LABELS[kind] + ' CLI (' + found.command + ') was not found on PATH');
+  throw new AgentCatalogError('not_installed', found.staleOverride
+    ? found.staleOverride.envVar + ' does not point to an executable file (' + found.staleOverride.path + ') and ' + found.command + ' was not found on PATH'
+    : found.invalidOverride
+      ? found.override + ' does not point to an executable file'
+      : KIND_LABELS[kind] + ' CLI (' + found.command + ') was not found on PATH');
 }
 
 async function withProbeDir<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
@@ -117,7 +119,7 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
     let command = options.command;
     let executable: string | undefined;
     if (!command) {
-      if (kind === 'antigravity') command = executable = await requireExecutable(kind);
+      if (kind === 'antigravity') command = executable = await requireExecutable(kind, options.env);
       else command = ACP_PACKAGES[kind].command;
     }
     const args = options.args ?? (kind === 'antigravity' ? ['acp', '--sandbox'] : []);
@@ -135,7 +137,7 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
   }
 
   if (kind === 'codex') {
-    const executable = await requireExecutable(kind);
+    const executable = await requireExecutable(kind, options.env);
     const result = await withProbeDir((cwd) => readCodexModels(executable, Math.min(timeoutMs, 30_000), cwd));
     if (!result.models.length) throw new AgentCatalogError('probe_failed', 'Codex model/list failed: ' + (result.note ?? 'no models'));
     const efforts = new Set<string>();
@@ -153,7 +155,7 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
   }
 
   if (kind === 'antigravity') {
-    const executable = await requireExecutable(kind);
+    const executable = await requireExecutable(kind, options.env);
     let models;
     try { models = (await inspectProviderModels('antigravity', undefined, executable)).models; } catch (error) {
       throw new AgentCatalogError('probe_failed', message(error));
@@ -165,7 +167,7 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
     return { catalog, transport, source: 'agy-models', executable };
   }
 
-  const executable = await requireExecutable(kind);
+  const executable = await requireExecutable(kind, options.env);
   return { catalog: claudeStaticCatalog(), transport, source: 'static', executable,
     note: 'Claude Code CLI aliases and current model IDs; no account catalog is queried.' };
 }
