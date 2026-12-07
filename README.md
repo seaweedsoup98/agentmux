@@ -526,7 +526,7 @@ This keeps parallel writers reproducible while leaving integration authority wit
 - `queued` is persisted but not started, `running` is claimed, and `unknown` means execution may have had side effects before the broker disappeared. Never blindly replay unknown work.
 - A `wait` timeout does not cancel the job. Use `kill` to request termination and cancel queued turns, then verify completion before workspace cleanup.
 - A provider path override (`AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`) that points to a missing file falls back to the CLI on PATH; `doctor` and the tray warn about the stale variable.
-- Upgrade from 0.2.x: a 0.3 host that finds an idle 0.2 broker stops it and starts its own. A broker with pending work is left running and reported; let it finish, then retry. `agentmux doctor` and the tray warn when a host still launches another AgentMux version (an old checkout or a missing file); run `agentmux setup` from the version you want and restart the host. Setup updates an existing Claude Code user entry in place, keeping its env.
+- Upgrading (0.2.x or 0.3.0 to 0.4): a 0.4 host that finds an idle broker of another protocol stops it and starts its own. A broker with pending work is left running and reported; let it finish, then retry. `agentmux doctor` and the tray warn when a host still launches another AgentMux version (an old checkout or a missing file); run `agentmux setup` from the version you want and restart the host. Setup updates an existing Claude Code user entry in place, keeping its env.
 - Upgrade from 0.1.x: close old hosts and let their broker exit before starting 0.2.0. The new runtime refuses incompatible broker protocols.
 
 ## Access modes

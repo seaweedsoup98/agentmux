@@ -534,7 +534,7 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 - `queued`는 저장되었으나 미실행, `running`은 실행 대상으로 확정된 상태, `unknown`은 장애 이전 실행 결과가 불확실한 상태입니다. 불확실한 작업을 자동 재실행하지 않습니다.
 - `wait`의 timeout은 실행을 취소하지 않습니다. `kill`로 취소를 요청하고 실행 종료를 확인한 뒤 workspace를 정리합니다.
 - provider 경로 override(`AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`)가 없는 파일을 가리키면 PATH의 CLI를 대신 사용하고, `doctor`와 tray가 오래된 변수를 경고합니다.
-- 0.2.x에서 업데이트: 0.3 host는 idle 상태의 0.2 broker를 찾으면 종료하고 자신의 broker를 시작합니다. 진행 중인 작업이 있는 broker는 그대로 두고 알려 줍니다. 작업이 끝난 뒤 다시 시도하세요. host가 아직 다른 AgentMux 버전(오래된 checkout 또는 없는 파일)을 실행하면 `agentmux doctor`와 tray가 경고합니다. 원하는 버전에서 `agentmux setup`을 실행하고 host를 다시 시작하세요. setup은 기존 Claude Code user entry를 env를 유지한 채 그 자리에서 갱신합니다.
+- 0.2.x 또는 0.3.0에서 0.4로 업데이트: 0.4 host는 다른 protocol의 idle broker를 찾으면 종료하고 자신의 broker를 시작합니다. 진행 중인 작업이 있는 broker는 그대로 두고 알려 줍니다. 작업이 끝난 뒤 다시 시도하세요. host가 아직 다른 AgentMux 버전(오래된 checkout 또는 없는 파일)을 실행하면 `agentmux doctor`와 tray가 경고합니다. 원하는 버전에서 `agentmux setup`을 실행하고 host를 다시 시작하세요. setup은 기존 Claude Code user entry를 env를 유지한 채 그 자리에서 갱신합니다.
 - 0.1.x에서 업데이트할 때는 기존 host를 닫고 이전 broker가 종료된 뒤 0.2.0을 시작합니다. 비호환 broker protocol은 거부됩니다.
 
 ## Access mode

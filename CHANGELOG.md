@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0
+
 - Claude Code CLI jobs record context-window usage and cost, like ACP and Codex jobs, so the tray shows usage for Claude sessions. The fill is taken from the last model call of the run; the cost is the session total.
 - Claude Code workers load only the AgentMux MCP server instead of every MCP server in the user's Claude settings. With a large personal MCP setup this cut a one-word worker turn from about 176k to 16k tokens of context. `agentmux agents worker-mcp claude user` keeps the user's servers.
 - The worker MCP preference lives in `~/.agentmux/settings.json`, so setting it no longer creates `agents.json` (which switches model resolution to registered agents only). A settings or config failure is reported as a job warning instead of being silent.
