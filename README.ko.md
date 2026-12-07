@@ -33,7 +33,8 @@ agentmux doctor
 - **기존 agent UI를 그대로 사용합니다.** 별도의 multi-agent dashboard가 필요하지 않습니다. Codex, Claude Code, Antigravity 중 지금 쓰는 도구가 그대로 control tower가 됩니다.
 - **하나의 작업에서 provider를 섞어 쓸 수 있습니다.** Codex가 Claude Code나 Antigravity에 일을 맡길 수 있고, managed agent가 다시 다른 provider의 child agent를 만들 수도 있습니다.
 - **native conversation을 유지합니다.** Codex의 `thread_id`, Claude의 `session_id`, Antigravity의 `conversation_id`를 보존하므로 같은 provider-native session에서 이어서 작업할 수 있습니다.
-- **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, message, delegation, orchestration event는 MCP/UI process가 재시작되어도 유지됩니다.
+- **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, job과 message는 MCP/UI process가 재시작되어도 유지됩니다.
+- **호출하는 agent의 토큰을 아낍니다.** MCP tool은 13개(정의 약 1.6k 토큰)이고, `spawn`은 worker가 45초 안에 끝나면 같은 호출에서 결과를 돌려줍니다.
 - **병렬 작업의 파일 충돌을 줄일 수 있습니다.** 쓰기 권한이 있는 agent들을 Git worktree로 분리하고, 변경사항을 base workspace에 적용하기 전에 diff/apply를 명시적으로 검토할 수 있습니다.
 - **기존 provider 인증을 그대로 사용합니다.** agentmux는 설치된 provider CLI를 호출하며 provider credential 자체를 저장하지 않습니다.
 - **세 환경을 같은 명령으로 설정합니다.** Direct MCP와 개인 skill을 공통 지원하고 native plugin은 선택 사항입니다.
@@ -71,7 +72,7 @@ Claude Code에게 isolated worktree에서 구현을 맡겨.
 
 ### 오래 걸리는 위임 작업
 
-한 UI에서 작업을 시작한 뒤 해당 UI나 MCP process가 종료되더라도 local broker가 실행 소유권을 유지할 수 있습니다. 이후 shared state, job, delegation, event API를 통해 다시 확인할 수 있습니다.
+한 UI에서 작업을 시작한 뒤 해당 UI나 MCP process가 종료되더라도 local broker가 실행 소유권을 유지할 수 있습니다. 이후 job ID로 `wait`를 호출해 다시 확인할 수 있습니다.
 
 ## 등록된 agent (0.3)
 
@@ -107,9 +108,9 @@ Registry(`~/.agentmux/agents.json`)가 없으면 v0.2처럼 설치된 모든 pro
 | Codex | Codex app-server (공식 JSON-RPC) | `thread_id` | ✓ |
 | Claude Code | headless CLI (`claude -p`, 0.2와 동일), `claude-agent-acp` 선택 사항 | `session_id` | – |
 
-관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job(`status`, `wait`, `team_status`)과 event stream에 기록됩니다.
+관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job과 state의 event journal에 기록되며, `wait`가 현재 활동을 보여 줍니다.
 
-Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다. 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker는 `--strict-mcp-config`를 쓰고, Codex worker는 내 MCP server, plugin, ChatGPT app을 끄고 AgentMux를 실행 중인 버전으로 지정한 채 thread를 시작합니다(`config.toml`은 바뀌지 않고, service tier 같은 다른 설정은 유지됩니다). worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user` 또는 `agentmux agents worker-mcp codex user`를 실행하고, 기본값으로 돌리려면 `... agentmux`를 실행하세요. 다른 transport로 등록한 Codex는 내 server를 그대로 불러옵니다. 이 설정은 agent registry와 별도로 `~/.agentmux/settings.json`에 저장됩니다. 다른 ACP worker(자체 설정에 AgentMux가 이미 등록된 AGY 제외)는 session에서 AgentMux server를 받으므로 `whoami`, `message_send`, `spawn`도 호출할 수 있습니다.
+Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다. 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker는 `--strict-mcp-config`를 쓰고, Codex worker는 내 MCP server, plugin, ChatGPT app을 끄고 AgentMux를 실행 중인 버전으로 지정한 채 thread를 시작합니다(`config.toml`은 바뀌지 않고, service tier 같은 다른 설정은 유지됩니다). worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user` 또는 `agentmux agents worker-mcp codex user`를 실행하고, 기본값으로 돌리려면 `... agentmux`를 실행하세요. 다른 transport로 등록한 Codex는 내 server를 그대로 불러옵니다. 이 설정은 agent registry와 별도로 `~/.agentmux/settings.json`에 저장됩니다. 다른 ACP worker(자체 설정에 AgentMux가 이미 등록된 AGY 제외)는 session에서 AgentMux server를 받으므로 `message_send`와 `spawn`도 호출할 수 있습니다.
 
 ### 부모 agent가 승인
 
@@ -117,6 +118,7 @@ Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시
 
 - Access ceiling이 먼저 결정합니다. read-only worker의 쓰기는 항상 거부되고, `full` worker는 자동 승인됩니다.
 - 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. `allow_always`는 full access 부모에게만 제시됩니다.
+- `permission_respond(..., remember=true)`로 승인하면 그 worker의 같은 종류 요청(예: 구현 worker의 셸 명령)은 이후 자동 승인됩니다. access ceiling은 그대로이며, workspace 밖 변경은 계속 묻습니다.
 - 10분 안에 답이 없으면 자동으로 거부됩니다.
 
 ### 실행해두고 이어서 대화하기 (Claude Code)
@@ -152,30 +154,27 @@ Tray에서 agent를 등록·해제하고(기본 모델과 thought level 선택),
        worker      worker        worker
 ```
 
-interactive host는 외부 control tower로 남을 수 있고, managed agent가 다시 child agent들을 감독하는 구조도 가능합니다. agentmux는 별도의 UI를 만드는 대신 shared session, delegation, messaging, event, execution, workspace layer를 제공합니다.
+interactive host는 외부 control tower로 남을 수 있고, managed agent가 다시 child agent들을 감독하는 구조도 가능합니다. agentmux는 별도의 UI를 만드는 대신 shared session, messaging, execution, workspace layer를 제공합니다.
 
 > **상태:** early alpha입니다. 0.3 native transport는 Windows에서 AGY 1.5.21(ACP)과 Codex 0.155.1(app-server)로 실제 검증했고, Claude Code 실제 검증은 아직입니다. CLI 명령은 앞으로 일부 변경될 수 있습니다.
 
 ## 현재 제공 범위
 
-MCP server는 provider-neutral session API를 제공합니다.
+MCP server는 tool 13개를 제공합니다.
 
-- `spawn` / `spawn_many` — 하나 이상의 agent session을 만들고 job을 비동기로 시작
-- `send` — 같은 provider-native conversation을 이어서 실행
-- `whoami` — managed worker 또는 독립 MCP mailbox identity 확인
+- `spawn` / `spawn_many` — worker 하나 또는 여러 개를 시작. 호출마다 최대 45초(`wait_ms`) 기다렸다가 결과나 실행 중인 job을 반환
+- `send` — 같은 provider-native conversation을 이어서 실행하고 응답을 기다림
+- `wait` — job을 최대 45초 기다림. 끝난 job은 결과를, 실행 중인 job은 현재 활동을 반환
+- `list` — 내 worker와 이름 붙은 host session 목록
+- `kill` — worker의 실행 중·대기 중 작업을 취소하고 종료
+- `recover` — 중단된 job의 명시적 재시도·재개·인수인계
+- `message_send` / `inbox` — worker, 부모(`"parent"`), 이름 붙은 host 간 메시지. `inbox`는 반환한 메시지를 읽음으로 표시
 - `session_register` — 직접 연 host를 이름으로 연결(필요한 경우만)
-- `message_send`, `inbox`, `message_ack` — worker 및 독립 host 간 메시지 저장·수신 대기·확인
-- `delegate`, `delegation_list`, `delegation_accept`, `delegation_complete`, `delegation_cancel` — 명시적인 작업 위임과 소유권 추적
-- `events` / `events_wait` — MCP host 간 공유되는 durable ordered orchestration history
-- `status` — agent와 최신 job 상태 확인
-- `result` / `wait` — 결과 조회 또는 여러 job 대기
-- `list` — local session 목록
-- `kill` — 실행 중 job 취소 및 session 종료
-- `team_create`, `team_status`, `team_list` — session 그룹과 supervision 구조 관리
-- `providers` — 실제 실행 owner의 CLI·인증·capability·관측 quota·cooldown 확인
-- `models` — provider model 이름 확인. Antigravity는 `agy models`에서 실제 목록을 동적으로 읽고 자연어식 모델명을 canonical slug로 해석
-- `doctor` — broker/host 상태 및 MCP 설정 비교
-- `recover` — 중단 job의 명시적 재시도·재개·인수인계
+- `permission_respond` — worker의 권한 요청에 응답. `remember: true`면 그 worker의 같은 종류 요청을 이후 자동 승인
+- `providers` — 설치·로그인·cooldown 상태, `usage=true`면 남은 할당량
+- `workspace` — worker의 isolated worktree 상태 확인, diff, 적용, 정리
+
+응답은 짧은 JSON입니다. 끝난 job은 응답(또는 오류와 복구 방법)과 native session ID, 실행 중인 job은 활동 한 줄입니다. 진단과 모델 목록은 CLI의 `agentmux doctor`, `agentmux agents models`로 확인합니다.
 
 각 provider의 native session ID를 그대로 보존합니다.
 
@@ -202,7 +201,7 @@ agentmux team
  `- Codex researcher
 ```
 
-managed agent도 child를 감독할 수 있습니다. provider subprocess는 `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID`, `AGENTMUX_ROLE`을 상속합니다. 해당 coding agent가 설정된 agentmux MCP server를 실행하면 `whoami`가 inherited identity를 해석하고, nested `spawn`은 자동으로 같은 team 안에 child를 만듭니다.
+managed agent도 child를 감독할 수 있습니다. provider subprocess는 `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID`, `AGENTMUX_ROLE`을 상속합니다. 해당 coding agent가 설정된 agentmux MCP server를 실행하면 nested `spawn`은 자동으로 같은 team 안에 child를 만들고, `"parent"`로 보낸 `message_send`는 자신을 시작한 agent에게 전달됩니다.
 
 managed agent의 권한은 team 단위로 제한됩니다. 같은 team의 agent를 확인하고 메시지를 보낼 수 있으며, 자신의 inbox만 읽고 자신 또는 descendant만 중지할 수 있습니다. 반면 inherited agent ID가 없는 외부 Codex/Claude Code/Antigravity UI는 unrestricted control tower로 동작합니다.
 
@@ -214,7 +213,7 @@ provider job은 기본적으로 job을 시작한 MCP stdio process가 아니라 
 
 broker는 local Unix socket 또는 Windows named pipe와 state별 capability token을 사용하며, 일정 시간 idle 상태가 지속되면 자동 종료됩니다.
 
-broker를 시작하지 못하면 agentmux는 MCP-owned execution으로 fallback하며, `runtime_status`에서 현재 mode를 확인할 수 있습니다. `AGENTMUX_EXECUTION=local`을 설정하면 이 fallback 방식을 명시적으로 강제할 수 있습니다.
+broker를 시작하지 못하면 agentmux는 MCP-owned execution으로 fallback하며, `agentmux doctor`에서 현재 mode를 확인할 수 있습니다. `AGENTMUX_EXECUTION=local`을 설정하면 이 fallback 방식을 명시적으로 강제할 수 있습니다.
 
 ## 요구사항
 
@@ -410,7 +409,6 @@ local agentmux MCP process들은 동일한 state store를 공유합니다. read�
 MCP server가 host에 등록되어 있으면 host agent에게 자연어로 다음처럼 요청할 수 있습니다.
 
 ```text
-이 작업을 위한 team을 만들어.
 Antigravity agent 두 개를 띄워서 이 repository를 서로 독립적으로 리뷰하게 해.
 그 다음 Codex agent 하나를 사용해서 두 결과를 비교하고 공통 결론을 정리해.
 ```
@@ -419,7 +417,7 @@ host는 계속 control tower 역할을 하고, `agentmux`는 runtime/session lay
 
 ### Agent-to-agent messaging
 
-managed child는 `whoami`로 자신과 team을 확인하고, `team_status`로 peer를 볼 수 있습니다. `send`는 자신의 managed session을 이어서 실행하거나 external control tower가 session을 resume하는 용도입니다. peer-to-peer 작업 전달에는 attributed message 또는 tracked delegation을 사용합니다.
+`send`는 자신의 managed session을 이어서 실행하거나 external control tower가 session을 resume하는 용도입니다. 같은 team의 peer와는 message로 소통합니다. worker는 `message_send(to_agent_id="parent", ...)`로 자신을 시작한 agent나 host에 보고합니다.
 
 ```text
 message_send(
@@ -429,59 +427,15 @@ message_send(
 )
 ```
 
-message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남습니다. managed worker의 `wake=true`만 다음 turn을 FIFO 대기열에 등록합니다. 독립 host에는 inbox로 전달합니다. 등록이나 실행 시작은 읽음 확인과 다릅니다. `message_ack` 또는 `inbox(mark_read=true)`로 확인합니다.
+message는 delivery 전에 state에 저장됩니다. `wake=false`면 peer inbox에 unread 상태로 남고, `inbox`는 읽지 않은 메시지를 반환하면서 읽음으로 표시합니다. managed worker의 `wake=true`만 다음 turn을 FIFO 대기열에 등록하며, 그 turn이 메시지를 전달합니다. 독립 host에는 inbox로 전달합니다.
 
-wake job은 detached broker가 소유하므로 이를 시작한 MCP host보다 오래 실행될 수 있습니다. 현재 turn이 결과에 의존한다면 `wait`를 호출하고, 그렇지 않다면 위임된 작업을 계속 실행시킨 뒤 job status나 durable event stream으로 나중에 확인할 수 있습니다.
-
-```text
-inbox(unread_only=true)
-message_ack(message_ids=["msg_..."])
-```
-
-별도의 agentmux UI 없이도 agent 간 통신이 가능합니다.
-
-### Tracked delegation
-
-단순 coordination에는 message를 사용하고, 작업의 소유권과 완료 상태를 관리해야 할 때는 delegation을 사용합니다.
-
-```text
-delegate(
-  to_agent_id="<specialist>",
-  task="provider adapter를 검토하고 구체적인 결함을 보고해.",
-  wake=true
-)
-```
-
-delegation은 target이 수락하기 전 `pending`, 작업 중에는 `active`, 완료되면 `completed` 또는 `canceled`가 됩니다. `wake=true`면 message, delegation, queued turn을 하나의 transaction에서 연결합니다. turn이 실행 대상으로 확정되거나 명시적으로 수락되면 delegation이 active가 됩니다.
-
-managed agent는 같은 team 안에서만 delegation할 수 있습니다. assigned agent가 명시적으로 accept/complete할 수 있고, sender 또는 receiver는 terminal state가 아닌 delegation을 cancel할 수 있습니다. delegation transition은 durable event stream에도 기록됩니다.
-
-### Durable orchestration event
-
-중요한 lifecycle transition은 process-safe ordered event stream에도 기록됩니다. event는 monotonic `seq` cursor를 사용하며 team 생성, agent spawn/stop, job create/start/complete/cancel, message delivery/read/wake, workspace integration, bounded provider progress 등을 포함합니다.
-
-```text
-events(after_seq=0, team_id="<team>")
-events_wait(after_seq=42, timeout_ms=30000)
-```
-
-`events_wait`는 tight polling 대신 bounded long-poll을 사용합니다. cursor도 동일한 transactional state store에 저장되므로 Codex UI, Claude Code UI, Antigravity UI, nested managed agent가 서로 다른 agentmux MCP process에 연결되어 있어도 같은 orchestration history를 볼 수 있습니다. managed agent는 자신의 team 범위로 제한됩니다.
-
-event stream은 의도적으로 metadata 중심입니다. message body, assistant text delta, command 내용, raw provider stdout은 event에 복제하지 않습니다. 상세 내용은 inbox/job API에 남습니다.
-
-provider adapter는 필요한 structured progress만 정규화합니다.
-
-- Codex `exec --json`: response text를 제외한 item start/completion
-- Claude Code `stream-json`: tool-use / tool-result transition
-- Antigravity `stream-json`: response 외 step state transition
-
-이들은 `provider.progress`, `provider.tool_started`, `provider.tool_completed` event로 저장됩니다. 1초 이내의 완전히 동일한 중복 event는 합쳐지고, durable event journal은 무한히 커지지 않도록 bounded 상태로 유지됩니다.
+spawn, job, message, workspace 반영, provider progress 같은 lifecycle transition은 state 파일의 순서 있는 bounded event journal에도 기록됩니다. metadata만 기록하며 message 본문이나 provider 출력은 복사하지 않습니다.
 
 ## 기존 agent UI 안에서 완료 확인 및 통신
 
-별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`와 `wait`를 사용합니다. 실제 도구 활동, 공개 부분 응답, 최종 상태를 반환합니다. host가 progress token을 제공하면 MCP 진행 알림을 보내며, Control Tower는 5초 단위로 대기하면서 새로 관측한 활동을 메시지로 알립니다. Progress token 없이 대기 시간을 생략하면 기본값은 5초입니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
+별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`를 사용합니다. `spawn`, `spawn_many`, `send`는 최대 45초(흔한 MCP client의 60초 tool 제한시간보다 짧게) 기다렸다가 결과를 반환합니다. 더 오래 걸리면 현재 활동과 함께 `running`으로 돌아오고, control tower는 끝날 때까지 `wait`(기본 45초)를 호출합니다. progress token을 보내는 host는 진행 알림도 받습니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
 
-MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. 전체 결과는 `result`에서 조회하고 수신 확인은 명시적으로 처리합니다. 요청자가 먼저 turn을 끝내도 메시지는 다음 inbox 호출까지 보존됩니다.
+MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. `wait`(또는 바로 결과를 받은 `spawn`)가 이미 그 요청자에게 결과를 돌려줬다면 종료 메시지는 읽음으로 표시되어 같은 결과가 두 번 전달되지 않습니다. 요청자가 먼저 turn을 끝내면 메시지는 다음 inbox 호출까지 읽지 않은 상태로 남습니다.
 
 ### 직접 연 독립 agent끼리 소통
 
@@ -492,11 +446,11 @@ MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전�
 - Codex: "reviewer에게 내 formulation을 검토하라고 메시지를 보내."
 - AGY: "발견한 반례를 optimizer에게 전달해."
 
-host가 `session_register(name,provider)`, 기존 `list`, `message_send(to_agent_id,message)`, `inbox(wait_ms,mark_read)`를 호출합니다. 등록한 이름이나 ID를 주소로 사용합니다. 주소는 MCP 연결에 묶이며 provider-native conversation ID가 아닙니다. 여러 채팅이 동일한 MCP 연결을 공유하면 구분할 수 없으므로 독립 프로세스에서 서로 다른 mailbox ID가 생성되는지 확인합니다. 기존 연결이 종료된 후 명시적 session_id로 재연결할 수 있습니다.
+host가 `session_register(name,provider)`, 기존 `list`, `message_send(to_agent_id,message)`, `inbox(wait_ms)`를 호출합니다. 등록한 이름이나 ID를 주소로 사용합니다. 주소는 MCP 연결에 묶이며 provider-native conversation ID가 아닙니다. 여러 채팅이 동일한 MCP 연결을 공유하면 구분할 수 없으므로 독립 프로세스에서 서로 다른 mailbox ID가 생성되는지 확인합니다. 기존 연결이 종료된 후 명시적 session_id로 재연결할 수 있습니다.
 
-수신 host는 inbox에서 한 번에 최대 60초 대기하고, 사용자가 허용한 범위 안에서 반복합니다. 읽음 확인 전까지 메시지가 남습니다. 종료되거나 대기하지 않는 세션도 다음 MCP inbox 요청에서 메시지를 받습니다. 표준 MCP만으로 모든 native UI에서 새 model turn을 강제 시작할 수는 없습니다. `wake=true`는 managed worker에만 적용되며 독립 host에서는 메시지를 저장하고 wake 미지원 사실을 반환합니다. 세션 강제 인수, 키보드 입력 조작, 비공개 API, 상시 모델 polling, 자동 회신 루프는 사용하지 않습니다.
+수신 host는 inbox에서 한 번에 최대 60초 대기하고, 사용자가 허용한 범위 안에서 반복합니다. `inbox`가 반환하기 전까지 메시지가 남습니다. 종료되거나 대기하지 않는 세션도 다음 MCP inbox 요청에서 메시지를 받습니다. 표준 MCP만으로 모든 native UI에서 새 model turn을 강제 시작할 수는 없습니다. `wake=true`는 managed worker에만 적용되며 독립 host에서는 메시지를 저장하고 wake 미지원 사실을 반환합니다. 세션 강제 인수, 키보드 입력 조작, 비공개 API, 상시 모델 polling, 자동 회신 루프는 사용하지 않습니다.
 
-MCP status/result로 provider-native ID와 workspace, 활동을 확인합니다. 종료된 대화는 지원되는 native UI에서 볼 수 있으며 동시에 같은 세션을 재개하지 않습니다. Windows의 AgentMux 소유 하위 프로세스는 숨김 창 설정을 사용하되 native 로그인·승인 UI는 provider가 관리합니다.
+job 결과에 provider-native session ID가 포함됩니다. 종료된 대화는 지원되는 native UI에서 볼 수 있으며 동시에 같은 세션을 재개하지 않습니다. Windows의 AgentMux 소유 하위 프로세스는 숨김 창 설정을 사용하되 native 로그인·승인 UI는 provider가 관리합니다.
 
 ## Workspace isolation
 
@@ -511,16 +465,16 @@ worktree는 Git `HEAD`에서 생성되며 정확한 base commit을 agent session
 control tower는 isolated writable work를 명시적으로 확인하고 반영할 수 있습니다.
 
 ```text
-workspace_status(agent_id="<agent>")
-workspace_diff(agent_id="<agent>")
-workspace_apply(agent_id="<agent>")
+workspace(action="status", agent_id="<agent>")
+workspace(action="diff", agent_id="<agent>")
+workspace(action="apply", agent_id="<agent>")
 kill(agent_id="<agent>")
-workspace_cleanup(agent_id="<agent>", force=true)
+workspace(action="cleanup", agent_id="<agent>", force=true)
 ```
 
-`workspace_diff`는 temporary Git index를 이용해 하나의 base-relative patch를 만듭니다. committed, staged, unstaged, deleted, untracked file을 포함하면서 agent의 실제 index는 변경하지 않습니다.
+`diff`는 temporary Git index를 이용해 하나의 base-relative patch를 만듭니다. committed, staged, unstaged, deleted, untracked file을 포함하면서 agent의 실제 index는 변경하지 않습니다.
 
-`workspace_apply`는 external control tower에서만 사용할 수 있으며 dirty base repository를 거부하고 `git apply --check`를 실행합니다. 자동 merge는 수행하지 않습니다.
+`apply`는 external control tower에서만 사용할 수 있으며 dirty base repository를 거부하고 `git apply --check`를 실행합니다. 자동 merge는 수행하지 않습니다.
 
 cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree는 명시적인 `force=true`가 필요합니다.
 
@@ -564,8 +518,8 @@ Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom age
 runtime을 작게 유지하기 위해 agentmux는 다음 기능을 의도적으로 추가하지 않습니다.
 
 - 별도 multi-agent UI — 기존 Codex, Claude Code, Antigravity UI를 그대로 사용
-- workflow/task-DAG DSL — nested agent와 tracked delegation으로 작업 ownership을 표현
-- 두 번째 push/message transport — `events_wait`을 shared long-poll primitive로 사용
+- workflow/task-DAG DSL — nested agent, `send`, message로 작업 ownership을 표현
+- tracked delegation이나 event stream tool — tool 목록을 작게 유지하려고 0.5에서 제거
 - 자동 worktree merge — control tower가 isolated change를 직접 확인하고 적용
 - core 내부의 provider-specific workflow abstraction — provider adapter는 execution/session/progress normalization까지만 담당
 

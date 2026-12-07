@@ -138,6 +138,27 @@ test('ACP worker: permission requests go to the parent, and the access ceiling r
   } finally { await restore(); }
 });
 
+test("ACP worker: a remembered approval answers the same worker's later requests of that kind", async () => {
+  const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
+  try {
+    const { agent, job } = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
+    let asked;
+    for (let i = 0; i < 40 && !asked; i++) asked = (await manager.wait([job.id], 1000)).permissions;
+    await manager.permissionRespond(asked![0].id, 'ok', true);
+    assert.equal((await finish(manager, job.id)).jobs[0].response, 'decision=ok');
+    const again = await manager.send(agent.id, 'PERMISSION please');
+    const second = await manager.wait([again.id], 15000);
+    assert.equal(second.permissions, undefined, 'the parent is not asked again');
+    assert.match(second.jobs[0].response ?? '', /^decision=(ok|always)$/);
+
+    const other = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
+    let otherAsked;
+    for (let i = 0; i < 40 && !otherAsked; i++) otherAsked = (await manager.wait([other.job.id], 1000)).permissions;
+    assert.ok(otherAsked?.length, 'another worker still asks');
+    await manager.permissionRespond(otherAsked![0].id, 'no');
+  } finally { await restore(); }
+});
+
 test('ACP worker: kill cancels a running turn', async () => {
   const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
   try {

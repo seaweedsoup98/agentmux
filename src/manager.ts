@@ -1031,7 +1031,7 @@ export class AgentManager {
   }
 
   /** Answer a worker's permission request (the parent agent or an external control tower). */
-  async permissionRespond(requestId: string, optionId: string): Promise<PendingPermission> {
+  async permissionRespond(requestId: string, optionId: string, remember = false): Promise<PendingPermission> {
     return this.store.transaction((state) => {
       const caller = this.caller(state);
       const permission = state.permissions?.[requestId];
@@ -1040,7 +1040,7 @@ export class AgentManager {
         id: caller?.id ?? (this.mcpConnection ? this.actor(state) : undefined),
         access: caller?.access,
         unrestricted: !caller,
-      });
+      }, remember);
     });
   }
 

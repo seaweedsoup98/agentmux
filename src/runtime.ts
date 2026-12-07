@@ -16,7 +16,7 @@ import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
-import { accessFor, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
+import { accessFor, allowOnceDecision, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
 import type { NormalizedUpdate, PermissionDecision, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
@@ -542,6 +542,15 @@ export class JobRuntime {
           detail:{automatic:true,reason:policy.reason,outcome:policy.decision.outcome==='selected'?policy.decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
       }).catch(() => undefined);
       return policy.decision;
+    }
+    const remembered = (await this.store.load().catch(() => undefined))?.agents[agent.id]?.approvedKinds;
+    if (remembered?.includes(request.toolCall.kind ?? 'tool')) {
+      const decision = allowOnceDecision(request);
+      await this.store.transaction(state => {
+        appendEvent(state,{type:'permission.resolved',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId:agent.id,jobId,
+          detail:{automatic:true,reason:'approved earlier for this session',outcome:decision.outcome==='selected'?decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
+      }).catch(() => undefined);
+      return decision;
     }
     const created = await this.store.transaction(state => createPermission(state, {
       agentId: agent.id, jobId, request, ownerMode: this.owner.mode, ownerPid: this.owner.pid, ownerInstanceId: this.owner.instanceId,

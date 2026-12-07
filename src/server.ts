@@ -38,7 +38,7 @@ export function brief(job: AgentJob, progress?: JobProgress) {
 }
 
 function permission(p: PendingPermission) {
-  return clean({ id: p.id, job: p.jobId, agent: p.agentId, tool: p.toolCall.title ?? p.toolCall.kind, paths: p.toolCall.paths,
+  return clean({ id: p.id, job: p.jobId, agent: p.agentId, kind: p.toolCall.kind, tool: p.toolCall.title, paths: p.toolCall.paths,
     input: p.toolCall.input, options: p.options.map(o => o.optionId), expires: p.expiresAt });
 }
 
@@ -211,10 +211,10 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('permission_respond', {
-    description: 'Answer a worker\'s permission request with one of its option ids (allow_once, reject_once, ...). Unanswered requests are rejected after 10 minutes.',
-    inputSchema: z.object({ request_id: z.string().min(1), option_id: z.string().min(1) }),
-  }, async ({ request_id, option_id }) => {
-    try { const p = await manager.permissionRespond(request_id, option_id); return text(clean({ id: p.id, status: p.status, option: p.optionId })); }
+    description: 'Answer a worker\'s permission request with one of its option ids. remember=true with an approval also approves that worker\'s later requests of the same kind, within its access. Unanswered requests are rejected after 10 minutes.',
+    inputSchema: z.object({ request_id: z.string().min(1), option_id: z.string().min(1), remember: z.boolean().default(false) }),
+  }, async ({ request_id, option_id, remember }) => {
+    try { const p = await manager.permissionRespond(request_id, option_id, remember); return text(clean({ id: p.id, status: p.status, option: p.optionId })); }
     catch (error) { return failure(error); }
   });
 

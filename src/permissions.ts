@@ -170,6 +170,7 @@ export function settlePermission(state: AgentmuxState, id: string, now = Date.no
 export function respondPermission(
   state: AgentmuxState, id: string, optionId: string,
   responder: { id?: string; access?: AccessMode; unrestricted: boolean },
+  remember = false,
 ): PendingPermission {
   const permission = state.permissions?.[id];
   if (!permission) throw new Error('Unknown permission request: ' + id);
@@ -185,6 +186,9 @@ export function respondPermission(
     throw new Error('Your ' + responder.access + ' access cannot approve a ' + needed + ' action (' + (permission.toolCall.kind ?? 'tool') + ')');
   }
   permission.status = allow ? 'approved' : 'rejected';
+  // A remembered approval covers this worker's later requests of the same kind, still within its access ceiling.
+  const worker = state.agents[permission.agentId];
+  if (allow && remember && worker) worker.approvedKinds = [...new Set([...(worker.approvedKinds ?? []), permission.toolCall.kind ?? 'tool'])];
   permission.optionId = optionId;
   permission.decidedBy = responder.id ?? 'external';
   permission.resolvedAt = new Date().toISOString();
