@@ -1,7 +1,8 @@
 import { isPendingJob,type AgentEvent,type AgentmuxState } from './types.js';
 import { redactDiagnostic } from './compatibility.js';
 
-const MAX_EVENTS = 20_000;
+/** The journal is diagnostic (no MCP tool reads it) and is rewritten with every state change. */
+const MAX_EVENTS = 5_000;
 
 export function appendEvent(
   state: AgentmuxState,

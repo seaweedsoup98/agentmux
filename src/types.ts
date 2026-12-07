@@ -197,6 +197,8 @@ export interface PendingPermission {
   createdAt: string;
   expiresAt: string;
   resolvedAt?: string;
+  /** When a background agentmux wait reported it to the host; it does not wake the host again. */
+  surfacedAt?: string;
   decidedBy?: string;
   optionId?: string;
   reason?: string;

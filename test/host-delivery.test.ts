@@ -143,6 +143,10 @@ test('agentmux wait returns early when a worker needs a permission decision', as
   assert.match(lines[0], /permission_respond/);
   assert.equal(JSON.parse(lines[1]).id, 'p_1');
   assert.equal(JSON.parse(lines[2]).status, 'running');
+  // A host that leaves the request open and waits again is not woken for it a second time.
+  const again: string[] = [];
+  assert.equal(await runWaitCommand(['j_1', '--timeout-s', '0.05'], line => again.push(line), { store, pollMs: 10 }), 0);
+  assert.match(again[0], /still running/);
 });
 
 test('agentmux wait rejects unknown jobs and needs at least one', async () => {

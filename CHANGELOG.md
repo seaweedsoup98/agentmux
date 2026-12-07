@@ -20,6 +20,12 @@
 - Workers reach whoever started them with `message_send` to `"parent"`. `inbox` marks what it returns as read; a wake turn carries its message; a result already returned by `wait` is not delivered again as an unread inbox receipt.
 - `permission_respond(remember=true)` approves that worker's later requests of the same kind (still within its access ceiling), so an implementer is not stopped on every shell command. Sandbox escalations always ask again.
 
+### Fixes from the design review
+- A job submitted while the broker was stopping for idleness stayed queued until some later call started a broker. The request is now retried against the next broker.
+- Lasting approvals (`allow_always`, Codex "accept for session") are offered only for full-access workers, and only to a parent with full access. Before, a control-tower host was offered them for any worker, after which the provider stopped asking and later requests skipped AgentMux's checks. `permission_respond(remember=true)` remains the way to approve repeated requests.
+- The background `agentmux wait` reports a permission request once. A host that leaves it open and waits again is no longer woken for it in a loop; it expires after 10 minutes as before.
+- The state file no longer grows forever: finished jobs older than 7 days (or beyond the newest 500), read messages older than 7 days, unread ones older than 30, unnamed host sessions gone for 7 days and journal entries older than 7 days are dropped. Running work, each worker's latest job and anything unread are kept. The file is written as compact JSON, and the journal holds at most 5,000 entries.
+
 ### Tray: one menu, visible quota
 - The dashboard window is gone. The right-click menu shows status, warnings (click to copy), remaining quota per provider with the reset time of the tightest window, running sessions, and the Agents submenu.
 - Quota is checked at start, every 5 minutes and when the menu opens (at most every 2 minutes), and is marked with its age once older than 10 minutes.

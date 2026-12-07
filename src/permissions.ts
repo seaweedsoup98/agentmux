@@ -80,9 +80,12 @@ export function createPermission(
   if (!parent && !state.hostSessions?.[recipientId]) return undefined;
   const now = input.now ?? Date.now();
   const createdAt = new Date(now).toISOString();
-  // Lasting approvals (allow_always or any non-standard approval kind) are offered only to a
-  // parent that could grant full access itself.
-  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || !parent || parent.access === 'full');
+  // Lasting approvals (allow_always, Codex acceptForSession or any non-standard approval kind) make
+  // the provider stop asking, so its later requests would skip AgentMux's checks. They are offered
+  // only for a full-access worker, and only to a parent that could grant full access itself. Other
+  // workers get repeated approvals through permission_respond(remember=true), which AgentMux checks.
+  const lasting = agent.access === 'full' && (!parent || parent.access === 'full');
+  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || lasting);
   if (!options.some((o) => !isRejectKind(o.kind))) return undefined;
   const permission: PendingPermission = {
     id: 'perm_' + randomUUID().replaceAll('-', '').slice(0, 12),

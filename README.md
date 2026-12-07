@@ -118,7 +118,7 @@ Claude Code and Codex (app-server transport) workers start with only the AgentMu
 When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` and the background `agentmux wait` command return early with it, a Codex host gets it as a queued message, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
 
 - The access ceiling decides first: read-only workers are never allowed to write; `full` workers are approved automatically.
-- A parent cannot approve beyond its own access. A Codex request to run outside its sandbox needs `full`. `allow_always` is offered only to parents with full access.
+- A parent cannot approve beyond its own access. A Codex request to run outside its sandbox needs `full`. Lasting approvals (`allow_always`, Codex "accept for session") are offered only for full-access workers whose parent also has full access; otherwise use `permission_respond(remember=true)`.
 - `permission_respond(..., remember=true)` also approves that worker's later requests of the same kind (for example every shell command of an implementer), still within its access ceiling; a change outside its workspace keeps asking.
 - Unanswered requests are rejected after 10 minutes.
 

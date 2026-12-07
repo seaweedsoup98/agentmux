@@ -124,7 +124,8 @@ test('ACP worker: permission requests go to the parent, and the access ceiling r
     assert.ok(asked?.length, 'wait should surface the pending permission');
     assert.equal(asked![0].toolCall.kind, 'edit');
     assert.deepEqual(asked![0].toolCall.paths, ['README.md']);
-    assert.ok(asked![0].options.some((o) => o.optionId === 'always'), 'external control tower may grant allow_always');
+    assert.ok(!asked![0].options.some((o) => o.optionId === 'always'), 'allow_always would let a workspace-write worker skip later checks');
+    assert.ok(asked![0].options.some((o) => o.optionId === 'ok'));
     assert.equal((await manager.permissionList()).length, 1);
     await manager.permissionRespond(asked![0].id, 'ok');
     const done = (await finish(manager, job.id)).jobs[0];

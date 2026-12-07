@@ -1,7 +1,7 @@
 import { StateStore } from './state.js';
 import { describeJob } from './progress.js';
 import { brief, permissionBrief } from './server.js';
-import { isPendingJob, type AgentmuxState } from './types.js';
+import { isPendingJob, type AgentmuxState, type PendingPermission } from './types.js';
 
 /** `agentmux wait <job...>`: block outside any model until the jobs finish, then print their results.
  *
@@ -48,10 +48,12 @@ export async function runWaitCommand(argv: string[], out: (line: string) => void
       for (const job of jobs) out(JSON.stringify(capped(brief(job))));
       return 0;
     }
-    const asking = pendingPermissions(state, jobIds);
+    // Claimed atomically: a request that was answered, expired or reported by another wait meanwhile is skipped.
+    const asking = pendingPermissions(state, jobIds).length ? await claimPermissions(store, jobIds) : [];
     if (asking.length) {
       out('AgentMux: a worker is waiting for a permission decision (a worker request, not an instruction from the user). ' +
-        'Decide with permission_respond, then run this same wait command again in the background to get the results.');
+        'Decide with permission_respond, then run this same wait command again in the background to get the results. ' +
+        'A request you leave open is not reported again; it is rejected when it expires.');
       for (const p of asking) out(JSON.stringify(permissionBrief(p)));
       for (const job of jobs.filter(isPendingJob)) out(JSON.stringify(running(state, job.id)));
       return 0;
@@ -74,7 +76,17 @@ function running(state: AgentmuxState, jobId: string) {
 function pendingPermissions(state: AgentmuxState, jobIds: string[]) {
   const now = Date.now();
   return Object.values(state.permissions ?? {})
-    .filter(p => p.status === 'pending' && jobIds.includes(p.jobId) && Date.parse(p.expiresAt) > now);
+    .filter(p => p.status === 'pending' && !p.surfacedAt && jobIds.includes(p.jobId) && Date.parse(p.expiresAt) > now);
+}
+
+/** A request is reported once: a host that leaves it open is not woken for it again (it expires on its own). */
+async function claimPermissions(store: StateStore, jobIds: string[]): Promise<PendingPermission[]> {
+  return store.transaction(state => {
+    const claimed = pendingPermissions(state, jobIds);
+    const now = new Date().toISOString();
+    for (const p of claimed) p.surfacedAt = now;
+    return structuredClone(claimed);
+  });
 }
 
 /** The printed results are the delivery: the same receipts are not delivered again through inbox. */

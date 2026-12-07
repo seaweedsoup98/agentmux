@@ -117,7 +117,7 @@ Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP
 Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`와 백그라운드 `agentmux wait` 명령이 그 요청과 함께 바로 반환되고, Codex host에는 대기열 메시지로 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.
 
 - Access ceiling이 먼저 결정합니다. read-only worker의 쓰기는 항상 거부되고, `full` worker는 자동 승인됩니다.
-- 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. `allow_always`는 full access 부모에게만 제시됩니다.
+- 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. 계속 허용하는 승인(`allow_always`, Codex "accept for session")은 worker와 부모가 모두 full access일 때만 제시됩니다. 그 외에는 `permission_respond(remember=true)`를 씁니다.
 - `permission_respond(..., remember=true)`로 승인하면 그 worker의 같은 종류 요청(예: 구현 worker의 셸 명령)은 이후 자동 승인됩니다. access ceiling은 그대로이며, workspace 밖 변경은 계속 묻습니다.
 - 10분 안에 답이 없으면 자동으로 거부됩니다.
 
