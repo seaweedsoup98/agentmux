@@ -128,10 +128,10 @@ A control tower dispatches work, keeps working or ends its turn, and continues t
 
 | Host | `continuation` | How the result arrives |
 |---|---|---|
-| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. It returns early when a worker needs a permission decision. |
+| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. It returns early when a worker needs a permission decision. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
 | Codex | `queue` | AgentMux runs `codex queue --thread <id>` for the thread that dispatched the job. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
 | Claude Code with the AgentMux channel | `push` | A channel event (research preview, opt-in, below). |
-| Managed workers | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report. |
+| Managed workers, `codex exec`, other MCP clients | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
 
 No hook, daemon or settings change is needed for `background` and `queue`. To use Claude Code channels instead:
 

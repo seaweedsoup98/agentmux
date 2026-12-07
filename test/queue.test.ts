@@ -71,6 +71,28 @@ test('busy sessions serialize durable wake and follow-up turns in FIFO order', a
   });
 });
 
+test('a queued permission turn is skipped when the request was settled before it could run', async () => {
+  await fixture(async (manager, store, cwd) => {
+    const { agent, job } = await manager.spawn({ provider: 'codex', prompt: 'first', cwd, access: 'read-only' });
+    await until(async () => Boolean((await store.load()).jobs[job.id]?.startedAt));
+    await store.transaction(state => {
+      const running = state.jobs[job.id];
+      state.permissions = { ...state.permissions, perm_x: { id: 'perm_x', agentId: 'a_child', jobId: 'j_child', recipientId: agent.id, status: 'approved',
+        toolCall: {}, options: [], createdAt: running.createdAt, expiresAt: running.createdAt } as never };
+      state.messages.msg_perm_perm_x = { id: 'msg_perm_perm_x', fromAgentId: 'a_child', toAgentId: agent.id, body: 'ask', createdAt: running.createdAt,
+        wakeRequested: true, wakeJobId: 'j_permwake', kind: 'permission_request', permissionId: 'perm_x', readAt: running.createdAt } as never;
+      state.jobs.j_permwake = { id: 'j_permwake', agentId: agent.id, status: 'queued', createdAt: running.createdAt, messageId: 'msg_perm_perm_x',
+        request: { prompt: 'second', firstRun: false }, ownerMode: running.ownerMode, ownerPid: running.ownerPid, ownerInstanceId: running.ownerInstanceId } as never;
+    });
+    await until(async () => (await store.load()).jobs.j_permwake.status === 'canceled');
+    const persisted = await store.load();
+    assert.equal(persisted.jobs.j_permwake.startedAt, undefined);
+    assert.ok(persisted.messages.msg_perm_perm_x.readAt, 'a settled request stays read');
+    assert.doesNotMatch(await readFile(join(cwd, 'trace.txt'), 'utf8'), /second/);
+    assert.equal(persisted.agents[agent.id].activeJobId, undefined);
+  });
+});
+
 test('kill cancels queued turns and confirms the active turn has exited', async () => {
   await fixture(async (manager, store, cwd) => {
     const { agent, job } = await manager.spawn({ provider: 'codex', prompt: 'slow', cwd, access: 'read-only' });
@@ -81,6 +103,27 @@ test('kill cancels queued turns and confirms the active turn has exited', async 
     assert.equal(result.timedOut, false);
     assert.deepEqual(result.jobs.map(j => j.status), ['canceled', 'canceled']);
     assert.equal((await store.load()).agents[agent.id].activeJobId, undefined);
+  });
+});
+
+test('kill stops the workers a worker started, and theirs', async () => {
+  await fixture(async (manager, store, cwd) => {
+    const parent = await manager.spawn({ provider: 'codex', prompt: 'first', cwd, access: 'read-only' });
+    await manager.wait([parent.job.id], 10000);
+    const child = await manager.spawn({ provider: 'codex', prompt: 'slow child', cwd, access: 'read-only', parentAgentId: parent.agent.id });
+    const grandchild = await manager.spawn({ provider: 'codex', prompt: 'slow grandchild', cwd, access: 'read-only', parentAgentId: child.agent.id });
+    const other = await manager.spawn({ provider: 'codex', prompt: 'first other', cwd, access: 'read-only' });
+    // An already stopped middle worker is walked through: its own worker still stops.
+    await store.transaction(state => { state.agents[child.agent.id].status = 'stopped'; });
+    await manager.kill(parent.agent.id);
+    const result = await manager.wait([child.job.id, grandchild.job.id], 15000);
+    assert.equal(result.timedOut, false);
+    assert.deepEqual(result.jobs.map(j => j.status), ['canceled', 'canceled']);
+    const state = await store.load();
+    assert.equal(state.agents[child.agent.id].status, 'stopped');
+    assert.equal(state.agents[grandchild.agent.id].status, 'stopped');
+    assert.notEqual(state.agents[other.agent.id].status, 'stopped', 'an unrelated worker keeps running');
+    await assert.rejects(() => manager.spawn({ provider: 'codex', prompt: 'late', cwd, access: 'read-only', parentAgentId: parent.agent.id }), /is stopped/);
   });
 });
 

@@ -126,9 +126,13 @@ export function createPermission(
     detail: { permissionId: permission.id, recipient: recipientId, ...(permission.toolCall.kind ? { toolKind: permission.toolCall.kind } : {}) } });
   appendEvent(state, { type: 'message.sent', createdAt, teamId: agent.teamId, agentId: recipientId, actorAgentId: agent.id, messageId, jobId: job.id, detail: { kind: 'permission_request' } });
 
-  // An idle, resumable managed parent is woken with a turn; a busy parent sees
-  // the request when its wait returns early or in its inbox.
-  if (parent && parent.status === 'idle' && parent.nativeSessionId && !parent.activeJobId && !parent.recoveryRequired && !parent.blockedByJobId) {
+  // A resumable managed parent gets a turn: at once when idle, after its current turn when busy.
+  // A busy parent that is waiting on this worker sees the request when its wait returns early; the
+  // queued turn is then skipped at launch, because the request is no longer pending.
+  const idle = parent?.status === 'idle' && !parent.activeJobId;
+  const busy = parent?.status === 'running' && Boolean(parent.activeJobId)
+    && Object.values(state.jobs).filter((j) => j.agentId === parent.id && isPendingJob(j)).length < 16;
+  if (parent && (idle || busy) && parent.nativeSessionId && !parent.recoveryRequired && !parent.blockedByJobId) {
     const wakeId = 'j_' + randomUUID().replaceAll('-', '').slice(0, 12);
     const wake: AgentJob = {
       id: wakeId, agentId: parent.id, status: 'queued', createdAt,
@@ -136,7 +140,8 @@ export function createPermission(
       messageId, ownerMode: input.ownerMode, ownerPid: input.ownerPid, ownerInstanceId: input.ownerInstanceId,
     };
     state.jobs[wakeId] = wake;
-    parent.activeJobId = wakeId; parent.status = 'running'; parent.latestJobId = wakeId; parent.updatedAt = createdAt;
+    if (idle) parent.activeJobId = wakeId;
+    parent.status = 'running'; parent.latestJobId = wakeId; parent.updatedAt = createdAt;
     state.messages[messageId].wakeRequested = true;
     state.messages[messageId].wakeJobId = wakeId;
     appendEvent(state, { type: 'job.created', createdAt, teamId: parent.teamId, agentId: parent.id, actorAgentId: agent.id, jobId: wakeId, messageId, detail: { firstRun: false, reason: 'permission_request' } });

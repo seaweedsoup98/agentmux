@@ -146,6 +146,7 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
     const catalog: AgentCatalog = {
       models: result.models.map((m) => ({ value: m.id, name: m.displayName })),
       thoughtLevels: levelChoices(efforts),
+      modelThoughtLevels: Object.fromEntries(result.models.filter((m) => m.reasoningEfforts?.length).map((m) => [m.id, [...m.reasoningEfforts!]])),
       modes: [],
       current: { ...(def ? { model: def.id } : {}), ...(def?.defaultReasoningEffort ? { thoughtLevel: def.defaultReasoningEffort } : {}) },
       configIds: {},

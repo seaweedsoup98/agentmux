@@ -5,7 +5,10 @@ import type { ProviderName } from './types.js';
 /** Model selection rule for registered agents:
  * - an informal name is resolved against the agent's own catalog;
  * - no name uses the default chosen when the agent was registered (tray or CLI);
- * - an unknown, ambiguous or unset name is asked back: nothing starts, no quota is used. */
+ * - an unknown, ambiguous or unset name is asked back: nothing starts, no quota is used;
+ * - a full Claude model id (claude-<family>-<version>...) goes through as given: the Claude list is static. */
+
+const CLAUDE_MODEL_ID = /^claude-[a-z]+-\d[\w.-]*$/;
 
 export type NeedsInputReason = 'model_unset' | 'model_unknown' | 'model_ambiguous' | 'thought_level_unknown' | 'catalog_unavailable';
 
@@ -58,12 +61,16 @@ export function resolveSelection(
     if (resolved.status === 'ambiguous') {
       ask('model_ambiguous', '"' + input.model + '" matches several ' + kind + ' models. Ask the user which one to use, then retry with its id.', resolved.candidates, input.model);
     }
-    if (resolved.status === 'unknown') {
-      ask('model_unknown', '"' + input.model + '" is not in the ' + kind + ' model list. Ask the user to pick one of the candidates, then retry.', resolved.candidates, input.model);
+    if (resolved.status === 'unknown' && kind === 'claude' && CLAUDE_MODEL_ID.test(input.model.trim())) {
+      model = input.model.trim();
+    } else {
+      if (resolved.status === 'unknown') {
+        ask('model_unknown', '"' + input.model + '" is not in the ' + kind + ' model list. Ask the user to pick one of the candidates, then retry.', resolved.candidates, input.model);
+      }
+      const hit = resolved as Extract<typeof resolved, { status: 'resolved' }>;
+      model = hit.model.value;
+      thought = hit.thoughtLevel?.value;
     }
-    const hit = resolved as Extract<typeof resolved, { status: 'resolved' }>;
-    model = hit.model.value;
-    thought = hit.thoughtLevel?.value;
   } else if (entry.defaults.model) {
     if (!catalog!.models.some((m) => m.value === entry.defaults.model)) {
       ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model (and update the default in the tray).', catalog!.models, entry.defaults.model);
@@ -72,13 +79,16 @@ export function resolveSelection(
   } else {
     ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use (a default can be set in the tray).', catalog!.models);
   }
+  // Codex reports the levels of each model; the catalog list is their union.
+  const own = catalog!.modelThoughtLevels?.[model!];
   if (input.effort) {
     if (levels.length) {
       const level = resolveThoughtLevel(input.effort, catalog!);
       if (!level) {
+        const offered = own ?? levels;
         throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort,
-          candidates: [], thoughtLevels: levels,
-          message: '"' + input.effort + '" is not a thought level of ' + kind + ' (' + levels.join(', ') + '). Ask the user, then retry.' }]);
+          candidates: [], thoughtLevels: offered,
+          message: '"' + input.effort + '" is not a thought level of ' + (own ? model! : kind) + ' (' + offered.join(', ') + '). Ask the user, then retry.' }]);
       }
       thought = level.value;
     } else {
@@ -87,11 +97,22 @@ export function resolveSelection(
         message: kind + ' does not offer a thought-level setting, so "' + input.effort + '" cannot be applied. Ask the user whether to continue without it, then retry without effort.' }]);
     }
   }
+  // A level the user named (effort, or in the model name) is asked back when the model does not support it.
+  const named = thought;
   if (!thought && input.role) {
     const roleLevel = matchRole(registry, input.role);
     if (roleLevel) thought = levels.length ? resolveThoughtLevel(roleLevel, catalog!)?.value : roleLevel;
   }
   if (!thought && entry.defaults.thoughtLevel && (!levels.length || levels.includes(entry.defaults.thoughtLevel))) thought = entry.defaults.thoughtLevel;
+  if (thought && own && !own.includes(thought)) {
+    if (thought === named) {
+      throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort ?? thought,
+        candidates: [], thoughtLevels: own,
+        message: model! + ' does not support thought level "' + thought + '" (' + own.join(', ') + '). Ask the user, then retry.' }]);
+    }
+    // A level from a role or a default is left to the model's own default.
+    thought = undefined;
+  }
   return { model: model!, ...(thought ? { thoughtLevel: thought } : {}), transport: entry.transport };
 }
 

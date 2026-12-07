@@ -40,7 +40,7 @@ class Peer {
     this.child.once('exit',()=>{r.close();for(const p of this.pending.values())p.reject(new Error('MCP exited: '+this.stderr));this.pending.clear();});
   }
   async init(){
-    const r=await this.request('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'agentmux-fixture',version:'1'}});
+    const r=await this.request('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'claude-code',version:'1'}});
     assert.ok(r);
     this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
   }

@@ -22,6 +22,9 @@ export function appendEvent(
   // No extra model call and no wake/replay. The deterministic ID deduplicates.
   if(input.jobId&&['job.succeeded','job.failed','job.blocked','job.canceled','job.unknown'].includes(input.type)){
     const job=state.jobs[input.jobId],recipient=job?.replyToId;
+    // A message whose wake turn never reached the provider goes back to the inbox: the turn did not deliver it.
+    const carried=job?.messageId?state.messages[job.messageId]:undefined;
+    if(job&&carried&&!carried.wokenAt&&!carried.kind&&carried.wakeJobId===job.id&&carried.readAt)carried.readAt=undefined;
     if(job&&recipient&&recipient!==job.agentId&&!isPendingJob(job)&&(state.agents[recipient]||state.hostSessions?.[recipient])){
       const id='msg_done_'+job.id;
       if(!state.messages[id]){

@@ -127,10 +127,10 @@ control tower는 작업을 맡긴 뒤 다른 일을 하거나 turn을 끝내고,
 
 | Host | `continuation` | 결과가 오는 방법 |
 |---|---|---|
-| Claude Code, Antigravity | `background` | host가 응답의 `wait_command`(`agentmux wait <jobs>`)를 백그라운드 셸 명령으로 실행합니다. 명령이 끝나면 host가 idle 상태여도 결과와 함께 새 turn을 시작합니다. worker가 권한 결정을 기다리면 일찍 끝납니다. |
+| Claude Code, Antigravity | `background` | host가 응답의 `wait_command`(`agentmux wait <jobs>`)를 백그라운드 셸 명령으로 실행합니다. 명령이 끝나면 host가 idle 상태여도 결과와 함께 새 turn을 시작합니다. worker가 권한 결정을 기다리면 일찍 끝납니다. `spawn_many(wake="each")`는 모든 job이 끝날 때 한 번이 아니라 job이 끝날 때마다 host를 깨웁니다. |
 | Codex | `queue` | AgentMux가 job을 맡긴 thread에 `codex queue --thread <id>`로 결과를 넣습니다. idle thread는 몇 초 안에 새 turn을 시작하고, 작업 중인 thread는 현재 turn이 끝난 뒤 처리합니다. `AGENTMUX_CODEX_QUEUE=0`으로 끌 수 있습니다. |
 | AgentMux channel을 켠 Claude Code | `push` | channel event(research preview, 직접 켜야 함, 아래 참고). |
-| Managed worker | `wait` | 호출이 최대 45초 기다리고, 이후 끝날 때까지 `wait`를 호출합니다. worker의 turn은 자식이 보고하기 전에 끝나면 안 되기 때문입니다. |
+| Managed worker, `codex exec`, 그 밖의 MCP client | `wait` | 호출이 최대 45초 기다리고, 이후 끝날 때까지 `wait`를 호출합니다. worker의 turn은 자식이 보고하기 전에 끝나면 안 되고, `codex exec`는 queue된 메시지가 도착하기 전에 끝나기 때문입니다. |
 
 `background`와 `queue`는 hook, daemon, 설정 변경이 필요 없습니다. Claude Code channel을 쓰려면:
 

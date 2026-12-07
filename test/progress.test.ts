@@ -75,7 +75,7 @@ test('stdio waits return short snapshots and preserve native progress tokens', a
     assert.notEqual(message.result.isError, true);
   }
   try {
-    send('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' }, capabilities: {} }, 1);
+    send('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'claude-code', version: '1' }, capabilities: {} }, 1);
     await response(1);
     send('notifications/initialized', {});
     send('tools/call', { name: 'wait', arguments: { job_ids: ['j_live'] } }, 2);

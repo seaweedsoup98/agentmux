@@ -8,9 +8,18 @@
   - `"queue"` (Codex): Codex sends its thread id with every MCP call. When the job ends, AgentMux runs `codex queue --thread <id>` with the receipt; an idle thread starts a turn with it within seconds, a busy one after its current turn, a closed one on resume. No daemon or hook is needed. `AGENTMUX_CODEX_QUEUE=0` turns it off.
   - `"push"`: Claude Code with the AgentMux channel, as before.
   - `"wait"`: managed workers (their turn must not end before their children report) and Codex builds without a thread id still wait up to 45 seconds in the call.
-- New CLI command `agentmux wait <job...> [--timeout-s N] [--state F]`.
+- New CLI command `agentmux wait <job...> [--any] [--timeout-s N] [--state F]`.
 - Each path marks the receipt it delivered as read, so a result is not delivered twice.
 - `wait_ms` is removed from `spawn`, `spawn_many` and `send`.
+
+### Delivery and lifecycle fixes
+- `background` is used only for Claude Code and Antigravity (by MCP client name). Other clients, and Codex run as `codex exec`, wait in the call instead of being given a command or a queued message they would never act on.
+- `agentmux wait --any` returns as each job ends and prints the command that waits for the rest; `spawn_many(wake="each")` hands it to a background host.
+- The `wait_command` falls back to the node running AgentMux when the host shell has no `node` on PATH.
+- A `message_send(wake=true)` message whose wake turn never started returns to the inbox.
+- A busy managed parent gets a queued turn for a child's permission request; the turn is skipped if the request was settled before it could run.
+- A model name missing from a cached catalog refreshes it once (catalogs older than 10 minutes) before asking back. Codex thought levels are checked against the chosen model; a level from a role or default that the model lacks is left to the model. Full Claude model ids (`claude-opus-5-5`) are accepted without a code update.
+- Canceling a Codex job while its app-server starts no longer lets the prompt through. `kill` also stops the workers the killed worker started, and their workers; a stopped worker cannot be given new children.
 
 ### Fewer tokens between agents
 - `spawn`, `spawn_many` and `send` wait up to 45 seconds and return the worker's result in the same call; a longer job returns as `running` with its current activity, and `wait` (now 45 seconds by default instead of 5) collects it. A short review is one tool call instead of a spawn followed by a wait every five seconds.

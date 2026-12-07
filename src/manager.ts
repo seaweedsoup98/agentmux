@@ -1,4 +1,5 @@
-import { loadRegistry, registryPath } from './agents.js';
+import { loadRegistry, registryPath, updateRegistry, type AgentRegistry } from './agents.js';
+import { probeAgentCatalog } from './agent-catalog.js';
 import { NeedsInputError, resolveSelection, type NeedsInput } from './model-policy.js';
 import { respondPermission } from './permissions.js';
 import { randomUUID } from 'node:crypto';
@@ -96,6 +97,26 @@ export interface DelegationListOptions {
 type SpawnManyResult =
   | { ok: true; agent: AgentSession; job: AgentJob }
   | { ok: false; index: number; error: string };
+
+/** A cached agent catalog older than this is refreshed once when a model name misses. */
+const CATALOG_REFRESH_MS = 10 * 60_000;
+
+async function refreshCatalog(path: string, kind: ProviderName): Promise<AgentRegistry | undefined> {
+  const entry = (await loadRegistry(path))?.agents[kind];
+  if (!entry) return undefined;
+  const probe = await probeAgentCatalog(kind, {
+    transport: entry.transport, timeoutMs: 30_000,
+    ...(entry.command ? { command: entry.command } : {}), ...(entry.args ? { args: entry.args } : {}),
+  });
+  await updateRegistry(path, (registry) => {
+    const live = registry.agents[kind];
+    if (!live) return;
+    live.catalog = probe.catalog;
+    if (probe.agentInfo) live.agentInfo = probe.agentInfo;
+    live.updatedAt = new Date().toISOString();
+  });
+  return loadRegistry(path);
+}
 
 export class AgentManager {
   private mcpConnection=false;
@@ -269,10 +290,26 @@ export class AgentManager {
 
   /** Registered agents resolve models against their catalog (asking back when needed); without a registry v0.2 behaviour applies. */
   private async selection(options: SpawnOptions): Promise<{ model?: string; effort?: string; transport?: AgentSession['transport'] }> {
-    const registry = await loadRegistry(registryPath(this.store.path));
+    const path = registryPath(this.store.path);
+    const registry = await loadRegistry(path);
     if (!registry) return { model: options.model, effort: options.effort };
-    const selected = resolveSelection(registry, options.provider, options);
-    return { model: selected.model, effort: selected.thoughtLevel, transport: selected.transport };
+    const pick = (from: AgentRegistry) => {
+      const selected = resolveSelection(from, options.provider, options);
+      return { model: selected.model, effort: selected.thoughtLevel, transport: selected.transport };
+    };
+    try {
+      return pick(registry);
+    } catch (error) {
+      // A name missing from a cached catalog may be a model released since: refresh the catalog once
+      // (at most every few minutes) before asking the user.
+      const entry = registry.agents[options.provider];
+      const stale = !entry?.catalog || Date.now() - Date.parse(entry.catalog.observedAt) > CATALOG_REFRESH_MS;
+      if (!(error instanceof NeedsInputError) || !entry || !stale ||
+        !error.items.some((item) => ['model_unknown', 'thought_level_unknown', 'catalog_unavailable'].includes(item.reason))) throw error;
+      const fresh = await refreshCatalog(path, options.provider).catch(() => undefined);
+      if (!fresh) throw error;
+      return pick(fresh);
+    }
   }
 
   async spawn(options: SpawnOptions): Promise<{ agent: AgentSession; job: AgentJob }> {
@@ -307,6 +344,7 @@ export class AgentManager {
 
       if (parentAgentId) {
         parent = this.requireAgent(state, parentAgentId);
+        if (parent.status === 'stopped') throw new Error('Parent ' + parent.id + ' is stopped');
         if (parent.teamId && teamId && parent.teamId !== teamId) {
           throw new Error('Parent belongs to a different team: ' + parent.teamId);
         }
@@ -1076,16 +1114,29 @@ export class AgentManager {
       const target = this.requireAgent(state, agentId);
       this.assertCallerCanControlAgent(state, target);
       const now = new Date().toISOString();
-      const jobIds: string[] = [];
-      for (const job of Object.values(state.jobs)) {
-        if (job.agentId === target.id && this.requestCancel(state, job, now, 'Canceled by agentmux')) jobIds.push(job.id);
+      // The workers this worker started stop with it: nobody is left to receive their results.
+      // A stopped agent is walked through: its own workers may still run.
+      const tree = [target];
+      for (let i = 0; i < tree.length; i++) {
+        for (const child of Object.values(state.agents)) {
+          if (child.parentAgentId === tree[i].id && !tree.includes(child)) tree.push(child);
+        }
       }
-      target.status = 'stopped';
-      target.updatedAt = now;
-      appendEvent(state, {
-        type: 'agent.stopped', createdAt: now, teamId: target.teamId,
-        agentId: target.id, actorAgentId: this.actor(state),
-      });
+      const jobIds: string[] = [];
+      for (const agent of tree) {
+        const reason = agent === target ? 'Canceled by agentmux' : 'Canceled by agentmux: its parent ' + target.id + ' was stopped';
+        for (const job of Object.values(state.jobs)) {
+          if (job.agentId === agent.id && this.requestCancel(state, job, now, reason)) jobIds.push(job.id);
+        }
+        if (agent !== target && agent.status === 'stopped') continue;
+        agent.status = 'stopped';
+        agent.updatedAt = now;
+        appendEvent(state, {
+          type: 'agent.stopped', createdAt: now, teamId: agent.teamId,
+          agentId: agent.id, actorAgentId: this.actor(state),
+          ...(agent === target ? {} : { detail: { parentStopped: target.id } }),
+        });
+      }
       return { agent: structuredClone(target), jobIds };
     });
     for (const jobId of jobIds) await this.execution.cancel(jobId);

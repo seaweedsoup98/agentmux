@@ -314,7 +314,7 @@ function printHelp(): void {
       '  agentmux setup           Recommended: direct MCP and personal skills for installed hosts',
       '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
       '  agentmux broker stop    Stop only an idle broker',
-      '  agentmux wait <job...> [--timeout-s N] [--state F]  Block until jobs finish, then print their results (hosts run it in the background)',
+      '  agentmux wait <job...> [--any] [--timeout-s N] [--state F]  Block until the jobs (--any: one of them) finish, then print their results (hosts run it in the background)',
       '  agentmux usage capture-claude  Optional native statusline stdin feed',
       '  agentmux plugins         Show native plugin installation paths',
       '  agentmux plugins install Optional native plugin installation',

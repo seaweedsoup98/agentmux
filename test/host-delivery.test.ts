@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HostPush, waitCommand } from '../src/host-push.js';
+import { dirname } from 'node:path';
+import { HostPush, isCodexExec, nodeCommand, waitCommand } from '../src/host-push.js';
 import { runWaitCommand } from '../src/wait-cli.js';
 import type { AgentManager } from '../src/manager.js';
 import type { AgentMessage, AgentmuxState } from '../src/types.js';
 
 const THREAD = '01a24fd9-8fdd-78b0-8cf1-6eb639e5313f';
+/** An interactive Codex parent: tests never read real process command lines. */
+const TUI = async () => ['"C:\\codex\\codex.exe" -m gpt-5'];
 
 function fakeServer(client = 'codex-mcp-client') {
   return { server: { getClientCapabilities: () => ({}), getClientVersion: () => ({ name: client, version: '1' }), notification: async () => {} } } as never;
@@ -26,7 +29,7 @@ test('a Codex host gets each finished job queued into the thread that dispatched
   } as unknown as AgentManager;
   const queued: Array<{ thread: string; message: string }> = [];
   const env = { PATH: process.env.PATH, AGENTMUX_CODEX_PATH: process.execPath } as NodeJS.ProcessEnv;
-  const delivery = new HostPush(fakeServer(), manager, env, async (_codex, thread, message) => { queued.push({ thread, message }); });
+  const delivery = new HostPush(fakeServer(), manager, env, async (_codex, thread, message) => { queued.push({ thread, message }); }, TUI);
   try {
     assert.equal(await delivery.dispatched(['j_1', 'j_2'], { threadId: THREAD }), 'queue');
     await delivery.poll();
@@ -48,7 +51,7 @@ test('a failed codex queue leaves the receipt unread and retries a bounded numbe
   } as unknown as AgentManager;
   let attempts = 0;
   const env = { PATH: process.env.PATH, AGENTMUX_CODEX_PATH: process.execPath } as NodeJS.ProcessEnv;
-  const delivery = new HostPush(fakeServer(), manager, env, async () => { attempts++; throw new Error('no such command'); });
+  const delivery = new HostPush(fakeServer(), manager, env, async () => { attempts++; throw new Error('no such command'); }, TUI);
   const stderr = process.stderr.write;
   process.stderr.write = (() => true) as never;
   try {
@@ -69,7 +72,7 @@ test('long receipts are split across queued messages, never cut off', async () =
   } as unknown as AgentManager;
   const queued: string[] = [];
   const env = { PATH: process.env.PATH, AGENTMUX_CODEX_PATH: process.execPath } as NodeJS.ProcessEnv;
-  const delivery = new HostPush(fakeServer(), manager, env, async (_codex, _thread, message) => { queued.push(message); });
+  const delivery = new HostPush(fakeServer(), manager, env, async (_codex, _thread, message) => { queued.push(message); }, TUI);
   try {
     await delivery.dispatched(['j_1', 'j_2', 'j_3'], { threadId: THREAD });
     await delivery.poll();
@@ -95,14 +98,36 @@ test('the wait command names a non-default state file and only well-formed job i
   assert.match(waitCommand(['j_1', 'j_2; rm -rf /'], { AGENTMUX_STATE_PATH: 'D:/s.json' }), /wait --state "D:\/s\.json" j_1$/);
 });
 
-test('managed workers and Codex builds without a thread id block in wait; other hosts run the wait command', () => {
+test('managed workers, Codex builds without a thread id and unknown clients block in wait; Claude Code and AGY run the wait command', () => {
   const manager = {} as AgentManager;
   assert.equal(new HostPush(fakeServer(), manager, { AGENTMUX_AGENT_ID: 'a_1' }).continuation({ threadId: THREAD }), 'wait');
   assert.equal(new HostPush(fakeServer(), manager, {}).continuation({}), 'wait');
   assert.equal(new HostPush(fakeServer(), manager, { AGENTMUX_CODEX_QUEUE: '0' }).continuation({ threadId: THREAD }), 'wait');
   assert.equal(new HostPush(fakeServer('claude-code'), manager, {}).continuation({}), 'background');
-  assert.equal(new HostPush(fakeServer('antigravity'), manager, {}).continuation(undefined), 'background');
+  assert.equal(new HostPush(fakeServer('antigravity-client'), manager, {}).continuation(undefined), 'background');
+  assert.equal(new HostPush(fakeServer('some-editor'), manager, {}).continuation({}), 'wait', 'a client not known to wake on a background command waits');
   assert.equal(new HostPush(fakeServer('claude-code'), manager, { AGENTMUX_CLAUDE_CHANNEL: '1' }).continuation({}), 'push');
+});
+
+test('codex exec waits: a non-interactive run ends before a queued message could start a turn', async () => {
+  const env = { PATH: process.env.PATH, AGENTMUX_CODEX_PATH: process.execPath } as NodeJS.ProcessEnv;
+  const exec = async () => ['C:\\WINDOWS\\system32\\cmd.exe /d /s /c agentmux mcp', '"C:\\codex\\codex.exe" exec --json "fix the bug"', 'pwsh.exe'];
+  const delivery = new HostPush(fakeServer(), {} as AgentManager, env, async () => {}, exec);
+  try { assert.equal(await delivery.dispatched(['j_1'], { threadId: THREAD }), 'wait'); } finally { delivery.stop(); }
+  const unreadable = new HostPush(fakeServer(), {} as AgentManager, env, async () => {}, async () => { throw new Error('denied'); });
+  try { assert.equal(await unreadable.dispatched(['j_1'], { threadId: THREAD }), 'queue', 'an unreadable parent keeps the queue'); } finally { unreadable.stop(); }
+});
+
+test('isCodexExec reads the subcommand, not words in a prompt', () => {
+  assert.equal(isCodexExec('"C:\\Program Files\\codex\\codex.exe" exec "fix it"'), true);
+  assert.equal(isCodexExec('codex -m gpt-5 -c x=1 e "fix it"'), true);
+  assert.equal(isCodexExec('node /usr/lib/node_modules/@openai/codex/bin/codex.js exec hi'), true);
+  assert.equal(isCodexExec('/opt/codex/codex-x86_64-unknown-linux-musl --sandbox read-only exec hi'), true);
+  assert.equal(isCodexExec('codex "fix the exec bug"'), false);
+  assert.equal(isCodexExec('codex -m exec'), false, 'an option value is not the subcommand');
+  assert.equal(isCodexExec('codex resume --last'), false);
+  assert.equal(isCodexExec('codex'), false);
+  assert.equal(isCodexExec('node agentmux exec'), false);
 });
 
 function memoryStore(state: Partial<AgentmuxState>) {
@@ -147,6 +172,29 @@ test('agentmux wait returns early when a worker needs a permission decision', as
   const again: string[] = [];
   assert.equal(await runWaitCommand(['j_1', '--timeout-s', '0.05'], line => again.push(line), { store, pollMs: 10 }), 0);
   assert.match(again[0], /still running/);
+});
+
+test('agentmux wait --any returns as each job ends with the command that waits for the rest', async () => {
+  const { state, store } = memoryStore({
+    jobs: { j_1: job('j_1', 'succeeded', { response: 'first' }), j_2: job('j_2', 'running') } as never,
+    agents: { a_1: { id: 'a_1', provider: 'codex', status: 'running' } } as never,
+    messages: { msg_done_j_1: receipt('j_1') } as never,
+  });
+  const lines: string[] = [];
+  assert.equal(await runWaitCommand(['--any', 'j_1', 'j_2', '--state', 'D:/s.json'], line => lines.push(line), { store, pollMs: 10 }), 0);
+  assert.match(lines[0], /1 of 2 jobs finished[\s\S]*Still running: j_2[\s\S]* wait --any --state "D:\/s\.json" j_2$/);
+  assert.equal(JSON.parse(lines[1]).response, 'first');
+  assert.equal(lines.length, 2, 'a running job is not printed as a result');
+  assert.ok(state.messages.msg_done_j_1.readAt);
+});
+
+test('the wait command runs the node that runs AgentMux when the host shell has none on PATH', () => {
+  assert.match(waitCommand(['j_1', 'j_2'], {}, { any: true }), / wait --any j_1 j_2$/);
+  assert.equal(nodeCommand({ PATH: dirname(process.execPath) }), 'node');
+  // Without node on PATH: the running node, unquoted so PowerShell runs it as a command (8.3 form on Windows).
+  const fallback = nodeCommand({ PATH: '' });
+  assert.notEqual(fallback, 'node');
+  if (!fallback.startsWith('"')) assert.doesNotMatch(fallback, /\s/);
 });
 
 test('agentmux wait rejects unknown jobs and needs at least one', async () => {

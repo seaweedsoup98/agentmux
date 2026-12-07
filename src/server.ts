@@ -84,14 +84,14 @@ export function buildServer(manager: AgentManager): McpServer {
 
   type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; notify: (n: never) => Promise<void> } };
   /** How the result of dispatched jobs reaches this host; only a host that cannot be woken blocks here. */
-  async function dispatched(jobIds: string[], ctx: Ctx, started: number) {
+  async function dispatched(jobIds: string[], ctx: Ctx, started: number, each = false) {
     const how: Continuation = await push.dispatched(jobIds, ctx.mcpReq._meta);
     if (how === 'wait') {
       const settled = await settle(jobIds, INLINE_WAIT_MS - (Date.now() - started), ctx);
       const pending = settled.jobs.some(j => j.status === 'queued' || j.status === 'running');
       return { how, settled: { ...settled, ...(pending ? { continuation: how } : {}) } };
     }
-    return { how, next: { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(jobIds) } : {}) } };
+    return { how, next: { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(jobIds, process.env, { any: each && jobIds.length > 1 }) } : {}) } };
   }
   /** Wait for jobs and return them briefly; progress notifications go to hosts that asked for them. */
   async function settle(jobIds: string[], timeoutMs: number, ctx: Ctx) {
@@ -130,8 +130,11 @@ export function buildServer(manager: AgentManager): McpServer {
 
   server.registerTool('spawn_many', {
     description: 'Start up to 16 workers that run in parallel (concurrent writers get separate worktrees). Returns at once; continuation says how the results reach you.',
-    inputSchema: z.object({ agents: z.array(z.object(spawnItem)).min(1).max(16) }),
-  }, async ({ agents }, ctx) => {
+    inputSchema: z.object({
+      agents: z.array(z.object(spawnItem)).min(1).max(16),
+      wake: z.enum(['all', 'each']).optional().describe('With continuation "background": "all" (default) wakes you once when every job has ended, "each" as each one ends. Codex and channel hosts get each result as it ends.'),
+    }),
+  }, async ({ agents, wake }, ctx) => {
     try {
       const started = Date.now();
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
@@ -140,7 +143,7 @@ export function buildServer(manager: AgentManager): McpServer {
       if (!ok.length) return text({ jobs: [], errors });
       const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
       const extra = errors.length ? { errors } : {};
-      const d = await dispatched(ok.map(r => r.job.id), ctx as never, started);
+      const d = await dispatched(ok.map(r => r.job.id), ctx as never, started, wake === 'each');
       if (d.settled) return text({ ...d.settled, jobs: d.settled.jobs.map(j => ({ ...j, ...heads.get(String(j.job)) })), ...extra });
       return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, ...d.next });
     } catch (error) { return failure(error); }

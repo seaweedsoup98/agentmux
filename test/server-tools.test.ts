@@ -54,7 +54,7 @@ test('spawn returns at once with the way the result will reach the host', async 
     async spawn() { return { agent: { id: 'a_1', provider: 'codex', model: 'gpt-x' }, job: { ...done, status: 'queued', response: undefined } } as never; },
     async wait(_ids: string[], timeoutMs: number) { waits.push(timeoutMs); return { jobs: [done], progress: [], timedOut: false }; },
     async inbox() { return []; },
-  });
+  }, 'claude-code');
   try {
     // A host that runs background commands (Claude Code, AGY) is woken by the wait command.
     const result = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review' } });

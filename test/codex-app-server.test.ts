@@ -348,6 +348,20 @@ test('cancel interrupts the turn and answers a pending approval with cancel', as
   } finally { await cleanup(fx, pool); }
 });
 
+test('cancel while the app-server is starting reaches the turn: no prompt is sent', async () => {
+  const fx = await fixture();
+  const pool = new CodexAppServerPool();
+  try {
+    const request = turn(fx, { prompt: 'never' });
+    const running = pool.runTurn(request);
+    assert.equal(pool.cancel(request.jobId), true, 'a starting job can be canceled');
+    const result = await running;
+    assert.equal(result.canceled, true);
+    assert.match(result.error ?? '', /before the prompt was sent/);
+    assert.equal((await readLog(fx)).some((m) => m.method === 'turn/start'), false);
+  } finally { await cleanup(fx, pool); }
+});
+
 test('timeout interrupts the turn and reports timedOut', async () => {
   const fx = await fixture();
   const pool = new CodexAppServerPool();

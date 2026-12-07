@@ -173,6 +173,18 @@ export class JobRuntime {
             finishFailedJob(state,agent,job,makeFailure('SESSION_NOT_FOUND','preflight','runtime','Previous turn did not produce a resumable session'),prompt,checkpoint);
             return undefined;
           }
+          // A turn queued to ask for a permission decision is not run once the request was decided or expired.
+          const asked = job.messageId ? state.messages[job.messageId] : undefined;
+          const request = state.permissions?.[asked?.permissionId ?? ''];
+          if (asked?.kind === 'permission_request' && (request?.status !== 'pending' || Date.parse(request.expiresAt) <= Date.now())) {
+            const now = new Date().toISOString();
+            job.status = 'canceled'; job.finishedAt = now; job.request = undefined; job.error = 'Permission request was already settled';
+            if (agent.activeJobId === job.id) agent.activeJobId = undefined;
+            if (!agent.activeJobId) agent.status = 'idle';
+            agent.updatedAt = now;
+            appendEvent(state, { type: 'job.canceled', createdAt: now, teamId: agent.teamId, agentId: agent.id, jobId: job.id, detail: { reason: job.error } });
+            return undefined;
+          }
         }
         job.status = 'running';
         agent.activeJobId = jobId;

@@ -2,7 +2,9 @@ import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { discoverExecutable } from './discovery.js';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import type { AgentManager } from './manager.js';
 import type { AgentMessage } from './types.js';
 
@@ -17,8 +19,10 @@ import type { AgentMessage } from './types.js';
  *   closed one on resume. No daemon is needed. AGENTMUX_CODEX_QUEUE=0 turns it off.
  * - background: Claude Code and AGY start a new turn when a background shell command exits, so
  *   the host runs `agentmux wait <jobs>` in the background and is woken with the results.
- * - wait: managed workers (their turn must not end before their children report) and Codex
- *   builds without a thread id call the wait tool.
+ *   Only these two clients are known to do that.
+ * - wait: managed workers (their turn must not end before their children report), `codex exec`
+ *   (a non-interactive run is over before a queued message could start a turn), Codex builds
+ *   without a thread id and any other client call the wait tool.
  *
  * The wait command and the Codex queue mark a delivered receipt read, so it is not delivered twice.
  * A channel push does not: with the opt-in variable, Claude Code may not have been started with the
@@ -33,6 +37,10 @@ const MAX_QUEUE_FAILURES = 3;
 
 export type Continuation = 'push' | 'queue' | 'background' | 'wait';
 export type QueueRunner = (codex: string, threadId: string, message: string) => Promise<void>;
+/** Command lines of this process's ancestors, nearest first. */
+export type AncestorCommandLines = () => Promise<string[]>;
+/** MCP client names (initialize clientInfo.name) that start a turn when a background command exits. */
+const BACKGROUND_CLIENTS = /^(claude-code|antigravity-client)$/i;
 export interface CallMeta { threadId?: unknown }
 
 export class HostPush {
@@ -45,12 +53,14 @@ export class HostPush {
   private readonly since = new Date().toISOString();
   private polling = false;
   private codex?: Promise<string | undefined>;
+  private exec?: Promise<boolean>;
 
   constructor(
     private readonly server: McpServer,
     private readonly manager: AgentManager,
     private readonly env = process.env,
     private readonly runQueue: QueueRunner = codexQueue,
+    private readonly ancestors: AncestorCommandLines = () => ancestorCommandLines(process.pid, 4),
   ) {}
 
   /** Claude Code channel push: only for a client that advertises it or whose user opted in. */
@@ -69,9 +79,9 @@ export class HostPush {
     if (this.env.AGENTMUX_AGENT_ID) return 'wait';
     if (this.channel) return 'push';
     if (threadOf(meta)) return this.env.AGENTMUX_CODEX_QUEUE === '0' ? 'wait' : 'queue';
-    // A Codex build that does not send its thread id cannot be woken.
-    if (/codex/i.test(this.client)) return 'wait';
-    return 'background';
+    if (BACKGROUND_CLIENTS.test(this.client)) return 'background';
+    // A Codex build without a thread id, or a client not known to wake on a background command.
+    return 'wait';
   }
 
   /** Record dispatched jobs and start delivering their results; without a codex executable to
@@ -82,6 +92,7 @@ export class HostPush {
       process.stderr.write('agentmux: codex executable not found; results are returned through wait\n');
       how = 'wait';
     }
+    if (how === 'queue' && await this.codexExec()) how = 'wait';
     if (how === 'queue') for (const id of jobIds) this.threads.set(id, threadOf(meta)!);
     if ((how === 'push' || how === 'queue') && !this.timer) {
       this.timer = setInterval(() => { void this.poll(); }, POLL_MS);
@@ -152,6 +163,16 @@ export class HostPush {
     }
   }
 
+  /** Whether the Codex host is a non-interactive `codex exec` run (the process that started this server). */
+  private codexExec(): Promise<boolean> {
+    // A .cmd shim or the npm wrapper may sit between Codex and this server: the nearest codex decides.
+    this.exec ??= this.ancestors().then((lines) => {
+      const codex = lines.find((line) => codexBinIndex(tokenize(line)) >= 0);
+      return Boolean(codex && isCodexExec(codex));
+    }, () => false);
+    return this.exec;
+  }
+
   private codexPath(): Promise<string | undefined> {
     this.codex ??= discoverExecutable('codex', this.env).then((d) => d.executable, () => undefined);
     return this.codex;
@@ -171,17 +192,94 @@ function threadOf(meta?: CallMeta): string | undefined {
   return typeof id === 'string' && /^[\w-]{8,128}$/.test(id) ? id : undefined;
 }
 
-/** The shell command a host runs in the background to be woken with the results. */
-export function waitCommand(jobIds: string[], env = process.env): string {
+/** codex, codex.exe, codex.cmd, the npm wrapper codex.js and its platform binary codex-x86_64-....exe. */
+const CODEX_BIN = /(^|[\\/])codex(-(x86_64|aarch64|arm64)[\w.-]*)?(\.exe|\.cmd|\.js)?$/i;
+/** Options of codex that take a value, so the value is not taken for the subcommand. */
+const CODEX_VALUE_OPTIONS = /^(-m|--model|-c|--config|-p|--profile|-s|--sandbox|-a|--ask-for-approval|-C|--cd|-i|--image|--add-dir|--remote|--remote-auth-token-env|--enable|--disable|--local-provider)$/;
+
+function tokenize(commandLine: string): string[] {
+  return (commandLine.match(/"[^"]*"|\S+/g) ?? []).map((t) => t.replace(/^"|"$/g, ''));
+}
+
+/** The codex binary among the first tokens (after node, cmd /c and the like), or -1. */
+function codexBinIndex(tokens: string[]): number {
+  const i = tokens.findIndex((t) => CODEX_BIN.test(t));
+  return i >= 0 && i <= 3 ? i : -1;
+}
+
+/** Whether a Codex command line runs `codex exec` (alias `e`): its first positional argument. */
+export function isCodexExec(commandLine: string): boolean {
+  const tokens = tokenize(commandLine);
+  const bin = codexBinIndex(tokens);
+  if (bin < 0) return false;
+  for (let i = bin + 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (CODEX_VALUE_OPTIONS.test(t)) { i++; continue; }
+    if (t.startsWith('-')) continue;
+    return t === 'exec' || t === 'e';
+  }
+  return false;
+}
+
+/** Command lines of up to `depth` ancestors of a process, nearest first; empty when unreadable. */
+export async function ancestorCommandLines(pid: number, depth: number): Promise<string[]> {
+  const { execFile } = await import('node:child_process');
+  const run = (file: string, args: string[]) => new Promise<string>((resolve) => {
+    execFile(file, args, { windowsHide: true, timeout: 5_000 }, (error, stdout) => resolve(error ? '' : String(stdout)));
+  });
+  if (process.platform === 'win32') {
+    // One PowerShell walks the chain: "<parent pid>\t<command line>" per process.
+    const script = '$p=' + Number(pid) + '; for($i=0; $i -le ' + Number(depth) + ' -and $p; $i++){ $w=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if(-not $w){break}; "$($w.ParentProcessId)`t$($w.CommandLine -replace \'\\s+\',\' \')"; $p=$w.ParentProcessId }';
+    const lines = (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])).split(/\r?\n/).filter(Boolean);
+    return lines.slice(1).map((l) => l.slice(l.indexOf('\t') + 1));
+  }
+  const out: string[] = [];
+  let current = pid;
+  for (let i = 0; i < depth; i++) {
+    const parent = Number((await run('ps', ['-o', 'ppid=', '-p', String(current)])).trim());
+    if (!parent || parent <= 1) break;
+    out.push((await run('ps', ['-o', 'args=', '-p', String(parent)])).trim());
+    current = parent;
+  }
+  return out;
+}
+
+/** The shell command a host runs in the background to be woken with the results; with `any`, it
+ * returns as soon as one job ends and prints the command that waits for the rest. */
+export function waitCommand(jobIds: string[], env = process.env, options: { any?: boolean } = {}): string {
   const ids = jobIds.filter((id) => /^[\w-]{1,128}$/.test(id));
   // The CLI entry next to this module: dist/index.js when installed, src/index.ts under tsx.
   const source = /\.ts$/i.test(fileURLToPath(import.meta.url));
   const entry = fileURLToPath(new URL(source ? './index.ts' : './index.js', import.meta.url));
-  const runner = source ? 'npx tsx' : 'node';
+  const runner = source ? 'npx tsx' : nodeCommand(env);
   // A host shell does not have the MCP server's environment: name a non-default state file.
   const statePath = env.AGENTMUX_STATE_PATH || (env.AGENTMUX_HOME ? join(env.AGENTMUX_HOME, 'state.json') : undefined);
   const state = statePath ? ` --state "${statePath.replace(/\\/g, '/')}"` : '';
-  return `${runner} "${entry.replace(/\\/g, '/')}" wait${state} ${ids.join(' ')}`;
+  return `${runner} "${entry.replace(/\\/g, '/')}" wait${options.any ? ' --any' : ''}${state} ${ids.join(' ')}`;
+}
+
+/** `node` when the host shell finds it on PATH, else the node running AgentMux. A quoted program path
+ * is an expression in PowerShell, not a command, so a Windows path with a space is given in its 8.3
+ * short form, which every shell runs unquoted; only when that is unavailable is it quoted. */
+export function nodeCommand(env: NodeJS.ProcessEnv): string {
+  const names = process.platform === 'win32' ? ['node.exe', 'node.cmd'] : ['node'];
+  const dirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean);
+  if (dirs.some((dir) => names.some((name) => existsSync(join(dir, name))))) return 'node';
+  const path = process.execPath.replace(/\\/g, '/');
+  if (!/\s/.test(path)) return path;
+  const short = shortPath(process.execPath)?.replace(/\\/g, '/');
+  return short && !/\s/.test(short) ? short : `"${path}"`;
+}
+
+let shortCache: { path: string; short?: string } | undefined;
+function shortPath(path: string): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  if (shortCache?.path === path) return shortCache.short;
+  // Verbatim, so cmd.exe sees the quotes around the path as written.
+  const run = spawnSync('cmd.exe', ['/d', '/c', 'for %I in ("' + path + '") do @echo %~sI'], { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, timeout: 5_000 });
+  const short = run.status === 0 ? run.stdout.trim() || undefined : undefined;
+  shortCache = { path, short };
+  return short;
 }
 
 /** `codex queue --thread <id> --message <text>`: persisted, so no daemon or open connection is needed. */
