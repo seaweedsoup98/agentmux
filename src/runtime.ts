@@ -16,7 +16,7 @@ import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
-import { accessFor, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
+import { accessFor, allowOnceDecision, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
 import type { NormalizedUpdate, PermissionDecision, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
@@ -173,6 +173,18 @@ export class JobRuntime {
             finishFailedJob(state,agent,job,makeFailure('SESSION_NOT_FOUND','preflight','runtime','Previous turn did not produce a resumable session'),prompt,checkpoint);
             return undefined;
           }
+          // A turn queued to ask for a permission decision is not run once the request was decided or expired.
+          const asked = job.messageId ? state.messages[job.messageId] : undefined;
+          const request = state.permissions?.[asked?.permissionId ?? ''];
+          if (asked?.kind === 'permission_request' && (request?.status !== 'pending' || Date.parse(request.expiresAt) <= Date.now())) {
+            const now = new Date().toISOString();
+            job.status = 'canceled'; job.finishedAt = now; job.request = undefined; job.error = 'Permission request was already settled';
+            if (agent.activeJobId === job.id) agent.activeJobId = undefined;
+            if (!agent.activeJobId) agent.status = 'idle';
+            agent.updatedAt = now;
+            appendEvent(state, { type: 'job.canceled', createdAt: now, teamId: agent.teamId, agentId: agent.id, jobId: job.id, detail: { reason: job.error } });
+            return undefined;
+          }
         }
         job.status = 'running';
         agent.activeJobId = jobId;
@@ -296,15 +308,6 @@ export class JobRuntime {
           if (message) {
             message.wokenAt = checkpoint.updatedAt;
             appendEvent(state, { type: 'message.woken', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: message.fromAgentId, jobId, messageId: message.id });
-          }
-        }
-        if (job.delegationId) {
-          const delegation = state.delegations[job.delegationId];
-          if (delegation?.status === 'pending') {
-            delegation.status = 'active';
-            delegation.acceptedAt = checkpoint.updatedAt;
-            delegation.updatedAt = checkpoint.updatedAt;
-            appendEvent(state, { type: 'delegation.accepted', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: delegation.fromAgentId, jobId, messageId: job.messageId, detail: { delegationId: delegation.id, automatic: true } });
           }
         }
         agent.model = probe.model;
@@ -551,6 +554,17 @@ export class JobRuntime {
           detail:{automatic:true,reason:policy.reason,outcome:policy.decision.outcome==='selected'?policy.decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
       }).catch(() => undefined);
       return policy.decision;
+    }
+    // A sandbox escalation (Codex outside its sandbox, AGY BypassSandbox) always asks again.
+    const escalates = Boolean(request.requires) || /"BypassSandbox"\s*:\s*true/.test(JSON.stringify(request.toolCall.rawInput ?? null));
+    const remembered = escalates ? undefined : (await this.store.load().catch(() => undefined))?.agents[agent.id]?.approvedKinds;
+    if (remembered?.includes(request.toolCall.kind ?? 'tool')) {
+      const decision = allowOnceDecision(request);
+      await this.store.transaction(state => {
+        appendEvent(state,{type:'permission.resolved',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId:agent.id,jobId,
+          detail:{automatic:true,reason:'approved earlier for this session',outcome:decision.outcome==='selected'?decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
+      }).catch(() => undefined);
+      return decision;
     }
     const created = await this.store.transaction(state => createPermission(state, {
       agentId: agent.id, jobId, request, ownerMode: this.owner.mode, ownerPid: this.owner.pid, ownerInstanceId: this.owner.instanceId,
@@ -853,7 +867,7 @@ function finishFailedJob(
 
 function withProviderAction(provider: ProviderName, failure: ProviderFailure): ProviderFailure {
   return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
-    ? {...failure,action:loginHint(provider)+'; then use recover with refresh_auth=true.'} : failure;
+    ? {...failure,action:loginHint(provider)+'; then use recover.'} : failure;
 }
 function automaticSubscriptionSafe(provider: ProviderName): boolean {
   const forbidden = provider === 'codex'

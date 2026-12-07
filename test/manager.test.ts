@@ -11,7 +11,7 @@ import { writeFakeCommand } from './helpers.js';
 async function waitForJob(
   manager: AgentManager,
   jobId: string,
-  timeoutMs = 3000,
+  timeoutMs = 10_000,
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

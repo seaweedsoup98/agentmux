@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp,mkdir,rm,readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,delimiter,dirname } from 'node:path';
-import { parseCodexRateLimits,parseClaudeStatusline,readCodexUsage,readAgyUsage,readCodexModels,parseCodexModels } from '../src/usage.js';
+import { parseCodexRateLimits,parseClaudeStatusline,parseAgyUsage,readCodexUsage,readAgyUsage,readCodexModels,parseCodexModels } from '../src/usage.js';
 import { discoverExecutable } from '../src/discovery.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -46,6 +46,22 @@ test('Codex probe calls only initialization/account/limit RPCs and never model t
     assert.ok(!JSON.stringify(result).includes('private@example.invalid'));
     assert.equal(await readFile(log,'utf8'),'initialize\ninitialized\naccount/read\naccount/rateLimits/read\n');
   }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});
+
+test('AGY /usage report parser extracts windows, drops epoch-0 resets, and skips malformed lines',()=>{
+  const observedAt='2026-12-07T05:00:00.000Z';
+  const report=[
+    'Gemini Models\tWeekly Limit Remaining\t66%\t2026-12-13T12:53:38Z',
+    'Gemini Models\tFive Hour Limit Remaining\t99%\t2026-12-07T10:04:48Z',
+    'Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z',
+    'Malformed line without tabs or percentage',
+    'Broken\tWeekly Limit Remaining\tnot-a-pct\t2026-12-13T12:53:38Z',
+  ].join('\n');
+  assert.deepEqual(parseAgyUsage(report,observedAt),[
+    {pool:'gemini',window:'weekly',durationMinutes:10080,usedPercent:34,resetsAt:'2026-12-13T12:53:38.000Z',observedAt},
+    {pool:'gemini',window:'five_hour',durationMinutes:300,usedPercent:1,resetsAt:'2026-12-07T10:04:48.000Z',observedAt},
+    {pool:'claude-gpt',window:'weekly',durationMinutes:10080,usedPercent:0,observedAt},
+  ]);
 });
 
 test('AGY quota probe does not invoke print when slash command handling is unverified',async()=>{

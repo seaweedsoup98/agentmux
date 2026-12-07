@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
+import { pruneState } from './state-prune.js';
 import type {
   AgentDelegation,
   AgentJob,
@@ -77,6 +78,7 @@ export class StateStore {
     try {
       const state = await this.loadUnlocked();
       const result = await mutate(state);
+      pruneState(state);
       await this.writeUnlocked(state);
       return result;
     } finally {
@@ -183,7 +185,8 @@ export class StateStore {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary =
       this.path + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp';
-    const payload = JSON.stringify(state, null, 2) + '\n';
+    // Compact: hosts and background waits read this file every second or two.
+    const payload = JSON.stringify(state) + '\n';
 
     try {
       await writeFile(temporary, payload, { encoding: 'utf8', mode: 0o600 });

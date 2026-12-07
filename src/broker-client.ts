@@ -25,6 +25,10 @@ import type { ProviderHealthOptions } from './provider-health.js';
 
 const CONNECT_TIMEOUT_MS = 2_000;
 const START_TIMEOUT_MS = 8_000;
+/** How long a request rejected by a stopping broker is retried against its successor. */
+const STOPPING_RETRY_MS = 15_000;
+const STOPPING_POLL_MS = 200;
+const STOPPING = /^Broker is stopping/;
 type BrokerPayload = BrokerRequest extends infer T ? T extends {id:string;token:string} ? Omit<T,'id'|'token'> : never : never;
 
 export class BrokerExecutionController implements ExecutionController {
@@ -85,13 +89,28 @@ export class BrokerExecutionController implements ExecutionController {
 
   private async call(payload:BrokerPayload):Promise<BrokerResponse> {
     let response:BrokerResponse;
-    try {
-      response=await requestBroker(this.endpoint,this.token,payload);
-    } catch(error) {
-      // Application-level rejection is not a disconnected broker.
-      if(error instanceof BrokerRejected)throw error;
-      this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token);
-      response=await requestBroker(this.endpoint,this.token,payload);
+    const deadline=Date.now()+STOPPING_RETRY_MS;
+    let reconnected=false;
+    while(true){
+      try {
+        response=await requestBroker(this.endpoint,this.token,payload);
+        break;
+      } catch(error) {
+        // A broker that is shutting down for idleness rejects new work: once it is gone a new
+        // broker starts and takes the request. Otherwise a job stored just before the shutdown
+        // would stay queued until some later call happened to start a broker.
+        if(error instanceof BrokerRejected&&STOPPING.test(error.message)&&Date.now()<deadline){
+          await new Promise(resolve=>setTimeout(resolve,STOPPING_POLL_MS));
+          this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token).catch(()=>this.currentOwner);
+          continue;
+        }
+        // Application-level rejection is not a disconnected broker.
+        if(error instanceof BrokerRejected)throw error;
+        // A broker that cannot be reached is started (or found) once; a second failure is real.
+        if(reconnected)throw error;
+        reconnected=true;
+        this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token);
+      }
     }
     if(response.owner)this.currentOwner=response.owner;
     return response;

@@ -6,6 +6,8 @@ export interface CatalogChoice { value: string; name: string; description?: stri
 export interface AgentCatalog {
   models: CatalogChoice[];
   thoughtLevels: CatalogChoice[];
+  /** Thought levels each model supports, when the agent reports them per model (Codex). */
+  modelThoughtLevels?: Record<string, string[]>;
   modes: CatalogChoice[];
   current: { model?: string; thoughtLevel?: string; mode?: string };
   /** Config option IDs used with session/set_config_option. */

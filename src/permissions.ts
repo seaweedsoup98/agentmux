@@ -80,9 +80,12 @@ export function createPermission(
   if (!parent && !state.hostSessions?.[recipientId]) return undefined;
   const now = input.now ?? Date.now();
   const createdAt = new Date(now).toISOString();
-  // Lasting approvals (allow_always or any non-standard approval kind) are offered only to a
-  // parent that could grant full access itself.
-  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || !parent || parent.access === 'full');
+  // Lasting approvals (allow_always, Codex acceptForSession or any non-standard approval kind) make
+  // the provider stop asking, so its later requests would skip AgentMux's checks. They are offered
+  // only for a full-access worker, and only to a parent that could grant full access itself. Other
+  // workers get repeated approvals through permission_respond(remember=true), which AgentMux checks.
+  const lasting = agent.access === 'full' && (!parent || parent.access === 'full');
+  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || lasting);
   if (!options.some((o) => !isRejectKind(o.kind))) return undefined;
   const permission: PendingPermission = {
     id: 'perm_' + randomUUID().replaceAll('-', '').slice(0, 12),
@@ -123,9 +126,13 @@ export function createPermission(
     detail: { permissionId: permission.id, recipient: recipientId, ...(permission.toolCall.kind ? { toolKind: permission.toolCall.kind } : {}) } });
   appendEvent(state, { type: 'message.sent', createdAt, teamId: agent.teamId, agentId: recipientId, actorAgentId: agent.id, messageId, jobId: job.id, detail: { kind: 'permission_request' } });
 
-  // An idle, resumable managed parent is woken with a turn; a busy parent sees
-  // the request when its wait returns early or in its inbox.
-  if (parent && parent.status === 'idle' && parent.nativeSessionId && !parent.activeJobId && !parent.recoveryRequired && !parent.blockedByJobId) {
+  // A resumable managed parent gets a turn: at once when idle, after its current turn when busy.
+  // A busy parent that is waiting on this worker sees the request when its wait returns early; the
+  // queued turn is then skipped at launch, because the request is no longer pending.
+  const idle = parent?.status === 'idle' && !parent.activeJobId;
+  const busy = parent?.status === 'running' && Boolean(parent.activeJobId)
+    && Object.values(state.jobs).filter((j) => j.agentId === parent.id && isPendingJob(j)).length < 16;
+  if (parent && (idle || busy) && parent.nativeSessionId && !parent.recoveryRequired && !parent.blockedByJobId) {
     const wakeId = 'j_' + randomUUID().replaceAll('-', '').slice(0, 12);
     const wake: AgentJob = {
       id: wakeId, agentId: parent.id, status: 'queued', createdAt,
@@ -133,7 +140,8 @@ export function createPermission(
       messageId, ownerMode: input.ownerMode, ownerPid: input.ownerPid, ownerInstanceId: input.ownerInstanceId,
     };
     state.jobs[wakeId] = wake;
-    parent.activeJobId = wakeId; parent.status = 'running'; parent.latestJobId = wakeId; parent.updatedAt = createdAt;
+    if (idle) parent.activeJobId = wakeId;
+    parent.status = 'running'; parent.latestJobId = wakeId; parent.updatedAt = createdAt;
     state.messages[messageId].wakeRequested = true;
     state.messages[messageId].wakeJobId = wakeId;
     appendEvent(state, { type: 'job.created', createdAt, teamId: parent.teamId, agentId: parent.id, actorAgentId: agent.id, jobId: wakeId, messageId, detail: { firstRun: false, reason: 'permission_request' } });
@@ -170,6 +178,7 @@ export function settlePermission(state: AgentmuxState, id: string, now = Date.no
 export function respondPermission(
   state: AgentmuxState, id: string, optionId: string,
   responder: { id?: string; access?: AccessMode; unrestricted: boolean },
+  remember = false,
 ): PendingPermission {
   const permission = state.permissions?.[id];
   if (!permission) throw new Error('Unknown permission request: ' + id);
@@ -185,6 +194,9 @@ export function respondPermission(
     throw new Error('Your ' + responder.access + ' access cannot approve a ' + needed + ' action (' + (permission.toolCall.kind ?? 'tool') + ')');
   }
   permission.status = allow ? 'approved' : 'rejected';
+  // A remembered approval covers this worker's later requests of the same kind, still within its access ceiling.
+  const worker = state.agents[permission.agentId];
+  if (allow && remember && worker) worker.approvedKinds = [...new Set([...(worker.approvedKinds ?? []), permission.toolCall.kind ?? 'tool'])];
   permission.optionId = optionId;
   permission.decidedBy = responder.id ?? 'external';
   permission.resolvedAt = new Date().toISOString();

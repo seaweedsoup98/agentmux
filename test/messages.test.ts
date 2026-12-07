@@ -99,7 +99,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     );
     assert.ok(woken.wakeJob);
     assert.equal(woken.wakeError, undefined);
-    assert.equal(woken.message.readAt, undefined);
+    assert.ok(woken.message.readAt, 'the wake turn carries the message');
     assert.equal(woken.wakeJob?.status, 'queued');
     assert.equal(woken.message.wakeJobId, woken.wakeJob?.id);
 
@@ -108,9 +108,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     assert.match(wakeResult.response ?? '', /^resume:/);
     assert.match(wakeResult.response ?? '', new RegExp(b.agent.id));
     assert.match(wakeResult.response ?? '', new RegExp(team.id));
-    assert.ok((await managerB.inbox()).some((message) => message.id === woken.message.id));
-    await managerB.acknowledgeMessages([woken.message.id]);
-    assert.equal((await managerB.inbox()).length, 0);
+    assert.equal((await managerB.inbox()).some((message) => message.id === woken.message.id), false);
 
     const secondTeam = await external.createTeam({ name: 'beta' });
     const c = await external.spawn({
@@ -124,7 +122,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
 
     await assert.rejects(
       () => managerA.send(b.agent.id, 'unattributed peer prompt'),
-      /message_send or delegate/,
+      /message_send for peer coordination/,
     );
     await assert.rejects(
       () => managerA.messageSend(c.agent.id, 'cross-team'),
@@ -213,6 +211,14 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     const team = await parentManager.teamStatus(child.agent.teamId!);
     assert.equal(team.team.supervisorAgentId, parent.agent.id);
     assert.ok(team.members.some((member) => member.id === child.agent.id));
+
+    // A worker reaches its parent by the address "parent", without looking up its own identity.
+    const childManager = await AgentManager.create(new StateStore(statePath), child.agent.id);
+    const report = await childManager.messageSend('parent', 'child report');
+    assert.equal(report.message.toAgentId, parent.agent.id);
+    assert.equal(report.message.fromAgentId, child.agent.id);
+    await assert.rejects(() => external.messageSend('parent', 'no parent'), /only defined for managed workers/);
+    await childManager.shutdown();
 
     await parentManager.kill(child.agent.id);
     await assert.rejects(

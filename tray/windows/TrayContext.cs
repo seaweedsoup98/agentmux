@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -15,27 +16,29 @@ namespace AgentMux.Tray
     {
         private const int FastMs = 15000;
         private const int SlowMs = 60000;
+        private static readonly TimeSpan PeriodicUsageInterval = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan MenuUsageInterval = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan StaleAge = TimeSpan.FromMinutes(10);
 
         private readonly NotifyIcon _icon;
         private readonly ContextMenuStrip _menu;
         private readonly Timer _timer;
-        private readonly ToolStripMenuItem _status, _detail, _agents, _usage, _dashboardItem, _refreshItem, _autostart;
+        private readonly Font _boldFont = new Font(SystemFonts.MenuFont, FontStyle.Bold);
+        private readonly ToolStripMenuItem _agents, _refreshItem, _autostart, _quit;
         private readonly AgentMuxCli _cli;
         private readonly string _cliProblem;
         private readonly string _smokeLog;
         private readonly HashSet<string> _seenFailures = new HashSet<string>();
         private HashSet<string> _seenLogin = new HashSet<string>();
-        private bool _refreshing, _pendingRefresh, _menuOpen, _firstSnapshot = true;
+        private bool _refreshing, _pendingRefresh, _pendingUsage, _menuOpen, _firstSnapshot = true;
         private int _unacknowledgedFailures;
         private DateTime _lastUsageProbe = DateTime.MinValue;
-        private DashboardForm _dashboard;
         private Form _dialog;
 
         public Dictionary<string, object> Snapshot { get; private set; }
         public string LastError { get; private set; }
         public AgentMuxCli Cli => _cli;
         public int ExitCode { get; private set; }
-        public event Action SnapshotChanged;
 
         public TrayContext(string smokeLog)
         {
@@ -43,18 +46,10 @@ namespace AgentMux.Tray
             _cli = AgentMuxCli.Locate(out _cliProblem);
 
             _menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
-            _status = new ToolStripMenuItem("AgentMux: loading…") { Enabled = false, Font = new Font(SystemFonts.MenuFont, FontStyle.Bold) };
-            _detail = new ToolStripMenuItem("") { Enabled = false, Visible = false };
             _agents = new ToolStripMenuItem("Agents");
-            _usage = new ToolStripMenuItem("Usage");
-            _dashboardItem = new ToolStripMenuItem("Open dashboard", null, (s, e) => ShowDashboard());
-            _refreshItem = new ToolStripMenuItem("Refresh now", null, async (s, e) => await RefreshAsync());
+            _refreshItem = new ToolStripMenuItem("Refresh quota", null, async (s, e) => await RefreshAsync(true));
             _autostart = new ToolStripMenuItem("Start with Windows", null, (s, e) => ToggleAutostart());
-            var quit = new ToolStripMenuItem("Quit AgentMux tray", null, (s, e) => ExitThread());
-            _menu.Items.AddRange(new ToolStripItem[] {
-                _status, _detail, new ToolStripSeparator(), _agents, _usage, _dashboardItem, _refreshItem,
-                new ToolStripSeparator(), _autostart, quit,
-            });
+            _quit = new ToolStripMenuItem("Quit", null, (s, e) => ExitThread());
             _menu.Opening += (s, e) =>
             {
                 _menuOpen = true;
@@ -62,32 +57,28 @@ namespace AgentMux.Tray
                 try { _autostart.Checked = Autostart.Enabled; } catch { _autostart.Enabled = false; }
                 UpdateTimer();
                 UpdateIcon();
-                _ = RefreshAsync();
+                _ = RefreshAsync(DateTime.UtcNow - _lastUsageProbe >= MenuUsageInterval);
             };
             _menu.Closed += (s, e) => { _menuOpen = false; UpdateTimer(); };
 
             _icon = new NotifyIcon { ContextMenuStrip = _menu, Icon = TrayIcons.Offline, Text = "AgentMux", Visible = smokeLog == null };
-            _icon.DoubleClick += (s, e) => ShowDashboard();
-            _icon.BalloonTipClicked += (s, e) => ShowDashboard();
 
             _timer = new Timer { Interval = SlowMs };
             _timer.Tick += async (s, e) => await RefreshAsync();
             _timer.Start();
 
-            BuildAgentsMenu();
-            BuildUsageMenu();
+            Rebuild();
             _ = StartAsync();
         }
 
         private async Task StartAsync()
         {
-            await RefreshAsync();
+            await RefreshAsync(true);
             if (_smokeLog == null) return;
             var report = new StringBuilder(DescribeForSmoke());
             var windowsOk = true;
-            // Open each window once, let it load, render it to a PNG next to the log, then close it.
             foreach (var (name, create) in new (string, Func<Form>)[] {
-                ("dashboard", () => new DashboardForm(this)), ("register", () => new RegisterDialog(this)), ("settings", () => new SettingsDialog(this)) })
+                ("register", () => new RegisterDialog(this)), ("settings", () => new SettingsDialog(this)) })
             {
                 try
                 {
@@ -151,12 +142,11 @@ namespace AgentMux.Tray
                 Rebuild();
                 return;
             }
-            if (_refreshing) { _pendingRefresh = true; return; }
+            if (_refreshing) { _pendingRefresh = true; _pendingUsage |= forceUsage; return; }
             _refreshing = true;
             try
             {
-                var dashboardOpen = _dashboard != null && !_dashboard.IsDisposed && _dashboard.Visible;
-                var usage = forceUsage || (dashboardOpen && DateTime.UtcNow - _lastUsageProbe > TimeSpan.FromSeconds(60));
+                var usage = forceUsage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
                 if (usage) _lastUsageProbe = DateTime.UtcNow;
                 var result = await _cli.RunAsync(TimeSpan.FromSeconds(usage ? 120 : 60), "tray-snapshot", "--json", usage ? "--usage" : null);
                 if (result.Ok)
@@ -167,20 +157,19 @@ namespace AgentMux.Tray
                 }
                 else LastError = result.ErrorMessage;
                 Rebuild();
-                SnapshotChanged?.Invoke();
             }
             finally { _refreshing = false; }
             if (_pendingRefresh)
             {
-                _pendingRefresh = false;
-                await RefreshAsync();
+                var nextUsage = _pendingUsage;
+                _pendingRefresh = _pendingUsage = false;
+                await RefreshAsync(nextUsage);
             }
         }
 
         private void UpdateTimer()
         {
-            var fast = _menuOpen || (_dashboard != null && !_dashboard.IsDisposed && _dashboard.Visible);
-            var interval = fast ? FastMs : SlowMs;
+            var interval = _menuOpen ? FastMs : SlowMs;
             if (_timer.Interval != interval) _timer.Interval = interval;
         }
 
@@ -233,6 +222,8 @@ namespace AgentMux.Tray
             }
         }
 
+        private static string ShortLabel(string kind) => kind == "antigravity" ? "AGY" : KindLabel(kind);
+
         /// <summary>Snapshot notes (broker, registry, host versions) and provider warnings (stale path overrides).</summary>
         public static List<string> Warnings(Dictionary<string, object> snapshot)
         {
@@ -244,39 +235,78 @@ namespace AgentMux.Tray
 
         // ------------------------------------------------------------------ menu
 
+        private static ToolStripMenuItem WarningItem(string display, string fullText)
+        {
+            var item = new ToolStripMenuItem(display) { ForeColor = SystemColors.GrayText, ToolTipText = "Click to copy full message" };
+            item.Click += (s, e) => { try { if (!string.IsNullOrEmpty(fullText)) Clipboard.SetText(fullText); } catch { } };
+            return item;
+        }
+
         private void Rebuild()
         {
+            var items = new List<ToolStripItem>();
             var summary = J.Obj(Snapshot, "summary");
-            if (Snapshot == null)
-            {
-                _status.Text = "AgentMux unavailable";
-                _detail.Text = J.Clip(LastError ?? "", 90);
-                _detail.Visible = !string.IsNullOrEmpty(LastError);
-            }
+            string statusText;
+            if (Snapshot == null) statusText = "AgentMux unavailable";
             else
             {
-                var parts = new List<string>
-                {
-                    (int)(J.Num(summary, "running") ?? 0) + " running",
-                    (int)(J.Num(summary, "queued") ?? 0) + " queued",
-                };
-                var awaiting = (int)(J.Num(summary, "awaitingPermission") ?? 0);
-                if (awaiting > 0) parts.Add(awaiting + " awaiting permission");
-                parts.Add((int)(J.Num(summary, "failedRecent") ?? 0) + " failed (24h)");
-                _status.Text = "AgentMux: " + string.Join(" · ", parts);
-                var login = J.Strings(summary, "loginRequired");
-                var detail = new List<string>();
-                if (login.Count > 0) detail.Add("Login required: " + string.Join(", ", login.Select(KindLabel)));
-                if (LastError != null) detail.Add("Last refresh failed: " + J.Clip(LastError, 60));
-                var warnings = Warnings(Snapshot);
-                if (warnings.Count > 0) detail.Add("Warning: " + J.Clip(warnings[0], 70) + (warnings.Count > 1 ? " (+" + (warnings.Count - 1) + " more in Dashboard)" : ""));
-                _detail.Text = string.Join(" · ", detail);
-                _detail.Visible = detail.Count > 0;
+                var running = (int)(J.Num(summary, "running") ?? 0);
+                statusText = running > 0 ? "AgentMux · " + running + " running" : "AgentMux · idle";
             }
+            items.Add(new ToolStripMenuItem(statusText) { Enabled = false, Font = _boldFont });
+
+            var warnings = Snapshot != null ? Warnings(Snapshot) : new List<string>();
+            if (Snapshot != null)
+            {
+                var login = J.Strings(summary, "loginRequired");
+                if (login.Count > 0) warnings.Insert(0, "Login required: " + string.Join(", ", login.Select(KindLabel)));
+            }
+            if (!string.IsNullOrEmpty(LastError)) warnings.Insert(0, Snapshot == null ? LastError : "Last refresh failed: " + LastError);
+            foreach (var w in warnings.Take(3)) items.Add(WarningItem("⚠ " + J.Clip(w, 88), w));
+            if (warnings.Count > 3) items.Add(WarningItem("+" + (warnings.Count - 3) + " more", string.Join(Environment.NewLine, warnings)));
+
+            var failures = J.List(Snapshot, "failures");
+            if (failures.Count > 0)
+            {
+                var head = failures[0];
+                var who = J.Str(head, "agentName") ?? ShortLabel(J.Str(head, "provider") ?? "agent");
+                var detail = J.Str(head, "error") ?? J.Str(head, "failureCode") ?? "failed";
+                var prefix = failures.Count == 1 ? "1 failed job (24h): " : failures.Count + " failed jobs (24h): ";
+                var full = string.Join(Environment.NewLine, failures.Select(f =>
+                    (J.Str(f, "agentName") ?? ShortLabel(J.Str(f, "provider") ?? "agent")) + " " + J.Str(f, "id") + ": " + (J.Str(f, "error") ?? J.Str(f, "failureCode") ?? "failed")));
+                items.Add(WarningItem("⚠ " + J.Clip(prefix + who + " — " + detail, 88), full));
+            }
+
+            if (Snapshot != null)
+            {
+                var quotaLines = QuotaLines(Snapshot).ToList();
+                if (quotaLines.Count > 0)
+                {
+                    items.Add(new ToolStripSeparator());
+                    foreach (var line in quotaLines) items.Add(new ToolStripMenuItem(line) { Enabled = false });
+                }
+
+                var active = J.List(Snapshot, "sessions").Where(s => J.Bool(s, "active") || J.Str(s, "status") == "running").Take(5).ToList();
+                if (active.Count > 0)
+                {
+                    items.Add(new ToolStripSeparator());
+                    foreach (var s in active) items.Add(new ToolStripMenuItem(SessionLine(s)) { Enabled = false });
+                }
+            }
+
+            items.Add(new ToolStripSeparator());
             var enabled = _cli != null;
-            _agents.Enabled = _usage.Enabled = _dashboardItem.Enabled = _refreshItem.Enabled = enabled;
+            _agents.Enabled = _refreshItem.Enabled = enabled;
             BuildAgentsMenu();
-            BuildUsageMenu();
+            items.Add(_agents);
+            items.Add(_refreshItem);
+            items.Add(_autostart);
+            items.Add(_quit);
+
+            _menu.SuspendLayout();
+            _menu.Items.Clear();
+            _menu.Items.AddRange(items.ToArray());
+            _menu.ResumeLayout();
             UpdateIcon();
         }
 
@@ -295,7 +325,8 @@ namespace AgentMux.Tray
                 else if (login > 0 || awaiting > 0 || Warnings(Snapshot).Count > 0) icon = TrayIcons.Attention;
                 else if (running > 0) icon = TrayIcons.Busy;
                 else icon = TrayIcons.Ok;
-                tip = "AgentMux: " + running + " running" + (awaiting > 0 ? ", " + awaiting + " waiting" : "") +
+                tip = "AgentMux: " + (running > 0 ? running + " running" : "idle") +
+                      (awaiting > 0 ? ", " + awaiting + " waiting" : "") +
                       (_unacknowledgedFailures > 0 ? ", " + _unacknowledgedFailures + " new failure(s)" : "") +
                       (login > 0 ? ", login required" : "");
             }
@@ -337,69 +368,127 @@ namespace AgentMux.Tray
             _agents.DropDownItems.AddRange(items.ToArray());
         }
 
-        private void BuildUsageMenu()
-        {
-            var items = new List<ToolStripItem>();
-            foreach (var line in UsageLines(Snapshot)) items.Add(new ToolStripMenuItem(line) { Enabled = false });
-            if (items.Count == 0) items.Add(new ToolStripMenuItem(Snapshot == null ? "Unavailable" : "No usage observed yet") { Enabled = false });
-            items.Add(new ToolStripSeparator());
-            items.Add(new ToolStripMenuItem("Probe quota now", null, async (s, e) => await RefreshAsync(true)));
-            _usage.DropDownItems.Clear();
-            _usage.DropDownItems.AddRange(items.ToArray());
-        }
-
         public static string WindowLabel(Dictionary<string, object> window)
         {
-            var minutes = J.Num(window, "durationMinutes");
-            if (minutes.HasValue)
-            {
-                var m = minutes.Value;
-                if (m >= 1440 && m % 1440 == 0) return (m / 1440) + "d";
-                if (m >= 60 && m % 60 == 0) return (m / 60) + "h";
-                return m + "m";
-            }
             var name = J.Str(window, "window") ?? "";
             switch (name)
             {
                 case "five_hour": return "5h";
                 case "seven_day": return "7d";
-                default: return name;
+                case "weekly": return "weekly";
+                case "monthly": return "monthly";
+                case "daily": return "daily";
+            }
+            var minutes = J.Num(window, "durationMinutes");
+            if (minutes.HasValue)
+            {
+                var m = (int)Math.Round(minutes.Value);
+                if (m >= 28 * 1440) return "monthly";
+                if (m == 10080) return "7d";
+                if (m == 300) return "5h";
+                if (m >= 1440 && m % 1440 == 0) return (m / 1440) + "d";
+                if (m >= 60 && m % 60 == 0) return (m / 60) + "h";
+                return m + "m";
+            }
+            return name;
+        }
+
+        private static IEnumerable<string> QuotaLines(Dictionary<string, object> snapshot)
+        {
+            var registered = new HashSet<string>(J.List(snapshot, "agents").Select(a => J.Str(a, "kind")).Where(k => k != null));
+            foreach (var p in J.List(snapshot, "providers"))
+            {
+                var kind = J.Str(p, "provider");
+                if (kind == null) continue;
+                var installed = J.Bool(p, "installed");
+                if (!installed && !registered.Contains(kind)) continue;
+                yield return FormatQuotaLine(kind, installed, J.Bool(p, "loginRequired"), J.Obj(p, "usage"));
             }
         }
 
-        private static IEnumerable<string> UsageLines(Dictionary<string, object> snapshot)
+        private static string FormatQuotaLine(string kind, bool installed, bool loginRequired, Dictionary<string, object> quota)
         {
-            if (snapshot == null) yield break;
-            var agents = J.List(snapshot, "agents");
-            if (agents.Count > 0)
+            var label = ShortLabel(kind);
+            if (!installed) return label + " — not installed";
+            if (loginRequired) return label + " — login required";
+
+            var allWindows = J.List(quota, "windows");
+            var selected = SelectPools(allWindows)
+                .OrderBy(w => J.Num(w, "durationMinutes") ?? double.MaxValue)
+                .ToList();
+
+            var parts = new List<string>();
+            // Show when the tightest window resets: that is the one the user runs into first.
+            string resetText = null;
+            var tightest = int.MaxValue;
+            foreach (var w in selected.Take(3))
             {
-                foreach (var agent in agents)
-                {
-                    var parts = new List<string>();
-                    var quota = J.Obj(agent, "usage", "quota");
-                    foreach (var w in J.List(quota, "windows").Take(4))
-                    {
-                        var used = J.Num(w, "usedPercent");
-                        parts.Add(WindowLabel(w) + " " + (used.HasValue ? Math.Round(used.Value) + "%" : "?"));
-                    }
-                    var context = J.Obj(agent, "usage", "context");
-                    if (context != null && J.Num(context, "percent").HasValue) parts.Add("context " + J.Num(context, "percent") + "%");
-                    foreach (var cost in J.List(agent, "usage", "cost")) parts.Add(string.Format("{0:0.##} {1}", J.Num(cost, "amount") ?? 0, J.Str(cost, "currency")));
-                    var fresh = J.Str(quota, "freshness");
-                    if (parts.Count == 0 && J.Str(quota, "report") != null) parts.Add("native report available");
-                    if (parts.Count == 0) parts.Add("no quota observed");
-                    yield return (J.Str(agent, "label") ?? "") + ": " + string.Join(" · ", parts) + (fresh == "stale" ? " (stale)" : "");
-                }
-                yield break;
+                var used = J.Num(w, "usedPercent");
+                if (!used.HasValue) continue;
+                var left = Math.Max(0, Math.Min(100, (int)Math.Round(100 - used.Value)));
+                parts.Add(WindowLabel(w) + " " + left + "% left");
+                var formattedReset = FormatReset(J.Str(w, "resetsAt"));
+                if (formattedReset != null && left < tightest) { tightest = left; resetText = formattedReset; }
             }
-            foreach (var p in J.List(snapshot, "providers"))
+
+            if (parts.Count == 0)
             {
-                if (!J.Bool(p, "installed")) continue;
-                var windows = J.List(p, "usage", "windows");
-                var text = windows.Count == 0 ? "no quota observed" : string.Join(" · ", windows.Take(4).Select(w =>
-                    WindowLabel(w) + " " + (J.Num(w, "usedPercent").HasValue ? Math.Round(J.Num(w, "usedPercent").Value) + "%" : "?")));
-                yield return (J.Str(p, "label") ?? "") + ": " + text;
+                return kind == "claude"
+                    ? label + " — quota appears after a Claude worker runs"
+                    : label + " — no quota observed";
             }
+
+            var text = label + " — " + string.Join(" · ", parts);
+            if (resetText != null) text += " · resets " + resetText;
+            var observedAt = ParseUtc(J.Str(quota, "observedAt"));
+            if (observedAt.HasValue)
+            {
+                var age = DateTime.UtcNow - observedAt.Value;
+                if (age > StaleAge) text += " (seen " + CompactSpan(age) + " ago)";
+            }
+            return text;
+        }
+
+        private static List<Dictionary<string, object>> SelectPools(List<Dictionary<string, object>> windows)
+        {
+            if (windows.Count == 0) return windows;
+            var groups = windows.GroupBy(w => J.Str(w, "pool") ?? "").ToList();
+            if (groups.Count <= 1) return windows;
+            var used = groups.Where(g => g.Any(w => (J.Num(w, "usedPercent") ?? 0) > 0)).ToList();
+            return (used.Count > 0 ? used : groups.Take(1)).SelectMany(g => g).ToList();
+        }
+
+        private static string SessionLine(Dictionary<string, object> session)
+        {
+            var who = ShortLabel(J.Str(session, "provider"));
+            var name = J.Clip(J.Str(session, "name") ?? J.Str(session, "id") ?? "worker", 28);
+            var activity = J.Clip(J.Str(session, "activity", "label") ?? J.Str(session, "state") ?? "running", 32);
+            var started = ParseUtc(J.Str(session, "startedAt") ?? J.Str(session, "updatedAt"));
+            var age = started.HasValue ? CompactSpan(DateTime.UtcNow - started.Value) : null;
+            return who + " · " + name + " · " + activity + (age != null ? " · " + age : "");
+        }
+
+        private static DateTime? ParseUtc(string iso)
+        {
+            if (string.IsNullOrEmpty(iso)) return null;
+            return DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc) ? utc : (DateTime?)null;
+        }
+
+        private static string FormatReset(string iso)
+        {
+            var utc = ParseUtc(iso);
+            if (!utc.HasValue || utc.Value <= DateTime.UtcNow) return null;
+            var local = utc.Value.ToLocalTime();
+            return local.Date == DateTime.Today ? local.ToString("HH:mm", CultureInfo.InvariantCulture) : local.ToString("MMM d", CultureInfo.InvariantCulture);
+        }
+
+        private static string CompactSpan(TimeSpan span)
+        {
+            if (span.TotalSeconds < 0) span = TimeSpan.Zero;
+            if (span.TotalMinutes < 1) return (int)span.TotalSeconds + "s";
+            if (span.TotalHours < 1) return (int)span.TotalMinutes + "m";
+            if (span.TotalDays < 1) return (int)span.TotalHours + "h";
+            return (int)span.TotalDays + "d";
         }
 
         // ------------------------------------------------------------------ actions
@@ -444,27 +533,10 @@ namespace AgentMux.Tray
             _dialog.Activate();
         }
 
-        public void ShowDashboard()
-        {
-            if (_cli == null) return;
-            if (_dashboard == null || _dashboard.IsDisposed)
-            {
-                _dashboard = new DashboardForm(this);
-                _dashboard.VisibleChanged += (s, e) => { UpdateTimer(); if (_dashboard.Visible) _ = RefreshAsync(); };
-                _dashboard.FormClosed += (s, e) => { _dashboard = null; UpdateTimer(); };
-            }
-            _unacknowledgedFailures = 0;
-            UpdateIcon();
-            _dashboard.Show();
-            if (_dashboard.WindowState == FormWindowState.Minimized) _dashboard.WindowState = FormWindowState.Normal;
-            _dashboard.Activate();
-        }
-
         protected override void ExitThreadCore()
         {
             _timer.Stop();
             _icon.Visible = false;
-            if (_dashboard != null && !_dashboard.IsDisposed) _dashboard.Close();
             if (_dialog != null && !_dialog.IsDisposed) _dialog.Close();
             base.ExitThreadCore();
         }
@@ -476,6 +548,7 @@ namespace AgentMux.Tray
                 _timer.Dispose();
                 _icon.Dispose();
                 _menu.Dispose();
+                _boldFont.Dispose();
             }
             base.Dispose(disposing);
         }

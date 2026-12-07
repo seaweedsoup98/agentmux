@@ -19,7 +19,6 @@ import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type Agentmu
 // ---------------------------------------------------------------------------
 // tray-snapshot: one JSON document with everything the tray shows.
 
-export const SNAPSHOT_VERSION = 1;
 const RECENT_MS = 24 * 60 * 60_000;
 const MAX_SESSIONS = 50;
 const MAX_FAILURES = 20;
@@ -39,35 +38,6 @@ function pendingPermissions(state: AgentmuxState): Loose[] {
 function permissionAgent(p: Loose): string | undefined {
   const value = p.agentId ?? p.workerAgentId ?? p.workerId ?? p.worker;
   return typeof value === 'string' ? value : undefined;
-}
-
-function planView(value: unknown) {
-  const entries: unknown[] | undefined = Array.isArray(value) ? value : Array.isArray(obj(value)?.entries) ? obj(value)!.entries : undefined;
-  if (!entries) return null;
-  return entries.map(obj).filter((e): e is Loose => Boolean(e)).slice(0, 50)
-    .map((e) => ({ content: String(e.content ?? '').slice(0, 200), status: String(e.status ?? 'pending') }));
-}
-
-function contextView(value: unknown) {
-  const u = obj(value);
-  if (!u || typeof u.used !== 'number' || typeof u.size !== 'number') return null;
-  const cost = obj(u.cost);
-  return {
-    used: u.used, size: u.size,
-    percent: u.size > 0 ? Math.round((u.used / u.size) * 1000) / 10 : null,
-    cost: cost && typeof cost.amount === 'number' && typeof cost.currency === 'string' ? { amount: cost.amount, currency: cost.currency } : null,
-    observedAt: typeof u.observedAt === 'string' ? u.observedAt : typeof u.at === 'string' ? u.at : null,
-  };
-}
-
-function jobSummary(job: AgentJob | undefined) {
-  if (!job) return null;
-  return {
-    id: job.id, status: job.status, createdAt: job.createdAt, startedAt: job.startedAt ?? null, finishedAt: job.finishedAt ?? null,
-    activity: job.activity ?? null,
-    error: job.error ? redactDiagnostic(job.error, 300) : null,
-    failureCode: job.failure?.code ?? null,
-  };
 }
 
 function sessionState(agent: AgentSession, latest: AgentJob | undefined, awaiting: boolean): string {
@@ -98,20 +68,11 @@ function sessionsView(state: AgentmuxState, now: number) {
     if (!active && (agent.status === 'stopped' || !recent)) continue;
     const latest = (agent.activeJobId ? state.jobs[agent.activeJobId] : undefined) ?? (agent.latestJobId ? state.jobs[agent.latestJobId] : undefined) ?? jobs[0];
     const awaiting = permissions.filter((p) => permissionAgent(p) === agent.id).length;
-    const a = agent as Loose;
     sessions.push({
-      id: agent.id, name: agent.name ?? null, provider: agent.provider, role: agent.role ?? null,
+      id: agent.id, name: agent.name ?? null, provider: agent.provider,
       status: agent.status, state: sessionState(agent, latest, awaiting > 0), active,
-      access: agent.access, cwd: agent.cwd, model: agent.model ?? null, effort: agent.effort ?? null,
-      parentAgentId: agent.parentAgentId ?? null, supervisorSessionId: agent.supervisorSessionId ?? null, teamId: agent.teamId ?? null,
-      activeJobId: agent.activeJobId ?? null, queuedJobs: pending.filter((j) => j.status === 'queued').length,
       activity: latest?.activity ?? null,
-      plan: planView(a.plan ?? (latest as Loose | undefined)?.plan),
-      contextUsage: contextView(a.contextUsage ?? a.usage ?? (latest as Loose | undefined)?.contextUsage ?? (latest as Loose | undefined)?.usage),
-      pendingPermissions: awaiting,
-      recoveryRequired: agent.recoveryRequired ?? false,
-      latestJob: jobSummary(latest),
-      error: agent.error ? redactDiagnostic(agent.error, 300) : null,
+      startedAt: latest?.startedAt ?? latest?.createdAt ?? agent.updatedAt,
       updatedAt: agent.updatedAt,
     });
   }
@@ -159,21 +120,16 @@ function providerView(p: RuntimeProviderHealth) {
   };
 }
 
-async function providerHealth(store: StateStore, usage: boolean, notes: string[]): Promise<{ providers: RuntimeProviderHealth[]; broker: 'running' | 'not-running' | 'unavailable' }> {
+async function providerHealth(store: StateStore, usage: boolean, notes: string[]): Promise<RuntimeProviderHealth[]> {
   const options = { details: false, usage };
-  let broker: 'running' | 'not-running' | 'unavailable' = 'not-running';
   try {
     const existing = await existingBroker(store.path);
-    if (existing) {
-      broker = 'running';
-      return { providers: await existing.providers(options), broker };
-    }
+    if (existing) return await existing.providers(options);
   } catch (error) {
-    broker = 'unavailable';
     notes.push('Broker: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 600));
   }
   const local = new JobRuntime(store, { mode: 'local', persistent: false, pid: process.pid, instanceId: 'tray-snapshot' });
-  return { providers: await local.providers(options), broker };
+  return await local.providers(options);
 }
 
 export async function traySnapshot(options: { usage?: boolean } = {}) {
@@ -185,7 +141,7 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
     notes.push('Agent registry unreadable: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 200));
   }
   const state = await store.load();
-  const { providers: health, broker } = await providerHealth(store, options.usage === true, notes);
+  const health = await providerHealth(store, options.usage === true, notes);
   for (const host of PROVIDERS) {
     const target = await hostAgentmuxTarget(host, homedir()).catch(() => undefined);
     if (target?.status === 'other_version' || target?.status === 'missing_entry') {
@@ -201,10 +157,6 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
 
   const agents = registeredAgents(registry).map((agent) => {
     const provider = providers.find((p) => p.provider === agent.kind);
-    const mine = sessions.filter((s) => s.provider === agent.kind);
-    const contexts = mine.map((s) => s.contextUsage).filter((c): c is NonNullable<typeof c> => Boolean(c));
-    const costs = new Map<string, number>();
-    for (const c of contexts) if (c.cost) costs.set(c.cost.currency, (costs.get(c.cost.currency) ?? 0) + c.cost.amount);
     return {
       ...agentView(agent),
       health: provider ? {
@@ -212,21 +164,14 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
         availability: provider.availability, version: provider.version, loginRequired: provider.loginRequired,
         warnings: provider.warnings, blocks: provider.blocks,
       } : null,
-      usage: {
-        quota: provider?.usage ?? null,
-        activeSessions: mine.filter((s) => s.active).length,
-        context: contexts[0] ?? null,
-        cost: [...costs].map(([currency, amount]) => ({ currency, amount })),
-      },
+      usage: { quota: provider?.usage ?? null },
     };
   });
 
   const jobs = Object.values(state.jobs);
   return {
     ok: true as const,
-    snapshotVersion: SNAPSHOT_VERSION,
     generatedAt: new Date(now).toISOString(),
-    agentmux: { version: await packageVersion(), statePath: store.path, registryPath: regPath, registryExists: Boolean(registry), broker },
     summary: {
       registeredAgents: agents.length,
       enabledAgents: agents.filter((a) => a.enabled).length,
@@ -239,7 +184,6 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
     },
     kinds: kindsView(registry),
     agents,
-    roleDefaults: registry?.roleDefaults ?? {},
     providers,
     sessions,
     failures,

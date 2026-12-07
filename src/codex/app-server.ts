@@ -103,6 +103,8 @@ class TaggedError extends Error {
 export class CodexAppServerPool implements TurnTransport {
   private readonly entries = new Map<string, Entry>();
   private readonly byJob = new Map<string, string>();
+  /** Jobs whose app-server is still starting; cancel() marks them so the turn never sends a prompt. */
+  private readonly starting = new Map<string, { canceled: boolean }>();
 
   constructor(private readonly idleMs = 10 * 60_000) {}
 
@@ -113,6 +115,8 @@ export class CodexAppServerPool implements TurnTransport {
   }
 
   cancel(jobId: string): boolean {
+    const starting = this.starting.get(jobId);
+    if (starting) { starting.canceled = true; return true; }
     const agentId = this.byJob.get(jobId);
     const active = agentId ? this.entries.get(agentId)?.active : undefined;
     if (!active || active.jobId !== jobId) return false;
@@ -149,10 +153,14 @@ export class CodexAppServerPool implements TurnTransport {
   async runTurn(request: AcpTurnRequest): Promise<AcpTurnResult> {
     const warnings: string[] = [];
     let entry: Entry;
+    const startup = { canceled: false };
+    this.starting.set(request.jobId, startup);
     try {
       entry = await this.ensureEntry(request);
     } catch (error) {
-      return { error: message(error), errorKind: 'exited', stderr: '', configWarnings: warnings };
+      return { error: message(error), errorKind: 'exited', stderr: '', configWarnings: warnings, ...(startup.canceled ? { canceled: true } : {}) };
+    } finally {
+      this.starting.delete(request.jobId);
     }
     if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = undefined; }
     if (entry.active) return { error: 'Agent session already has an active turn', errorKind: 'protocol', stderr: '', configWarnings: warnings };
@@ -163,7 +171,7 @@ export class CodexAppServerPool implements TurnTransport {
     const aborted = new Promise<void>((resolve) => { abort = resolve; });
     const active: ActiveTurn = {
       jobId: request.jobId, streamed: new Map(), emittedAny: false, completed: new Map(), fileChanges: new Map(),
-      canceled: false, timedOut: false, interruptSent: false, aborted, abort,
+      canceled: startup.canceled, timedOut: false, interruptSent: false, aborted, abort,
       onUpdate: request.onUpdate, onPermission: request.onPermission,
       cancel: () => { active.canceled = true; requestCancel(); },
     };
@@ -182,6 +190,7 @@ export class CodexAppServerPool implements TurnTransport {
     const notSent = () => new AcpError(active.timedOut ? 'Turn timed out before the prompt was sent' : 'Canceled before the prompt was sent');
 
     try {
+      if (active.canceled) throw notSent();
       await this.ensureThread(entry, request, warnings);
       active.threadId = entry.threadId;
       if (active.canceled || active.timedOut) throw notSent();

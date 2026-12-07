@@ -74,6 +74,8 @@ export interface AgentSession {
   effort?: string;
   role?: string;
   access: AccessMode;
+  /** Tool kinds the parent approved for the rest of this session (permission_respond remember=true). */
+  approvedKinds?: string[];
   /** Native transport: 'acp' (agy acp, other ACP agents), 'app-server' (Codex), or the v0.2 headless 'cli'. */
   transport?: 'acp' | 'app-server' | 'cli';
   timeoutMs?: number;
@@ -195,6 +197,8 @@ export interface PendingPermission {
   createdAt: string;
   expiresAt: string;
   resolvedAt?: string;
+  /** When a background agentmux wait reported it to the host; it does not wake the host again. */
+  surfacedAt?: string;
   decidedBy?: string;
   optionId?: string;
   reason?: string;

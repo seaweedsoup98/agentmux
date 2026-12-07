@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn,type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -39,7 +40,7 @@ class Peer {
     this.child.once('exit',()=>{r.close();for(const p of this.pending.values())p.reject(new Error('MCP exited: '+this.stderr));this.pending.clear();});
   }
   async init(){
-    const r=await this.request('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'agentmux-fixture',version:'1'}});
+    const r=await this.request('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'claude-code',version:'1'}});
     assert.ok(r);
     this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
   }
@@ -85,30 +86,33 @@ test('two actual MCP stdio clients exchange named mail and receive terminal resu
     const y=await b.call<{id:string}>('session_register',{name:'reviewer',provider:'antigravity'});
     assert.notEqual(x.id,y.id);
     const wait=b.call<AgentMessage[]>('inbox',{wait_ms:10000});
-    const sent=await a.call<{message:AgentMessage}>('message_send',{to_agent_id:'reviewer',message:'review my model'});
-    assert.equal((await wait)[0].id,sent.message.id);
-    assert.equal(sent.message.fromAgentId,x.id);
-    await b.call('message_ack',{message_ids:[sent.message.id]});
-    const reply=await b.call<{message:AgentMessage}>('message_send',{to_agent_id:'optimizer',message:'reply'});
-    const read=await a.call<AgentMessage[]>('inbox',{mark_read:true});
-    assert.equal(read[0].id,reply.message.id);
-    await assert.rejects(a.call('inbox',{agent_id:y.id}),/addressed external/);
-    const launched=await a.call<{job:AgentJob}>('spawn',{provider:'codex',prompt:'test',cwd,access:'read-only'});
-    const done=await a.call<{jobs:AgentJob[];timedOut:boolean}>('wait',{job_ids:[launched.job.id],timeout_ms:15000},'test-progress');
+    const sent=await a.call<{id:string}>('message_send',{to_agent_id:'reviewer',message:'review my model'});
+    const received=(await wait)[0] as unknown as {id:string;from:string;text:string};
+    assert.equal(received.id,sent.id);
+    assert.equal(received.from,x.id);
+    assert.deepEqual(await b.call('inbox'),[],'inbox marks what it returns as read');
+    const reply=await b.call<{id:string}>('message_send',{to_agent_id:'optimizer',message:'reply'});
+    const read=await a.call<{id:string}[]>('inbox');
+    assert.equal(read[0].id,reply.id);
+    // spawn returns at once; the host runs the wait command in the background and is woken with the result,
+    // which is then not repeated in the inbox.
+    const launched=await a.call<{job:string;status:string;continuation:string;wait_command:string}>('spawn',{provider:'codex',prompt:'test',cwd,access:'read-only'});
+    assert.equal(launched.continuation,'background');
+    assert.match(launched.wait_command,/ wait --state ".+" j_/);
+    const woken=execSync(launched.wait_command,{encoding:'utf8',timeout:60_000});
+    assert.match(woken,/finished/);assert.equal(JSON.parse(woken.trim().split(/\r?\n/)[1]).response,'confirmed');
+    const done=await a.call<{jobs:{job:string;status:string}[]}>('wait',{job_ids:[launched.job],timeout_ms:0});
     assert.equal(done.jobs[0].status,'succeeded');
-    assert.ok(a.notifications.some(n=>n.method==='notifications/progress'&&n.params?.progressToken==='test-progress'&&String(n.params?.message).includes('succeeded')));
-    const receipts=await a.call<AgentMessage[]>('inbox',{mark_read:true});
-    assert.equal(receipts.length,1);assert.equal(receipts[0].jobStatus,'succeeded');
-    assert.match(receipts[0].body,/confirmed/);
+    assert.deepEqual(await a.call('inbox'),[]);
     assert.deepEqual(await b.call('inbox'),[]);
     const state=await new StateStore(path).load();
     assert.equal(Object.keys(state.jobs).length,1);
     await a.close();
     assert.ok((await new StateStore(path).load()).hostSessions?.[x.id].disconnectedAt);
-    const offline=await b.call<{message:AgentMessage}>('message_send',{to_agent_id:x.id,message:'offline'});
+    const offline=await b.call<{id:string}>('message_send',{to_agent_id:x.id,message:'offline'});
     const again=new Peer(path,bin,true);peers.push(again);await again.init();
     assert.equal((await again.call<{id:string}>('session_register',{name:'optimizer',provider:'codex',session_id:x.id})).id,x.id);
-    assert.equal((await again.call<AgentMessage[]>('inbox'))[0].id,offline.message.id);
+    assert.equal((await again.call<{id:string}[]>('inbox'))[0].id,offline.id);
   }finally{
     await Promise.all(peers.map(p=>p.close()));
     await stopIdleBroker(path).catch(()=>undefined);

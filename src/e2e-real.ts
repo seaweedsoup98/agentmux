@@ -21,7 +21,6 @@ interface CaseResult {
     parentAgentId?: string;
     parentJobId?: string;
     messageIds?: string[];
-    delegationId?: string;
     eventSeqs?: number[];
   };
 }
@@ -165,7 +164,7 @@ try {
           continue;
         }
         await runCase(
-          parentProvider + '->' + childProvider + ':nested-delegation',
+          parentProvider + '->' + childProvider + ':nested-message',
           async () => {
             await pace();
             const parent = await external.spawn({
@@ -213,34 +212,15 @@ try {
             }
 
             await pace();
-            const delegated = await parentManager.delegate(
+            const woken = await parentManager.messageSend(
               child.agent.id,
-              'Connection test delegation. Reply with exactly: AGENTMUX_DELEGATE_OK',
+              'Connection test message. Reply with exactly: AGENTMUX_WAKE_OK',
               true,
             );
-            if (!delegated.wakeJob) {
-              throw new Error(
-                'Delegation did not wake target: ' +
-                  (delegated.wakeError ?? 'unknown'),
-              );
+            if (!woken.wakeJob) {
+              throw new Error('Message did not wake target: ' + (woken.wakeError ?? 'unknown'));
             }
-            requireResponse(
-              await waitJob(external, delegated.wakeJob.id),
-              'AGENTMUX_DELEGATE_OK',
-            );
-
-            const childManager = await AgentManager.create(
-              new StateStore(statePath),
-              child.agent.id,
-            );
-            managers.add(childManager);
-            const completed = await childManager.completeDelegation(
-              delegated.delegation.id,
-              'E2E delegation complete',
-            );
-            if (completed.status !== 'completed') {
-              throw new Error('Delegation did not reach completed state');
-            }
+            requireResponse(await waitJob(external, woken.wakeJob.id), 'AGENTMUX_WAKE_OK');
           },
         );
       }
@@ -387,14 +367,11 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
   const secondMarker = 'AGENTMUX_SECOND_' + nonce;
   const childPrompt = [
     'This is a live MCP test in a disposable repository. Do not modify files or run shell commands.',
-    'Call the actual AgentMux whoami tool to identify your parent.',
-    'Call AgentMux message_send with to_agent_id set to your parentAgentId, message exactly ' + firstMarker + ', and wake=false.',
+    'Call AgentMux message_send with to_agent_id "parent", message exactly ' + firstMarker + ', and wake=false.',
     'Return the marker after the tool call succeeds.',
   ].join(' ');
   const followUp = [
-    'Use AgentMux message_ack on the message ID in the wake prompt.',
-    'Call delegation_complete with the delegation ID in the prompt and a short summary.',
-    'Call message_send to your parent with message exactly ' + secondMarker + ' and wake=false.',
+    'Call AgentMux message_send with to_agent_id "parent", message exactly ' + secondMarker + ', and wake=false.',
     'Return the marker. Do not spawn additional agents or modify files.',
   ].join(' ');
   const parent = await external.spawn({
@@ -402,13 +379,12 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
     timeoutMs: Math.min(7_200_000, timeoutMs),
     prompt: [
       'This is a live AgentMux MCP test. Do NOT simulate tool calls, run shell commands, or change files.',
-      'Call actual AgentMux whoami; it must report managed=true.',
       'Use AgentMux spawn to create exactly one ' + childProvider + ' child in your workspace. Omit access so it inherits read-only.' +
         (modelFor(childProvider) ? ' Set its model to ' + JSON.stringify(modelFor(childProvider)) + '.' : '') +
         ' Its prompt must be: ' + JSON.stringify(childPrompt),
-      'Wait for the returned job ID to succeed (repeat wait if timedOut). Use inbox with mark_read=true to receive ' + firstMarker + '.',
-      'Use AgentMux delegate(to_agent_id=the child ID, wake=true) with task: ' + JSON.stringify(followUp),
-      'Wait for the returned wakeJob to succeed; use inbox with mark_read=true to receive ' + secondMarker + '.',
+      'spawn returns the result when the child finishes; if its status is still running, call wait with the job id. Use inbox to receive ' + firstMarker + '.',
+      'Use AgentMux send(agent_id=the child agent id) with prompt: ' + JSON.stringify(followUp),
+      'When that job succeeds, use inbox to receive ' + secondMarker + '.',
       'Return a brief final response. Stop if an MCP call fails; never claim success without real calls.',
     ].join('\n'),
   });
@@ -433,24 +409,16 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
     if (!message) throw new Error('Missing attributed/acknowledged reply: ' + marker);
     return message.id;
   });
-  const delegation = Object.values(state.delegations).find((item) =>
-    item.fromAgentId === parent.agent.id && item.toAgentId === worker.id && item.status === 'completed');
   const spawnedEvent = state.events.find((event) => event.type === 'agent.spawned' &&
     event.agentId === worker.id && event.actorAgentId === parent.agent.id);
-  const completionEvent = state.events.find((event) => event.type === 'delegation.completed' &&
-    event.actorAgentId === worker.id && event.detail?.delegationId === delegation?.id);
-  if (!delegation || !delegation.messageId || !state.messages[delegation.messageId]?.readAt ||
-      delegation.wakeJobId !== turns[1].id || !spawnedEvent || !completionEvent) {
-    throw new Error('Attributed MCP delegation, wake acknowledgement, and completion evidence is incomplete');
-  }
+  if (!spawnedEvent) throw new Error('Attributed MCP spawn evidence is missing');
   return {
     agentId: worker.id,
     parentAgentId: parent.agent.id,
     parentJobId: parentResult.id,
     jobIds: turns.map((job) => job.id),
     nativeSessionId: turns[0].nativeSessionId,
-    messageIds: [...replyIds, delegation.messageId],
-    delegationId: delegation.id,
-    eventSeqs: [spawnedEvent.seq, completionEvent.seq],
+    messageIds: replyIds,
+    eventSeqs: [spawnedEvent.seq],
   };
 }

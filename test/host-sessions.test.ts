@@ -78,14 +78,15 @@ test('managed worker completion receipts follow the requesting host and are gene
     assert.equal(first.job.replyToId,host.id);
     const result=await a.wait([first.job.id],15000);
     assert.equal(result.jobs[0].status,'succeeded');
-    let messages=await a.inbox();
-    assert.equal(messages.length,1);assert.equal(messages[0].kind,'job_result');assert.equal(messages[0].jobStatus,'succeeded');
-    assert.match(messages[0].body,/verified result/);
-    assert.equal(messages[0].fromAgentId,first.agent.id);assert.equal(messages[0].readAt,undefined);
+    // wait already returned the result, so its receipt is stored but not left unread.
+    const receipt=(await store.load()).messages['msg_done_'+first.job.id];
+    assert.equal(receipt.kind,'job_result');assert.equal(receipt.jobStatus,'succeeded');
+    assert.match(receipt.body,/verified result/);
+    assert.equal(receipt.fromAgentId,first.agent.id);assert.ok(receipt.readAt);
+    assert.deepEqual(await a.inbox(),[]);
     assert.deepEqual(await b.inbox(),[]);
     await store.transaction(s=>appendEvent(s,{type:'job.succeeded',createdAt:new Date().toISOString(),agentId:first.agent.id,jobId:first.job.id}));
-    assert.equal((await a.inbox()).length,1);
-    await a.acknowledgeMessages([messages[0].id]);
+    assert.equal(Object.keys((await store.load()).messages).filter(id=>id==='msg_done_'+first.job.id).length,1);
     child=await AgentManager.create(store,first.agent.id);child.attachMcp();
     await assert.rejects(child.registerSession({name:'fake-host',provider:'codex'}),/Managed workers/);
     await assert.rejects(child.messageSend(other.id,'cross-host'),/own external supervisor/);
@@ -94,9 +95,9 @@ test('managed worker completion receipts follow the requesting host and are gene
     await a.acknowledgeMessages([sent.message.id]);
     const follow=await a.send(first.agent.id,'fail');
     assert.equal((await a.wait([follow.id],15000)).jobs[0].status,'blocked');
-    messages=await a.inbox();
-    assert.equal(messages.length,1);assert.equal(messages[0].jobStatus,'blocked');
-    assert.match(messages[0].body,/usage limit/);
+    const blocked=(await store.load()).messages['msg_done_'+follow.id];
+    assert.equal(blocked.jobStatus,'blocked');assert.match(blocked.body,/usage limit/);
+    assert.deepEqual(await a.inbox(),[]);
     assert.equal((await b.inbox()).length,0);
   }finally{
     await child?.shutdown();await a.shutdown();await b.shutdown();process.env.PATH=old;

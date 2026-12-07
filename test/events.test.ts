@@ -57,14 +57,10 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     );
 
     const after = events.at(-1)!.seq;
-    const waiter = managerB.waitEvents({ afterSeq: after, teamId: team.id }, 3000);
     const message = await managerA.messageSend(spawned.agent.id, 'hello');
-    const next = await waiter;
-
-    assert.equal(next.timedOut, false);
-    assert.equal(next.events[0]?.type, 'message.sent');
-    assert.equal(next.events[0]?.messageId, message.message.id);
-    assert.ok(next.latestSeq >= next.events[0]!.seq);
+    const next = await managerB.events({ afterSeq: after, teamId: team.id });
+    assert.equal(next[0]?.type, 'message.sent');
+    assert.equal(next[0]?.messageId, message.message.id);
 
     await managerA.shutdown();
     await managerB.shutdown();

@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Results come to the host; no wait loop
+- `spawn`, `spawn_many`, `send` and `recover` return at once. The reply's `continuation` says how the result reaches the host, so the calling model no longer calls `wait` every 45 seconds:
+  - `"background"` (Claude Code, Antigravity): the reply carries a `wait_command` (`agentmux wait <jobs>`). The host runs it as a background shell command and starts a new turn with the results when it exits, also when it was idle. It returns early when a worker asks for a permission decision.
+  - `"queue"` (Codex): Codex sends its thread id with every MCP call. When the job ends, AgentMux runs `codex queue --thread <id>` with the receipt; an idle thread starts a turn with it within seconds, a busy one after its current turn, a closed one on resume. No daemon or hook is needed. `AGENTMUX_CODEX_QUEUE=0` turns it off.
+  - `"push"`: Claude Code with the AgentMux channel, as before.
+  - `"wait"`: managed workers (their turn must not end before their children report) and Codex builds without a thread id still wait up to 45 seconds in the call.
+- New CLI command `agentmux wait <job...> [--any] [--timeout-s N] [--state F]`.
+- Each path marks the receipt it delivered as read, so a result is not delivered twice.
+- `wait_ms` is removed from `spawn`, `spawn_many` and `send`.
+
+### Delivery and lifecycle fixes
+- `background` is used only for Claude Code and Antigravity (by MCP client name). Other clients, and Codex run as `codex exec`, wait in the call instead of being given a command or a queued message they would never act on.
+- `agentmux wait --any` returns as each job ends and prints the command that waits for the rest; `spawn_many(wake="each")` hands it to a background host.
+- The `wait_command` falls back to the node running AgentMux when the host shell has no `node` on PATH.
+- A `message_send(wake=true)` message whose wake turn never started returns to the inbox.
+- A busy managed parent gets a queued turn for a child's permission request; the turn is skipped if the request was settled before it could run.
+- A model name missing from a cached catalog refreshes it once (catalogs older than 10 minutes) before asking back. Codex thought levels are checked against the chosen model; a level from a role or default that the model lacks is left to the model. Full Claude model ids (`claude-opus-5-5`) are accepted without a code update.
+- Canceling a Codex job while its app-server starts no longer lets the prompt through. `kill` also stops the workers the killed worker started, and their workers; a stopped worker cannot be given new children.
+
+### Fewer tokens between agents
+- `spawn`, `spawn_many` and `send` wait up to 45 seconds and return the worker's result in the same call; a longer job returns as `running` with its current activity, and `wait` (now 45 seconds by default instead of 5) collects it. A short review is one tool call instead of a spawn followed by a wait every five seconds.
+- Replies are compact JSON. A finished job is its response (or error and recovery action) and native session ID; a running job is one activity line. Runtime fields (owner process, checkpoints, duplicated progress, partial output) are no longer sent to the calling model.
+- The MCP server has 13 tools instead of 34, about 1.6k tokens of definitions instead of 4.1k. Removed: delegations (`delegate`, `delegation_*`), `events`/`events_wait`, `team_*`, `whoami`, `status`, `result`, `message_ack`, `permission_list`, `models`, `doctor` and `runtime_status` (doctor and models remain CLI commands). The four `workspace_*` tools are one `workspace(action)` tool.
+- Server instructions and the orchestrate skill are about a third of their previous length.
+- Workers reach whoever started them with `message_send` to `"parent"`. `inbox` marks what it returns as read; a wake turn carries its message; a result already returned by `wait` is not delivered again as an unread inbox receipt.
+- `permission_respond(remember=true)` approves that worker's later requests of the same kind (still within its access ceiling), so an implementer is not stopped on every shell command. Sandbox escalations always ask again.
+
+### Fixes from the design review
+- A job submitted while the broker was stopping for idleness stayed queued until some later call started a broker. The request is now retried against the next broker.
+- Lasting approvals (`allow_always`, Codex "accept for session") are offered only for full-access workers, and only to a parent with full access. Before, a control-tower host was offered them for any worker, after which the provider stopped asking and later requests skipped AgentMux's checks. `permission_respond(remember=true)` remains the way to approve repeated requests.
+- The background `agentmux wait` reports a permission request once. A host that leaves it open and waits again is no longer woken for it in a loop; it expires after 10 minutes as before.
+- The state file no longer grows forever: finished jobs older than 7 days (or beyond the newest 500), read messages older than 7 days, unread ones older than 30, unnamed host sessions gone for 7 days and journal entries older than 7 days are dropped. Running work, each worker's latest job and anything unread are kept. The file is written as compact JSON, and the journal holds at most 5,000 entries.
+
+### Tray: one menu, visible quota
+- The dashboard window is gone. The right-click menu shows status, warnings (click to copy), remaining quota per provider with the reset time of the tightest window, running sessions, and the Agents submenu.
+- Quota is checked at start, every 5 minutes and when the menu opens (at most every 2 minutes), and is marked with its age once older than 10 minutes.
+- Antigravity quota is parsed from its /usage report into 5-hour and weekly windows per model pool, instead of being shown as raw text.
+- `tray-snapshot --json` is smaller: no plans, context details or role defaults, and provider health is an array.
+
 ## 0.4.0
 
 - Claude Code CLI jobs record context-window usage and cost, like ACP and Codex jobs, so the tray shows usage for Claude sessions. The fill is taken from the last model call of the run; the cost is the session total.
