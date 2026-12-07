@@ -46,6 +46,8 @@
 
 ## 0.2.0
 
+Not published to npm: these changes were released as part of 0.3.0.
+
 - Final Windows local validation of Codex/AGY bidirectional and same-provider native MCP round trips (baseline 1ff7c54); Claude login detection only, authenticated live coverage pending.
 - Prefer one direct MCP setup path with personal skills for all three providers, AGY read-only profile, safe plugin fallback and scoped Codex forwarding. Pin plugin/runtime versions; preserve existing configuration and approvals where supported.
 - Add persistent per-provider worker model defaults and optional Codex native model catalog; no hard-coded model substitution.

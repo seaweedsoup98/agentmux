@@ -66,16 +66,18 @@ exceptional releases.
 
 ### Normal release flow
 
-On a release branch:
+On a `release/v<x.y.z>` branch:
 
 ```bash
 npm version patch --no-git-tag-version
 ```
 
 (or use `minor` / `major`). The npm `version` lifecycle automatically syncs
-the Codex/Claude plugin manifests and Claude marketplace entry to the same version.
-Then add the matching changelog section, run `npm run check`, and merge the
-change into `main`.
+the Codex/Claude plugin manifests and Claude marketplace entry to the same version;
+set the tray project version (`tray/windows/AgentMuxTray.csproj`) by hand.
+Then rename `## Unreleased` in `CHANGELOG.md` to `## <x.y.z>` and add a new empty
+`## Unreleased`, run `npm run check` and `npm run release:check`, and squash-merge the
+PR into `main` with passing CI.
 
 After the merge:
 
@@ -91,10 +93,12 @@ No workflow button or npm login is required.
 
 ## Version release checklist
 
-1. Bump `package.json.version`.
-2. Add the matching `CHANGELOG.md` section.
-3. Run the full CI suite.
+Branch, version and tag rules are in [DEVELOPMENT.md](DEVELOPMENT.md); the release steps there are the short form of this checklist.
+
+1. On a `release/v<x.y.z>` branch, bump `package.json.version` with `npm version <minor|patch> --no-git-tag-version`, and the tray project version by hand.
+2. Rename `## Unreleased` in `CHANGELOG.md` to the matching `## <x.y.z>` section and add a new empty `## Unreleased`.
+3. Run `npm run check` and `npm run release:check`, and the full CI suite.
 4. Run real-provider E2E for the installed provider set when the runtime changed materially.
-5. Merge to `main`; npm publishing starts automatically.
+5. Squash-merge the release PR to `main`; npm publishing starts automatically.
 6. Verify a clean-machine install using the exact npm package name (quote scoped names in PowerShell).
-7. Create the matching GitHub tag/release.
+7. Tag the publishing commit on `main` as `v<x.y.z>` (annotated) and create the GitHub release (DEVELOPMENT.md, Releases).
