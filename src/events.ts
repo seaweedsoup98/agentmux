@@ -28,7 +28,7 @@ export function appendEvent(
         const output=job.status==='succeeded'?job.response:job.error??job.failure?.message??job.checkpoint?.partialResponse;
         const preview=output?redactDiagnostic(output,2000):undefined;
         const body=[(job.provider??worker?.provider??'worker')+' job '+job.id+' '+job.status,
-          ...(preview?[preview]:[]),'Use result(job_id='+job.id+') for the full recorded result.'].join('\n');
+          ...(preview?[preview]:[]),'Use wait(job_ids=["'+job.id+'"]) for the full result.'].join('\n');
         state.messages[id]={id,fromAgentId:job.agentId,toAgentId:recipient,teamId:worker?.teamId,
           body,createdAt:input.createdAt,wakeRequested:false,kind:'job_result',jobId:job.id,jobStatus:job.status};
         appendEvent(state,{type:'message.sent',createdAt:input.createdAt,teamId:worker?.teamId,

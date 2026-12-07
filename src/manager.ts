@@ -504,7 +504,7 @@ export class AgentManager {
         try {
           this.assertCallerCanControlAgent(state, agent);
         } catch {
-          throw new Error('Managed agents must use message_send or delegate for peer coordination');
+          throw new Error('Managed agents must use message_send for peer coordination');
         }
         assertAccessCeiling(caller.access, agent.access);
       }
@@ -566,10 +566,6 @@ export class AgentManager {
       if (options.mode==='handoff' && !options.provider) throw new Error('Handoff requires an explicit provider (may be the same provider)');
       if (options.mode==='handoff' && !notLaunched && !options.prompt?.trim()) throw new Error('Handoff after a launched turn requires an explicit remaining-work prompt');
       if (old.recoveryPrompt.includes('[... original task truncated ...]')&&!options.prompt?.trim()) throw new Error('Original task checkpoint was truncated; supply a reviewed prompt');
-      if (old.delegationId) {
-        const d=this.requireDelegation(state,old.delegationId);
-        if (d.status==='completed'||d.status==='canceled') throw new Error('Delegation already terminal');
-      }
       assertPendingCapacity(state);
       const now=new Date().toISOString();
       const from=agent.provider;
@@ -591,14 +587,10 @@ export class AgentManager {
       }
       const job=this.newJob(state,agent.id,now,prompt,firstRun);
       job.provider=agent.provider;job.recoveryOf=old.id;job.refreshAuth=options.refreshAuth??true;
-      job.messageId=old.messageId;job.delegationId=old.delegationId;
+      job.messageId=old.messageId;
       old.recoveryJobId=job.id;
       state.jobs[job.id]=job;
       if (job.messageId && state.messages[job.messageId]) state.messages[job.messageId].wakeJobId=job.id;
-      if (job.delegationId) {
-        const delegation=this.requireDelegation(state,job.delegationId);
-        delegation.wakeJobId=job.id;delegation.updatedAt=now;
-      }
       agent.blockedByJobId=undefined;agent.recoveryRequired=undefined;
       agent.status='running';agent.activeJobId=job.id;agent.latestJobId=job.id;agent.updatedAt=now;agent.error=undefined;
       appendEvent(state,{type:'job.created',createdAt:now,teamId:agent.teamId,agentId:agent.id,actorAgentId:this.actor(state),jobId:job.id,detail:{firstRun,recoveryOf:old.id}});
@@ -616,7 +608,6 @@ export class AgentManager {
     prompt: string,
     now: string,
     messageId?: string,
-    delegationId?: string,
   ): AgentJob {
     if (agent.status === 'stopped') throw new Error('Agent is stopped');
     if (agent.recoveryRequired) throw new Error('Previous execution outcome unknown; start a new session after checking its effects');
@@ -629,7 +620,6 @@ export class AgentManager {
     if (pending.length >= 16) throw new Error('Session queue limit reached (16 pending turns)');
     const job = this.newJob(state,agent.id, now, prompt, false);
     job.messageId = messageId;
-    job.delegationId = delegationId;
     // A reservation prevents two simultaneous turns, including before the
     // provider process starts. Older queued turns always take precedence.
     agent.activeJobId ??= pending[0]?.id ?? job.id;
@@ -652,7 +642,6 @@ export class AgentManager {
     body: string,
     wake: boolean,
     now: string,
-    delegationId?: string,
   ): { message: AgentMessage; wakeJob?: AgentJob; wakeError?: string } {
     const caller = this.caller(state);
     if (wake && caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
@@ -670,10 +659,11 @@ export class AgentManager {
     if (!wake) return { message: structuredClone(message) };
     try {
       const prompt = '[agentmux message ' + message.id + ' from ' +
-        (message.fromAgentId ?? 'external supervisor') + ']\n' + body +
-        '\nAcknowledge this message with agentmux message_ack when received.';
-      const job = this.queueTurn(state, target, prompt, now, message.id, delegationId);
+        (message.fromAgentId ?? 'external supervisor') + ']\n' + body;
+      const job = this.queueTurn(state, target, prompt, now, message.id);
+      // The turn carries the message, so it is not waiting in the inbox as well.
       message.wakeJobId = job.id;
+      message.readAt = now;
       return { message: structuredClone(message), wakeJob: job };
     } catch (error) {
       const wakeError = error instanceof Error ? error.message : String(error);
@@ -692,6 +682,13 @@ export class AgentManager {
     wake = false,
   ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
     const result: {message:AgentMessage;wakeJob?:AgentJob;wakeError?:string} = await this.store.transaction((state) => {
+      // "parent" is a worker's parent agent, or the host that started it.
+      if(toAgentId==='parent'){
+        const caller=this.caller(state);
+        if(!caller)throw new Error('"parent" is only defined for managed workers');
+        toAgentId=caller.parentAgentId??caller.supervisorSessionId??'';
+        if(!toAgentId)throw new Error('This worker has no parent to message');
+      }
       const host=findHost(state,toAgentId);
       if(host){
         const caller=this.caller(state);
@@ -775,178 +772,6 @@ export class AgentManager {
       });
       return messages;
     });
-  }
-
-  async delegate(
-    toAgentId: string,
-    task: string,
-    wake = true,
-  ): Promise<{
-    delegation: AgentDelegation;
-    message: AgentMessage;
-    wakeJob?: AgentJob;
-    wakeError?: string;
-  }> {
-    const result = await this.store.transaction((state) => {
-      const target = this.requireAgent(state, toAgentId);
-      this.assertCallerCanAccessAgent(state, target);
-      const caller = this.caller(state);
-      if (caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
-      const now = new Date().toISOString();
-      const delegation: AgentDelegation = {
-        id: this.id('d'), teamId: target.teamId ?? caller?.teamId,
-        fromAgentId: this.actor(state), toAgentId: target.id, task,
-        status: 'pending', createdAt: now, updatedAt: now,
-      };
-      state.delegations[delegation.id] = delegation;
-      appendEvent(state, {
-        type: 'delegation.created', createdAt: now, teamId: delegation.teamId,
-        agentId: target.id, actorAgentId: delegation.fromAgentId,
-        detail: { delegationId: delegation.id, wakeRequested: wake },
-      });
-      const delivery = this.storeMessage(
-        state, target, '[agentmux delegation ' + delegation.id + ']\n' + task,
-        wake, now, delegation.id,
-      );
-      delegation.messageId = delivery.message.id;
-      delegation.wakeJobId = delivery.wakeJob?.id;
-      return { delegation: structuredClone(delegation), ...delivery };
-    });
-    if (result.wakeJob) {
-      await this.notifyJob(result.wakeJob);
-      result.wakeJob = publicJob(result.wakeJob);
-    }
-    return result;
-  }
-
-  async delegations(options: DelegationListOptions = {}): Promise<AgentDelegation[]> {
-    const state = await this.store.load();
-    const caller = this.caller(state);
-    if (caller && options.teamId && options.teamId !== caller.teamId) {
-      throw new Error('Managed agents can only read delegations from their own team');
-    }
-    if (caller && options.agentId) {
-      const target = this.requireAgent(state, options.agentId);
-      this.assertCallerCanAccessAgent(state, target);
-    }
-    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
-    return Object.values(state.delegations)
-      .filter((delegation) => !options.teamId || delegation.teamId === options.teamId)
-      .filter(
-        (delegation) =>
-          !options.agentId ||
-          delegation.toAgentId === options.agentId ||
-          delegation.fromAgentId === options.agentId,
-      )
-      .filter((delegation) => !options.status || delegation.status === options.status)
-      .filter((delegation) => {
-        if (!caller) return true;
-        if (delegation.toAgentId === caller.id || delegation.fromAgentId === caller.id) {
-          return true;
-        }
-        return Boolean(caller.teamId && delegation.teamId === caller.teamId);
-      })
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit)
-      .map((delegation) => structuredClone(delegation));
-  }
-
-  async acceptDelegation(delegationId: string): Promise<AgentDelegation> {
-    return this.store.transaction((state) => {
-      const delegation = this.requireDelegation(state, delegationId);
-      const caller = this.caller(state);
-      if (caller && delegation.toAgentId !== caller.id) {
-        throw new Error('Managed agents can only accept delegations assigned to themselves');
-      }
-      if (delegation.status !== 'pending') {
-        throw new Error('Delegation is not pending: ' + delegation.status);
-      }
-      const now = new Date().toISOString();
-      delegation.status = 'active';
-      delegation.acceptedAt = now;
-      delegation.updatedAt = now;
-      appendEvent(state, {
-        type: 'delegation.accepted',
-        createdAt: now,
-        teamId: delegation.teamId,
-        agentId: delegation.toAgentId,
-        actorAgentId: caller?.id,
-        messageId: delegation.messageId,
-        detail: { delegationId: delegation.id, automatic: false },
-      });
-      return structuredClone(delegation);
-    });
-  }
-
-  async completeDelegation(
-    delegationId: string,
-    summary?: string,
-  ): Promise<AgentDelegation> {
-    return this.store.transaction((state) => {
-      const delegation = this.requireDelegation(state, delegationId);
-      const caller = this.caller(state);
-      if (caller && delegation.toAgentId !== caller.id) {
-        throw new Error('Managed agents can only complete delegations assigned to themselves');
-      }
-      if (delegation.status === 'completed' || delegation.status === 'canceled') {
-        throw new Error('Delegation is already terminal: ' + delegation.status);
-      }
-      const now = new Date().toISOString();
-      delegation.status = 'completed';
-      delegation.completedAt = now;
-      delegation.updatedAt = now;
-      delegation.summary = summary;
-      const queued = delegation.wakeJobId ? state.jobs[delegation.wakeJobId] : undefined;
-      if (queued?.status === 'queued') this.requestCancel(state, queued, now, 'Completed before queued wake');
-      appendEvent(state, {
-        type: 'delegation.completed',
-        createdAt: now,
-        teamId: delegation.teamId,
-        agentId: delegation.toAgentId,
-        actorAgentId: caller?.id,
-        detail: { delegationId: delegation.id },
-      });
-      return structuredClone(delegation);
-    });
-  }
-
-  async cancelDelegation(delegationId: string): Promise<AgentDelegation> {
-    const { delegation, jobId } = await this.store.transaction((state) => {
-      const delegation = this.requireDelegation(state, delegationId);
-      const caller = this.caller(state);
-      if (
-        caller &&
-        caller.id !== delegation.fromAgentId &&
-        caller.id !== delegation.toAgentId
-      ) {
-        throw new Error('Managed agents can only cancel their own delegations');
-      }
-      if (delegation.status === 'completed' || delegation.status === 'canceled') {
-        throw new Error('Delegation is already terminal: ' + delegation.status);
-      }
-
-      const now = new Date().toISOString();
-      const wakeJob = delegation.wakeJobId ? state.jobs[delegation.wakeJobId] : undefined;
-      const jobId = wakeJob && this.requestCancel(state, wakeJob, now, 'Canceled with delegation ' + delegation.id)
-        ? wakeJob.id : undefined;
-
-      delegation.status = 'canceled';
-      delegation.canceledAt = now;
-      delegation.updatedAt = now;
-      appendEvent(state, {
-        type: 'delegation.canceled',
-        createdAt: now,
-        teamId: delegation.teamId,
-        agentId: delegation.toAgentId,
-        actorAgentId: caller?.id,
-        jobId,
-        detail: { delegationId: delegation.id },
-      });
-      return { delegation: structuredClone(delegation), jobId };
-    });
-
-    if (jobId) await this.execution.cancel(jobId);
-    return delegation;
   }
 
   async workspaceStatus(agentId: string) {
@@ -1052,36 +877,6 @@ export class AgentManager {
     return this.selectEvents(state, options).map((event) => structuredClone(event));
   }
 
-  async waitEvents(
-    options: EventsOptions = {},
-    timeoutMs = 30_000,
-  ): Promise<{ events: AgentEvent[]; timedOut: boolean; latestSeq: number }> {
-    const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
-    const deadline = Date.now() + timeout;
-
-    while (true) {
-      const state = await this.store.load();
-      const events = this.selectEvents(state, options);
-      if (events.length > 0) {
-        return {
-          events: events.map((event) => structuredClone(event)),
-          timedOut: false,
-          latestSeq: state.nextEventSeq - 1,
-        };
-      }
-
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        return {
-          events: [],
-          timedOut: true,
-          latestSeq: state.nextEventSeq - 1,
-        };
-      }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
-    }
-  }
-
   async status(
     agentId: string,
   ): Promise<{ agent: AgentSession; latestJob?: AgentJob; blockedJob?: AgentJob }> {
@@ -1175,7 +970,7 @@ export class AgentManager {
           await Promise.resolve().then(()=>options.onProgress!(progress)).catch(()=>undefined);
           lastReport=now;lastKey=key;
         }
-        if(terminal)return {jobs,timedOut:false,progress};
+        if(terminal){await this.markReceiptsRead(ids);return {jobs,timedOut:false,progress};}
         // A worker blocked on its parent's decision must not leave the parent waiting blindly.
         // Only requests this caller must answer, and each one only once, so a caller that
         // chooses not to answer is not returned to in a tight loop.
@@ -1199,6 +994,19 @@ export class AgentManager {
         }
       });
     }
+  }
+
+  /** A caller that received a job's result through wait does not need the same result again from inbox. */
+  private async markReceiptsRead(jobIds:string[]):Promise<void>{
+    const me=this.callerAgentId??(this.mcpConnection?this.hostSessionId:undefined);
+    if(!me)return;
+    await this.store.transaction(state=>{
+      const now=new Date().toISOString();
+      for(const id of jobIds){
+        const receipt=state.messages['msg_done_'+id];
+        if(receipt&&receipt.toAgentId===me&&!receipt.readAt)receipt.readAt=now;
+      }
+    });
   }
 
   /** Whether this caller may answer a request: its own requests; for an external host also requests
@@ -1519,15 +1327,6 @@ export class AgentManager {
       gitRoot: agent.gitRoot,
       baseCommit: agent.worktreeBaseCommit,
     };
-  }
-
-  private requireDelegation(
-    state: AgentmuxState,
-    delegationId: string,
-  ): AgentDelegation {
-    const delegation = state.delegations[delegationId];
-    if (!delegation) throw new Error('Unknown delegation: ' + delegationId);
-    return delegation;
   }
 
   private id(prefix: string): string {

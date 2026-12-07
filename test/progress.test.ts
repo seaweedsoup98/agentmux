@@ -58,7 +58,7 @@ test('stdio waits return short snapshots and preserve native progress tokens', a
     },
     async spawn(input: { provider: string }) {
       assert.equal(input.provider, 'antigravity');
-      return { agent: { provider: input.provider } };
+      return { agent: { id: 'a_live', provider: input.provider }, job: { id: 'j_spawned', agentId: 'a_live', status: 'queued' } };
     },
   } as unknown as AgentManager;
   const server = serveStdio(() => buildServer(manager), { transport: new StdioServerTransport(stdin, stdout) });
@@ -86,9 +86,9 @@ test('stdio waits return short snapshots and preserve native progress tokens', a
     await response(4);
     send('tools/call', { name: 'spawn', arguments: { provider: 'agy', prompt: 'review' } }, 5);
     await response(5);
-    assert.deepEqual(waits, [5_000, 30_000, 0]);
+    assert.deepEqual(waits, [45_000, 45_000, 0, 45_000]);
     const progress = messages.filter(message => message.method === 'notifications/progress');
-    assert.equal(progress.length, 1);
+    assert.equal(progress.length, 1, 'only the call with a progress token gets progress notifications');
     assert.equal(progress[0].params?.progressToken, 0);
   } finally {
     await server.close();

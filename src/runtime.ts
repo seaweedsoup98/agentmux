@@ -298,15 +298,6 @@ export class JobRuntime {
             appendEvent(state, { type: 'message.woken', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: message.fromAgentId, jobId, messageId: message.id });
           }
         }
-        if (job.delegationId) {
-          const delegation = state.delegations[job.delegationId];
-          if (delegation?.status === 'pending') {
-            delegation.status = 'active';
-            delegation.acceptedAt = checkpoint.updatedAt;
-            delegation.updatedAt = checkpoint.updatedAt;
-            appendEvent(state, { type: 'delegation.accepted', createdAt: checkpoint.updatedAt, teamId: agent.teamId, agentId, actorAgentId: delegation.fromAgentId, jobId, messageId: job.messageId, detail: { delegationId: delegation.id, automatic: true } });
-          }
-        }
         agent.model = probe.model;
         agent.executionProfile = profileKey(agent.provider);
         job.executionProfile = agent.executionProfile;

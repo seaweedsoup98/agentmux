@@ -65,7 +65,7 @@ test('busy sessions serialize durable wake and follow-up turns in FIFO order', a
     assert.equal(new Set(result.jobs.map(j => j.nativeSessionId)).size, 1);
     assert.equal(await readFile(join(cwd, 'trace.txt'), 'utf8'), 'start:first\nend:first\nstart:second\nend:second\nstart:third\nend:third\n');
     const persisted = await store.load();
-    assert.equal(persisted.messages[wake.message.id].readAt, undefined);
+    assert.ok(persisted.messages[wake.message.id].readAt);
     assert.ok(persisted.messages[wake.message.id].wokenAt);
     assert.ok(result.jobs.every(j => persisted.jobs[j.id].request === undefined));
   });
