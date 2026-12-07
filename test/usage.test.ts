@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtemp,mkdir,rm,readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,delimiter,dirname } from 'node:path';
-import { parseCodexRateLimits,parseClaudeStatusline,parseAgyUsage,readCodexUsage,readAgyUsage,readCodexModels,parseCodexModels } from '../src/usage.js';
+import { parseCodexRateLimits,parseClaudeStatusline,parseAgyUsage,readCodexUsage,readAgyUsage,readCodexModels,parseCodexModels,normalizeUsage,usageStatus } from '../src/usage.js';
 import { discoverExecutable } from '../src/discovery.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -105,4 +105,25 @@ test('Codex catalog uses read-only model/list with bounded pagination and no mod
     assert.equal(result.models[0].isDefault,true);
     assert.equal(await readFile(log,'utf8'),'initialize\ninitialized\nmodel/list\nmodel/list\n');
   }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});
+
+test('the AGY report a 0.4.0 broker stored with no windows parses into four windows', () => {
+  // Captured from a live AGY /usage report (2026-12-07); the 1970 reset means "no reset scheduled".
+  const report='Gemini Models\tWeekly Limit Remaining\t59%\t2026-12-13T12:53:38Z\nGemini Models\tFive Hour Limit Remaining\t91%\t2026-12-07T15:04:48Z\n'+
+    'Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z';
+  const observedAt='2026-12-07T12:02:27.829Z';
+  const stored={provider:'antigravity' as const,source:'agy-report' as const,observedAt,windows:[],report};
+  assert.equal(usageStatus(stored),'unparsed');
+  const fixed=normalizeUsage(stored)!;
+  assert.equal(usageStatus(fixed),'windows');
+  assert.deepEqual(fixed.windows.map(w=>[w.pool,w.window,w.usedPercent,w.resetsAt??null]),[
+    ['gemini','weekly',41,'2026-12-13T12:53:38.000Z'],
+    ['gemini','five_hour',9,'2026-12-07T15:04:48.000Z'],
+    ['claude-gpt','weekly',0,null],
+    ['claude-gpt','five_hour',0,null],
+  ]);
+  const unreadable={...stored,report:'Quota: plenty'};
+  assert.equal(normalizeUsage(unreadable),unreadable,'a report that still does not parse is kept as is');
+  assert.equal(usageStatus(unreadable),'unparsed');
+  assert.equal(usageStatus(undefined),'none');
 });

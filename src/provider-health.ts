@@ -1,6 +1,7 @@
 import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
 import { discoverExecutable, profileKey } from './discovery.js';
 import { classifyFailure, makeFailure } from './compatibility.js';
+import { CLAUDE_USAGE_SETUP, normalizeUsage } from './usage.js';
 import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
 
 export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
@@ -11,6 +12,8 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   usageHint?: string;
   usageFreshness?: 'observed' | 'stale' | 'unknown';
   usageNote?: string;
+  /** What the user can do to get quota data, when none is observed. */
+  usageSetup?: string;
   defaultModel?: string;
 }
 const HEALTH_TTL = 30_000;
@@ -76,9 +79,10 @@ export class ProviderRegistry {
       const health = await this.inspect(provider, options);
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
-      const usage = state.providerUsage?.[usageKey(provider)];
+      const usage = normalizeUsage(state.providerUsage?.[usageKey(provider)]);
       const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
       return { ...health, profile, blocks, usage, usageFreshness, defaultModel:state.providerDefaults?.[provider],
+        ...(provider === 'claude' && !usage?.windows.length ? { usageSetup: CLAUDE_USAGE_SETUP } : {}),
         availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
         available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
         usageHint: provider === 'codex' ? 'Use providers(usage=true) for the native App Server rate limits.'

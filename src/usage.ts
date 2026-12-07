@@ -107,7 +107,7 @@ export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=home
 
 export interface CodexCatalogModel {
   id:string;displayName:string;isDefault?:boolean;
-  /** Reasoning efforts advertised by model/list (supportedReasoningEfforts), when present. */
+  /** Reasoning efforts advertised by model/list (supportedReasoningEfforts), when present; [] when the model has none. */
   reasoningEfforts?:string[];
   defaultReasoningEffort?:string;
 }
@@ -133,7 +133,7 @@ export function parseCodexModels(result:unknown):CodexCatalogModel[]{
     const efforts=reasoningEfforts(m.supportedReasoningEfforts);
     const defaultEffort=typeof m.defaultReasoningEffort==='string'&&EFFORT.test(m.defaultReasoningEffort)?m.defaultReasoningEffort:undefined;
     models.set(id,{id,displayName:safeLabel(m.displayName,id),...(m.isDefault===true?{isDefault:true}:{}),
-      ...(efforts.length?{reasoningEfforts:efforts}:{}),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
+      ...(efforts.length||(Array.isArray(m.supportedReasoningEfforts)&&!m.supportedReasoningEfforts.length)?{reasoningEfforts:efforts}:{}),...(defaultEffort?{defaultReasoningEffort:defaultEffort}:{})});
   }
   return [...models.values()];
 }
@@ -166,6 +166,23 @@ export function parseAgyUsage(report:string,observedAt=new Date().toISOString())
   }
   return windows.slice(0,16);
 }
+
+/** A stored AGY report whose windows were not parsed (an older broker wrote it) is parsed again,
+ * so the windows show without a new probe. */
+export function normalizeUsage(snapshot:UsageSnapshot|undefined):UsageSnapshot|undefined{
+  if(!snapshot||snapshot.source!=='agy-report'||snapshot.windows.length||!snapshot.report)return snapshot;
+  const windows=parseAgyUsage(snapshot.report,snapshot.observedAt);
+  return windows.length?{...snapshot,windows}:snapshot;
+}
+
+/** How a provider's quota can be read: windows, a report that could not be parsed, or nothing yet. */
+export function usageStatus(snapshot:UsageSnapshot|undefined):'windows'|'unparsed'|'none'{
+  if(snapshot?.windows.length)return 'windows';
+  return snapshot?.report?'unparsed':'none';
+}
+
+/** Claude has no quota RPC: it is seen only in worker stream events or a statusline feed the user wires up. */
+export const CLAUDE_USAGE_SETUP='Claude quota appears after a Claude worker turn reports rate limits. For continuous updates, pipe the native statusline JSON to `agentmux usage capture-claude` from your Claude Code statusline command (AgentMux does not change that setting).';
 
 /** /usage is a CLI-handled command, not an agent turn. Require the explicit
  * slash-command switch so a user setting cannot send /usage to the model. */

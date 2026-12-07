@@ -16,6 +16,15 @@ namespace AgentMux.Tray
 
         public static List<Choice> FromCatalog(object catalog, string slot) =>
             J.List(catalog, slot).Select(c => new Choice(J.Str(c, "value"), J.Str(c, "name"))).Where(c => c.Value != null).ToList();
+
+        /// <summary>The thought levels a model offers: its own list when the catalog knows it (an empty
+        /// list for a model without any), else every level the agent offers.</summary>
+        public static List<Choice> LevelsFor(object catalog, string model)
+        {
+            var all = FromCatalog(catalog, "thoughtLevels");
+            if (model == null || !(J.Get(catalog, "modelThoughtLevels", model) is System.Collections.IList own)) return all;
+            return own.OfType<string>().Select(v => all.FirstOrDefault(c => c.Value == v) ?? new Choice(v, v)).ToList();
+        }
     }
 
     internal static class Ui
@@ -60,6 +69,7 @@ namespace AgentMux.Tray
         private readonly Button _save = new Button { Text = "Register", AutoSize = true, Enabled = false };
         private int _probeVersion;
         private bool _loading;
+        private object _catalog;
 
         public RegisterDialog(TrayContext tray)
         {
@@ -99,7 +109,7 @@ namespace AgentMux.Tray
             }
             _kind.SelectedIndexChanged += (s, e) => { FillTransports(); _ = Probe(); };
             _transport.SelectedIndexChanged += (s, e) => { if (!_loading) _ = Probe(); };
-            _models.SelectedIndexChanged += (s, e) => UpdateSave();
+            _models.SelectedIndexChanged += (s, e) => { if (!_loading) FillLevels(_thought.SelectedItem is Choice c ? c.Value : null); UpdateSave(); };
             _thought.SelectedIndexChanged += (s, e) => UpdateSave();
             _probe.Click += async (s, e) => await Probe();
             _save.Click += async (s, e) => await Save();
@@ -128,8 +138,11 @@ namespace AgentMux.Tray
             var kind = Kind;
             if (kind == null) return;
             var version = ++_probeVersion;
+            _loading = true;
+            _catalog = null;
             _models.Items.Clear();
             _thought.Items.Clear();
+            _loading = false;
             _save.Enabled = false;
             _probe.Enabled = false;
             _status.ForeColor = SystemColors.GrayText;
@@ -146,13 +159,14 @@ namespace AgentMux.Tray
                 return;
             }
             var catalog = J.Obj(result.Json, "catalog");
+            _catalog = catalog;
+            _loading = true;
             foreach (var model in Choice.FromCatalog(catalog, "models")) _models.Items.Add(model);
             var levels = Choice.FromCatalog(catalog, "thoughtLevels");
-            if (levels.Count == 0) { _thought.Items.Add(new Choice(null, "(not offered by this agent)")); _thought.Enabled = false; }
-            else { _thought.Enabled = true; foreach (var level in levels) _thought.Items.Add(level); }
             var current = J.Str(catalog, "current", "model");
             for (var i = 0; i < _models.Items.Count; i++) if (((Choice)_models.Items[i]).Value == current) _models.SelectedIndex = i;
-            Ui.Select(_thought, J.Str(catalog, "current", "thoughtLevel"));
+            _loading = false;
+            FillLevels(J.Str(catalog, "current", "thoughtLevel"));
             var info = J.Obj(result.Json, "agentInfo");
             _status.ForeColor = SystemColors.GrayText;
             _status.Text = _models.Items.Count + " models from " + J.Str(result.Json, "source") +
@@ -160,6 +174,25 @@ namespace AgentMux.Tray
                 (J.Str(result.Json, "note") != null ? "\n" + J.Str(result.Json, "note") : "") +
                 "\nChoose the default model" + (levels.Count > 0 ? " and thought level" : "") + " for new sessions.";
             UpdateSave();
+        }
+
+        /// <summary>Show only the levels of the chosen model, keeping the previous pick when it is offered.</summary>
+        private void FillLevels(string keep)
+        {
+            var model = _models.SelectedItem is Choice m ? m.Value : null;
+            var levels = Choice.LevelsFor(_catalog, model);
+            _thought.Items.Clear();
+            if (levels.Count == 0)
+            {
+                var any = Choice.FromCatalog(_catalog, "thoughtLevels").Count > 0;
+                _thought.Items.Add(new Choice(null, any ? "(this model has no thought level)" : "(not offered by this agent)"));
+                _thought.SelectedIndex = 0;
+                _thought.Enabled = false;
+                return;
+            }
+            _thought.Enabled = true;
+            foreach (var level in levels) _thought.Items.Add(level);
+            Ui.Select(_thought, levels.Any(l => l.Value == keep) ? keep : null);
         }
 
         private void UpdateSave()

@@ -6,7 +6,8 @@ export interface CatalogChoice { value: string; name: string; description?: stri
 export interface AgentCatalog {
   models: CatalogChoice[];
   thoughtLevels: CatalogChoice[];
-  /** Thought levels each model supports, when the agent reports them per model (Codex). */
+  /** Thought levels each model supports ([] for a model without any), when known: Codex reports
+   * them per model and the ACP probe switches through the models to learn them (AGY). */
   modelThoughtLevels?: Record<string, string[]>;
   modes: CatalogChoice[];
   current: { model?: string; thoughtLevel?: string; mode?: string };
@@ -236,6 +237,18 @@ export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'mod
 }
 
 /** Resolve an informal reasoning level ("high", "extra", "max", "x-high") against the catalog. */
+/** The thought levels a model offers: its own list when the catalog knows it, else the union. */
+export function levelsForModel(catalog: Pick<AgentCatalog, 'thoughtLevels' | 'modelThoughtLevels'>, model: string | undefined): CatalogChoice[] {
+  const own = model ? catalog.modelThoughtLevels?.[model] : undefined;
+  if (!own) return catalog.thoughtLevels;
+  return own.map((value) => catalog.thoughtLevels.find((l) => l.value === value) ?? { value, name: value });
+}
+
+/** True when the catalog knows the levels of this model, so a level outside them is rejected. */
+export function knowsModelLevels(catalog: Pick<AgentCatalog, 'modelThoughtLevels'>, model: string | undefined): boolean {
+  return Boolean(model && catalog.modelThoughtLevels?.[model]);
+}
+
 export function resolveThoughtLevel(input: string, catalog: Pick<AgentCatalog, 'thoughtLevels'>): CatalogChoice | undefined {
   if (!catalog.thoughtLevels.length) return undefined;
   return matchLevel(compactLevel(input), catalog.thoughtLevels);

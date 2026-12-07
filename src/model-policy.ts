@@ -79,11 +79,18 @@ export function resolveSelection(
   } else {
     ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use (a default can be set in the tray).', catalog!.models);
   }
-  // Codex reports the levels of each model; the catalog list is their union.
+  // Codex and the ACP probe (AGY) report the levels of each model; the catalog list is their union.
   const own = catalog!.modelThoughtLevels?.[model!];
   if (input.effort) {
+    if (own && !own.length) {
+      throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort,
+        candidates: [], thoughtLevels: [],
+        message: model! + ' has no thought-level setting, so "' + input.effort + '" cannot be applied. Ask the user whether to continue without it, then retry without effort.' }]);
+    }
     if (levels.length) {
-      const level = resolveThoughtLevel(input.effort, catalog!);
+      // Match against the model's own levels first, so "extra" finds its xhigh even when the union also has max.
+      const level = (own ? resolveThoughtLevel(input.effort, { thoughtLevels: own.map((value) => catalog!.thoughtLevels.find((l) => l.value === value) ?? { value, name: value }) }) : undefined)
+        ?? resolveThoughtLevel(input.effort, catalog!);
       if (!level) {
         const offered = own ?? levels;
         throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort,
@@ -108,7 +115,9 @@ export function resolveSelection(
     if (thought === named) {
       throw new NeedsInputError([{ status: 'needs_input', reason: 'thought_level_unknown', agent: kind, requested: input.effort ?? thought,
         candidates: [], thoughtLevels: own,
-        message: model! + ' does not support thought level "' + thought + '" (' + own.join(', ') + '). Ask the user, then retry.' }]);
+        message: own.length
+          ? model! + ' does not support thought level "' + thought + '" (' + own.join(', ') + '). Ask the user, then retry.'
+          : model! + ' has no thought-level setting, so "' + thought + '" cannot be applied. Ask the user whether to continue without it, then retry without effort.' }]);
     }
     // A level from a role or a default is left to the model's own default.
     thought = undefined;

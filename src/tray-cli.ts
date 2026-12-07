@@ -116,6 +116,7 @@ function providerView(p: RuntimeProviderHealth) {
       })),
       report: p.usage?.report ?? null,
       note: p.usageNote ?? null,
+      setup: p.usageSetup ?? null,
     },
   };
 }

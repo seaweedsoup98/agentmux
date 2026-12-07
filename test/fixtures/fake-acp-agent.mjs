@@ -9,6 +9,7 @@
 //   FAKE_ACP_LOG           file receiving one JSON line per message read from stdin
 //   FAKE_ACP_IGNORE_CANCEL 1 = session/cancel is ignored (the prompt never ends)
 //   FAKE_ACP_FAIL_CONFIG   comma-separated config IDs (or "set_mode"/"set_model") that fail
+//   FAKE_ACP_HANG_CONFIG   comma-separated config IDs whose set_config_option is never answered
 //   FAKE_ACP_STARTUP       "crash" = exit before answering initialize; "noise" = print non-JSON to stdout
 //   FAKE_ACP_CRASH_ON      comma-separated request methods that make the agent exit with code 4
 //   FAKE_ACP_STDERR        text written to stderr at startup
@@ -48,6 +49,7 @@ const stateDir = opt('state', '');
 const logFile = opt('log', '');
 const ignoreCancel = opt('ignore_cancel', '') === '1';
 const failConfig = new Set(opt('fail_config', '').split(',').filter(Boolean));
+const hangConfig = new Set(opt('hang_config', '').split(',').filter(Boolean));
 const startup = opt('startup', '');
 const crashOn = new Set(opt('crash_on', '').split(',').filter(Boolean));
 const levelless = new Set(opt('levelless', '').split(',').filter(Boolean));
@@ -158,6 +160,7 @@ const handlers = {
     const session = lookup(params?.sessionId);
     if (!session) throw rpcError(-32002, 'Unknown session');
     if (failConfig.has(params.configId)) throw rpcError(-32603, 'Refusing to change ' + params.configId);
+    if (hangConfig.has(params.configId)) return new Promise(() => {});
     const option = session.config.configOptions?.find((o) => o.id === params.configId);
     if (!option) throw rpcError(-32602, 'Unknown config option ' + params.configId);
     if (!visibleOptions(session).includes(option)) {
