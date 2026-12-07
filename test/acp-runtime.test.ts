@@ -150,6 +150,12 @@ test("ACP worker: a remembered approval answers the same worker's later requests
     const second = await manager.wait([again.id], 15000);
     assert.equal(second.permissions, undefined, 'the parent is not asked again');
     assert.match(second.jobs[0].response ?? '', /^decision=(ok|always)$/);
+    const escalation = await manager.send(agent.id, 'PERMISSION BYPASS please');
+    let escalated;
+    for (let i = 0; i < 40 && !escalated; i++) escalated = (await manager.wait([escalation.id], 1000)).permissions;
+    assert.ok(escalated?.length, 'a sandbox escalation is asked again');
+    await manager.permissionRespond(escalated![0].id, 'no');
+    assert.equal((await finish(manager, escalation.id)).jobs[0].response, 'decision=no');
 
     const other = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
     let otherAsked;

@@ -57,7 +57,7 @@ async function handle(msg) {
       if (text.includes('PERMISSION')) {
         const result = await ask('session/request_permission', {
           sessionId: s.id,
-          toolCall: { toolCallId: 't2', title: 'Edit README.md', kind: 'edit', locations: [{ path: 'README.md' }] },
+          toolCall: { toolCallId: 't2', title: 'Edit README.md', kind: 'edit', locations: [{ path: 'README.md' }], ...(text.includes('BYPASS') ? { rawInput: { BypassSandbox: true } } : {}) },
           options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }, { optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }],
         });
         const decision = result?.outcome?.outcome === 'selected' ? result.outcome.optionId : 'cancelled';

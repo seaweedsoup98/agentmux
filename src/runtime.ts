@@ -543,7 +543,9 @@ export class JobRuntime {
       }).catch(() => undefined);
       return policy.decision;
     }
-    const remembered = (await this.store.load().catch(() => undefined))?.agents[agent.id]?.approvedKinds;
+    // A sandbox escalation (Codex outside its sandbox, AGY BypassSandbox) always asks again.
+    const escalates = Boolean(request.requires) || /"BypassSandbox"\s*:\s*true/.test(JSON.stringify(request.toolCall.rawInput ?? null));
+    const remembered = escalates ? undefined : (await this.store.load().catch(() => undefined))?.agents[agent.id]?.approvedKinds;
     if (remembered?.includes(request.toolCall.kind ?? 'tool')) {
       const decision = allowOnceDecision(request);
       await this.store.transaction(state => {
