@@ -276,6 +276,9 @@ function printDoctor(
     if (provider.error && provider.state !== 'missing') {
       process.stdout.write('  note: ' + provider.error + '\n');
     }
+    for (const warning of provider.warnings ?? []) {
+      process.stdout.write('  warning: ' + warning + '\n');
+    }
   }
 
   process.stdout.write('\nMCP hosts\n');
@@ -288,6 +291,11 @@ function printDoctor(
           ? 'plugin'
           : 'not configured';
     process.stdout.write(pad(label(host.host), 16) + status + '\n');
+    const target = host.agentmuxServer;
+    if (target?.status === 'other_version' || target?.status === 'missing_entry') {
+      process.stdout.write('  warning: launches ' + (target.status === 'missing_entry' ? 'a missing file ' : 'AgentMux ' + target.version + ' at ') +
+        (target.entry ?? target.command) + '; run agentmux setup from this version and restart the host\n');
+    }
   }
 }
 
@@ -311,6 +319,7 @@ function printHelp(): void {
       '  agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]',
       '  agentmux agents enable|disable|remove|refresh <kind>',
       '  agentmux agents role-default <role> --thought <level> | --clear',
+      '  agentmux agents worker-mcp claude|codex agentmux|user  MCP servers workers load (default: only AgentMux)',
       '  agentmux tray-snapshot --json [--usage]      Tray status document (agents, health, usage, sessions)',
       '  agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray',
       '  agentmux tray uninstall | start',

@@ -4,6 +4,7 @@ import {
 } from './agent-catalog.js';
 import { DEFAULT_TRANSPORT, loadRegistry, registryPath, updateRegistry, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { StateStore } from './state.js';
+import { loadSettings, settingsPath, updateSettings } from './worker-mcp.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
 /** `agentmux agents ...`: the registry API used by the tray. `--json` output is a stable contract:
@@ -174,9 +175,11 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
   if (sub === 'list') {
     const registry = await loadRegistry(path);
     const agents = registeredAgents(registry);
+    const settings = await loadSettings(settingsPath(path));
     return emit(out, {
       ok: true, registryPath: path, registryExists: Boolean(registry),
       agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
+      workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux', codex: settings.workerMcp?.codex ?? 'agentmux' },
     }, agents.length ? agents.map(describe).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
   }
 
@@ -304,6 +307,25 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       'Refreshed ' + describe(agent) + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default is no longer in the catalog; run agentmux agents set-default.'));
   }
 
+  if (sub === 'worker-mcp') {
+    const kind = parseKind(args[0]);
+    const mode = args[1]?.trim().toLowerCase();
+    if ((kind !== 'claude' && kind !== 'codex') || (mode !== 'agentmux' && mode !== 'user')) {
+      throw new CliError('invalid_arguments', 'Use agentmux agents worker-mcp claude|codex agentmux|user');
+    }
+    // A preference, not a registration: it must not create agents.json, which would switch
+    // every provider to registered-only model resolution.
+    const workerMcp = await updateSettings(settingsPath(path), (settings) => {
+      const map = settings.workerMcp ??= {};
+      if (mode === 'user') map[kind] = 'user';
+      else delete map[kind];
+      if (!Object.keys(map).length) delete settings.workerMcp;
+      return { [kind]: mode };
+    });
+    return emit(out, { ok: true, action: 'worker-mcp-set', workerMcp },
+      (kind === 'claude' ? 'Claude' : 'Codex') + (mode === 'user' ? ' workers load your own MCP servers as well as AgentMux' : ' workers load only the AgentMux MCP server'));
+  }
+
   if (sub === 'role-default') {
     const role = args[0];
     if (!role || !ROLE.test(role)) throw new CliError('invalid_arguments', 'Use agentmux agents role-default <role> --thought <level> | --clear');
@@ -325,7 +347,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       clear ? 'Cleared role default for ' + role : 'Role ' + role + ' uses thought level ' + level);
   }
 
-  throw new CliError('invalid_arguments', 'Unknown agents subcommand: ' + sub + '. Use list, probe, register, set-default, enable, disable, remove, refresh or role-default.');
+  throw new CliError('invalid_arguments', 'Unknown agents subcommand: ' + sub + '. Use list, probe, register, set-default, enable, disable, remove, refresh, worker-mcp or role-default.');
 }
 
 function parseKind(value: string | undefined): ProviderName {

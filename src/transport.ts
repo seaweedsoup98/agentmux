@@ -24,6 +24,9 @@ export interface PermissionRequest {
 }
 export type PermissionDecision = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 
+/** An MCP server handed to an ACP agent for its sessions (ACP McpServerStdio). */
+export interface AcpMcpServer { name: string; command: string; args: string[]; env: { name: string; value: string }[] }
+
 export interface AcpTurnRequest {
   agentId: string;
   jobId: string;
@@ -36,6 +39,11 @@ export interface AcpTurnRequest {
   model?: string;
   thoughtLevel?: string;
   timeoutMs: number;
+  /** MCP servers for new, resumed or loaded ACP sessions; for the Codex app-server, see isolateMcp. */
+  mcpServers?: AcpMcpServer[];
+  /** Codex app-server only: start the thread with only the AgentMux server (`mcpServers[0]`),
+   * turning off the user's MCP servers, plugins and apps for this worker. */
+  isolateMcp?: boolean;
   onUpdate?: (update: NormalizedUpdate) => void;
   onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
   /** Called once the native session ID is known, before the prompt is sent. */

@@ -286,13 +286,73 @@ test('every provider sends multiline Unicode prompts through stdin rather than a
 });
 
 
-test('Claude read-only retains plan mode and a read-only built-in tool allowlist',()=>{
+test('Claude read-only denies everything but read tools and AgentMux, without plan mode',()=>{
+  const provider=getProvider('claude');
+  const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const,mcpConfig:'/s/claude-worker-mcp.json'};
+  for(const spec of [provider.start(request),provider.resume(request,'native')]){
+    assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'dontAsk');
+    assert.equal(spec.args[spec.args.indexOf('--allowedTools')+1],'Read,Glob,Grep,mcp__agentmux');
+    assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
+    assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
+    assert.ok(spec.args.includes('--strict-mcp-config'));
+  }
+});
+
+test('Claude read-only keeps plan mode when the worker loads the user MCP servers',()=>{
+  // dontAsk would honour the user's allow rules for write-capable tools of their own servers.
   const provider=getProvider('claude');
   const request={prompt:'review',cwd:process.cwd(),access:'read-only' as const};
   for(const spec of [provider.start(request),provider.resume(request,'native')]){
     assert.equal(spec.args[spec.args.indexOf('--permission-mode')+1],'plan');
-    assert.equal(spec.args[spec.args.indexOf('--tools')+1],'Read,Glob,Grep');
-    assert.ok(!spec.args.includes('--dangerously-skip-permissions'));
-    assert.ok(!spec.args.includes('--strict-mcp-config'));
+    assert.ok(!spec.args.includes('dontAsk'));
+    assert.ok(!spec.args.includes('--allowedTools'));
   }
+});
+
+test('Claude parser reads context fill from the last call, not the run totals', () => {
+  const adapter = getProvider('claude');
+  const output = [
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 10, output_tokens: 1 }, content: [] } }),
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 3, cache_read_input_tokens: 900, cache_creation_input_tokens: 90, output_tokens: 7 }, content: [] } }),
+    JSON.stringify({
+      type: 'result', subtype: 'success', is_error: false, session_id: 's', result: 'ok',
+      usage: { input_tokens: 13, output_tokens: 8 },
+      modelUsage: { 'claude-small': { contextWindow: 200000 }, 'claude-big': { contextWindow: 1000000 } },
+      total_cost_usd: 0.02,
+    }),
+  ].join('\n');
+  assert.deepEqual(adapter.parse(output).usage, { used: 1000, size: 1000000, cost: { amount: 0.02, currency: 'USD' } });
+  // Without a context window there is nothing to report.
+  const bare = JSON.stringify({ type: 'result', subtype: 'success', session_id: 's', result: 'ok', usage: { input_tokens: 5 } });
+  assert.equal(adapter.parse(bare).usage, undefined);
+});
+
+test('Claude runs with an MCP config replace the user servers only when one is given', () => {
+  const adapter = getProvider('claude');
+  const strict = adapter.start({ ...request, mcpConfig: '/state/claude-worker-mcp.json' }).args;
+  const at = strict.indexOf('--mcp-config');
+  assert.ok(strict.includes('--strict-mcp-config'));
+  assert.equal(strict[at + 1], '/state/claude-worker-mcp.json');
+  assert.ok(adapter.resume({ ...request, mcpConfig: '/x.json' }, 's').args.includes('--strict-mcp-config'));
+  const plain = adapter.start(request).args;
+  assert.ok(!plain.includes('--strict-mcp-config') && !plain.includes('--mcp-config'));
+});
+
+test('Claude parser keeps the cost of a run without context data and skips subagent messages', () => {
+  const adapter = getProvider('claude');
+  const failed = JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 's', total_cost_usd: 0.08, modelUsage: {} });
+  assert.deepEqual(adapter.parse(failed).usage, { cost: { amount: 0.08, currency: 'USD' } });
+  const output = [
+    JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-big', usage: { input_tokens: 500 }, content: [] } }),
+    JSON.stringify({ type: 'assistant', parent_tool_use_id: 'task-1', message: { model: 'claude-small', usage: { input_tokens: 40 }, content: [] } }),
+    JSON.stringify({ type: 'result', subtype: 'success', session_id: 's', result: 'ok',
+      modelUsage: { 'claude-big': { contextWindow: 1000000 }, 'claude-small': { contextWindow: 200000 } } }),
+  ].join('\n');
+  assert.deepEqual(adapter.parse(output).usage, { used: 500, size: 1000000 });
+});
+
+test('Claude workspace-write pre-approves AgentMux tools only', () => {
+  const args = getProvider('claude').start({ ...request, access: 'workspace-write' }).args;
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__agentmux');
 });

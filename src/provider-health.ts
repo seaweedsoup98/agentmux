@@ -20,7 +20,7 @@ export const usageKey = (provider: ProviderName) => key(provider, profileKey(pro
 
 /** One instance per execution owner. No polling, no credentials or inference. */
 export class ProviderRegistry {
-  private readonly cache = new Map<ProviderName, { executable?: string; profile: string; expires: number; details: boolean; health: ProviderHealth }>();
+  private readonly cache = new Map<ProviderName, { executable?: string; staleOverride?: string; profile: string; expires: number; details: boolean; health: ProviderHealth }>();
   private readonly pending = new Map<ProviderName, Promise<ProviderHealth>>();
 
   invalidate(provider: ProviderName) { this.cache.delete(provider); }
@@ -34,7 +34,7 @@ export class ProviderRegistry {
     const resolved = await discoverExecutable(provider);
     const profile = profileKey(provider);
     const hit = this.cache.get(provider);
-    if (!options.refresh && hit && hit.executable === resolved.executable &&
+    if (!options.refresh && hit && hit.executable === resolved.executable && hit.staleOverride === resolved.staleOverride?.path &&
         hit.profile === profile && hit.expires > Date.now() && (!options.details || hit.details)) return hit.health;
     const pending = this.pending.get(provider);
     if (pending) {
@@ -45,7 +45,7 @@ export class ProviderRegistry {
     this.pending.set(provider, probe);
     try {
       const health = await probe;
-      this.cache.set(provider, { executable: resolved.executable, profile, details: options.details === true,
+      this.cache.set(provider, { executable: resolved.executable, staleOverride: resolved.staleOverride?.path, profile, details: options.details === true,
         expires: Date.now() + (health.installation === 'installed' ? HEALTH_TTL : MISSING_TTL), health });
       return health;
     } finally {

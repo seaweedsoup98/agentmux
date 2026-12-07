@@ -7,6 +7,7 @@ import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observ
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { acpWorkerMcpServers, claudeWorkerMcpConfig, workerMcpMode, type WorkerMcpConfig } from './worker-mcp.js';
 import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
@@ -24,6 +25,7 @@ import type {
   JobCheckpoint,
   ProviderFailure,
   ProviderName,
+  ProviderOutput,
   ExecutionOwner,
   ExecutionRequest,
   RunRequest,
@@ -260,8 +262,13 @@ export class JobRuntime {
       const selected = prepared;
       const provider = getProvider(selected.provider);
       checkpoint = { ...checkpoint, ...(selected.nativeSessionId ? {nativeSessionId:selected.nativeSessionId} : {}) };
+      // Only the headless CLI takes the MCP config; native transports start their own servers.
+      const workerMcp: WorkerMcpConfig = selected.provider === 'claude' && (!selected.transport || selected.transport === 'cli')
+        ? await claudeWorkerMcpConfig(this.store.path) : {};
+      const mcpConfig = workerMcp.path;
       const runRequest: RunRequest = {
         prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        ...(mcpConfig ? { mcpConfig } : {}),
       };
       const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
       command.command = probe.executable!;
@@ -283,6 +290,7 @@ export class JobRuntime {
         checkpoint = { ...checkpoint, launchAttempted:true, updatedAt:new Date().toISOString() };
         job.checkpoint = checkpoint;
         job.activity={label:'launching native provider',at:checkpoint.updatedAt};
+        if (workerMcp.warning) job.warnings = [...(job.warnings ?? []), workerMcp.warning].slice(-8);
         if (job.messageId) {
           const message = state.messages[job.messageId];
           if (message) {
@@ -380,6 +388,7 @@ export class JobRuntime {
           job.nativeSessionId = checkpoint.nativeSessionId;
           agent.nativeSessionId = checkpoint.nativeSessionId;
         }
+        if (parsed.usage && !sessionMismatch) job.contextUsage = sessionUsage(state,job,parsed.usage) ?? job.contextUsage;
         if (failure && !canceled) {
           finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
           rememberFailure(state,agent.provider,agent.model,failure);
@@ -439,13 +448,34 @@ export class JobRuntime {
     const env = agentEnvironment(selected);
     env.AGENTMUX_STATE_PATH = this.store.path;
     const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
+    // ACP agents get this build's AgentMux server for the session. AGY already starts the one its
+    // own mcp_config.json registers (agentmux setup keeps it current), and a second server of
+    // the same name would collide.
+    // Codex app-server workers load only AgentMux unless the user chose their own servers.
+    const runWarnings: string[] = [];
+    let mcpServers: Awaited<ReturnType<typeof acpWorkerMcpServers>> | undefined;
+    let isolateMcp = false;
+    if (kind === 'acp' && selected.provider !== 'antigravity') mcpServers = await acpWorkerMcpServers(env);
+    else if (kind === 'app-server') {
+      const mode = await workerMcpMode(this.store.path, 'codex').catch((error) => {
+        runWarnings.push('Could not read AgentMux settings (' + (error instanceof Error ? error.message : String(error)) + '); this Codex worker loads your own MCP servers.');
+        return 'user' as const;
+      });
+      if (mode === 'agentmux') {
+        mcpServers = await acpWorkerMcpServers(env);
+        isolateMcp = true;
+      }
+    }
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
-      launchKey: JSON.stringify([command, args, selected.cwd, selected.access]),
+      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it.
+      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
+      ...(mcpServers?.length ? { mcpServers } : {}),
+      ...(isolateMcp ? { isolateMcp } : {}),
       onUpdate: (update) => flusher.push(update),
       onSession: async (sessionId) => {
         // A resume that lands in a different conversation is never prompted or persisted.
@@ -485,7 +515,8 @@ export class JobRuntime {
       const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
       job.response = failure ? checkpoint.partialResponse : result.response ?? checkpoint.partialResponse;
       job.stderr = !ok && result.stderr.trim() ? redactDiagnostic(result.stderr, 8192) : undefined;
-      if (result.configWarnings.length) job.warnings = result.configWarnings.slice(0, 8);
+      const warnings = [...runWarnings, ...result.configWarnings];
+      if (warnings.length) job.warnings = warnings.slice(0, 8);
       job.pendingPermissionId = undefined;
       if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
       if (failure && !canceled) {
@@ -748,8 +779,35 @@ class NativeUpdateFlusher {
   }
 }
 
+/** A CLI run reports only its own cost; add it to the session's running total, so the job carries
+ * the session's cumulative cost as ACP agents report it. The total comes from the session's last
+ * finished job that recorded usage (turns of one agent run one at a time). A run that reports
+ * no context fill keeps the last known fill. */
+function sessionUsage(state: AgentmuxState, job: AgentJob, usage: NonNullable<ProviderOutput['usage']>): AgentJob['contextUsage'] {
+  let previous: AgentJob | undefined;
+  if (job.nativeSessionId) {
+    for (const other of Object.values(state.jobs)) {
+      if (other.id === job.id || other.agentId !== job.agentId || other.nativeSessionId !== job.nativeSessionId) continue;
+      if (!other.contextUsage || !other.finishedAt) continue;
+      if (!previous || other.finishedAt > previous.finishedAt! ||
+        (other.finishedAt === previous.finishedAt && other.createdAt > previous.createdAt)) previous = other;
+    }
+  }
+  const used = usage.used ?? previous?.contextUsage?.used;
+  const size = usage.size ?? previous?.contextUsage?.size;
+  if (used === undefined || size === undefined) return undefined;
+  const earlier = previous?.contextUsage?.cost;
+  const cost = usage.cost
+    ? { amount: (earlier?.currency === usage.cost.currency ? earlier.amount : 0) + usage.cost.amount, currency: usage.cost.currency }
+    : earlier;
+  return { used, size, ...(cost ? { cost } : {}), at: new Date().toISOString() };
+}
+
 function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // The broker's credentials are its own; a worker's AgentMux server reads the token file.
+  delete env.AGENTMUX_BROKER_TOKEN;
+  delete env.AGENTMUX_BROKER_ENDPOINT;
   delete env.AGENTMUX_AGENT_ID;
   delete env.AGENTMUX_TEAM_ID;
   delete env.AGENTMUX_PARENT_AGENT_ID;

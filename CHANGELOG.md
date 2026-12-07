@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+## 0.4.0
+
+- Claude Code CLI jobs record context-window usage and cost, like ACP and Codex jobs, so the tray shows usage for Claude sessions. The fill is taken from the last model call of the run; the cost is the session total.
+- Claude Code workers load only the AgentMux MCP server instead of every MCP server in the user's Claude settings. With a large personal MCP setup this cut a one-word worker turn from about 176k to 16k tokens of context. `agentmux agents worker-mcp claude user` keeps the user's servers.
+- The worker MCP preference lives in `~/.agentmux/settings.json`, so setting it no longer creates `agents.json` (which switches model resolution to registered agents only). A settings or config failure is reported as a job warning instead of being silent.
+- Read-only Claude workers that load only AgentMux run in `dontAsk` mode with Read, Glob, Grep and AgentMux tools instead of plan mode, which blocked MCP tools (with `worker-mcp claude user` they stay in plan mode, since dontAsk would honour the user's allow rules for their own servers' tools); they can call `whoami`, `message_send` and `spawn`. Workspace-write Claude workers pre-allow AgentMux tools.
+- ACP workers other than AGY receive the AgentMux MCP server, with their worker identity (never the broker token), in `session/new`, `resume` and `load`.
+- Claude session cost is accumulated across turns, and usage from subagent calls no longer replaces the main conversation's context fill.
+- Broker protocol 6. A host that finds an idle broker of another protocol stops it and starts its own; a busy one is left running and named in the error. The tray and `doctor` only report the mismatch.
+- `agentmux doctor` and the tray warn when a host is registered to launch another AgentMux version or a missing entry file.
+- `agentmux setup` updates an existing Claude Code user `agentmux` entry in place (with a backup), keeping its env, instead of refusing.
+- Tray polls no longer keep an idle broker alive.
+- Codex workers on the app-server transport load only the AgentMux MCP server: the thread starts with the user's MCP servers (by name, from `config/read`), plugins and ChatGPT apps turned off and `mcp_servers.agentmux` pointed at the running AgentMux. `config.toml` is not changed. A one-word turn went from about 20k to 14k tokens of context. `agentmux agents worker-mcp codex user` keeps the user's servers; a Codex that rejects the overrides runs with the user's configuration and a job warning.
+- A stale `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH` or `AGENTMUX_AGY_PATH` (a deleted file) falls back to the CLI on PATH, with a warning in `doctor` and the tray; it no longer counts toward the execution profile, so removing it keeps sessions resumable.
+- The Windows tray shows snapshot warnings (old broker, hosts that launch another AgentMux version, stale path overrides) in its menu and dashboard, with the attention icon.
+- Workers no longer inherit the broker's token and endpoint environment variables.
+
 ## 0.3.0
 
 ### Native transports

@@ -247,10 +247,10 @@ export class AcpSessionPool implements TurnTransport {
     if (request.nativeSessionId) {
       try {
         if (caps.sessionCapabilities?.resume) {
-          result = await entry.conn.request('session/resume', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, timeout);
+          result = await entry.conn.request('session/resume', { sessionId: request.nativeSessionId, cwd, mcpServers: request.mcpServers ?? [] }, timeout);
         } else if (caps.loadSession) {
           active.loading = true; // History replay is not part of this turn's output.
-          try { result = await entry.conn.request('session/load', { sessionId: request.nativeSessionId, cwd, mcpServers: [] }, timeout); }
+          try { result = await entry.conn.request('session/load', { sessionId: request.nativeSessionId, cwd, mcpServers: request.mcpServers ?? [] }, timeout); }
           finally { active.loading = false; }
         } else {
           throw new TaggedError('Agent cannot resume or load sessions; the native conversation cannot continue', 'session');
@@ -263,7 +263,7 @@ export class AcpSessionPool implements TurnTransport {
       }
       entry.sessionId = request.nativeSessionId;
     } else {
-      result = await entry.conn.request('session/new', { cwd, mcpServers: [] }, timeout);
+      result = await entry.conn.request('session/new', { cwd, mcpServers: request.mcpServers ?? [] }, timeout);
       if (!result || typeof result.sessionId !== 'string') throw new TaggedError('session/new returned no session ID', 'protocol');
       entry.sessionId = result.sessionId;
     }

@@ -4,6 +4,7 @@ import type {
   AcpTurnRequest, AcpTurnResult, NormalizedUpdate, PermissionDecision, PermissionOption, PermissionRequest, TurnTransport,
 } from '../transport.js';
 import type { AccessMode } from '../types.js';
+import { codexWorkerConfig } from '../worker-mcp.js';
 
 /** Codex workers over the official Codex app-server protocol (`codex app-server`, stdio,
  * newline-delimited JSON-RPC). Mirrors AcpSessionPool: one long-lived app-server process per
@@ -11,7 +12,7 @@ import type { AccessMode } from '../types.js';
  * is the app-server thread ID, resumed with thread/resume on a fresh process.
  *
  * Protocol (verified against codex-cli 0.155.1 `codex app-server generate-ts`):
- *   client -> server: initialize, initialized (notification), model/list, thread/start,
+ *   client -> server: initialize, initialized (notification), model/list, config/read, thread/start,
  *                     thread/resume, turn/start, turn/interrupt
  *   server -> client: turn/started, turn/completed, item/started, item/completed,
  *                     item/agentMessage/delta, item/reasoning/summaryPartAdded, turn/plan/updated,
@@ -181,7 +182,7 @@ export class CodexAppServerPool implements TurnTransport {
     const notSent = () => new AcpError(active.timedOut ? 'Turn timed out before the prompt was sent' : 'Canceled before the prompt was sent');
 
     try {
-      await this.ensureThread(entry, request);
+      await this.ensureThread(entry, request, warnings);
       active.threadId = entry.threadId;
       if (active.canceled || active.timedOut) throw notSent();
       await request.onSession?.(entry.threadId!, entry.catalog);
@@ -286,7 +287,7 @@ export class CodexAppServerPool implements TurnTransport {
     return entry;
   }
 
-  private async ensureThread(entry: Entry, request: AcpTurnRequest): Promise<void> {
+  private async ensureThread(entry: Entry, request: AcpTurnRequest, warnings: string[]): Promise<void> {
     if (entry.threadId && request.nativeSessionId === entry.threadId) return;
     if (request.model) this.checkModel(entry, request.model);
     const common = {
@@ -296,17 +297,33 @@ export class CodexAppServerPool implements TurnTransport {
       approvalsReviewer: 'user',
       ...(request.model ? { model: request.model } : {}),
     };
+    const config = request.isolateMcp ? await this.workerConfig(entry, request, warnings) : undefined;
+    // Worker isolation is a context saving, not a reason to fail the turn: a Codex that rejects
+    // the overrides runs the thread with the user's own configuration.
+    const open = async (method: string, params: Record<string, unknown>) => {
+      if (!config) return entry.conn.request(method, params, THREAD_TIMEOUT);
+      try {
+        return await entry.conn.request(method, { ...params, config }, THREAD_TIMEOUT);
+      } catch (error) {
+        // Only a JSON-RPC error about the configuration: after a timeout Codex may still open
+        // the thread, and a session error (thread not found) is not the overrides' fault.
+        if (!entry.conn.alive || !(error instanceof AcpError) || error.code === undefined
+            || !/config|mcp_servers|feature|plugin|transport/i.test(error.message)) throw error;
+        warnings.push('Codex rejected the worker MCP overrides (' + message(error) + '); this Codex worker loads your own MCP servers.');
+        return entry.conn.request(method, params, THREAD_TIMEOUT);
+      }
+    };
     let result: any;
     if (request.nativeSessionId) {
       try {
-        result = await entry.conn.request('thread/resume', { threadId: request.nativeSessionId, ...common, excludeTurns: true }, THREAD_TIMEOUT);
+        result = await open('thread/resume', { threadId: request.nativeSessionId, ...common, excludeTurns: true });
       } catch (error) {
         if (!entry.conn.alive) throw new TaggedError(message(error), 'exited');
         throw new TaggedError('Could not resume Codex thread ' + request.nativeSessionId + ': ' + message(error), 'session');
       }
       entry.threadId = typeof result?.thread?.id === 'string' ? result.thread.id : request.nativeSessionId;
     } else {
-      result = await entry.conn.request('thread/start', common, THREAD_TIMEOUT);
+      result = await open('thread/start', common);
       if (typeof result?.thread?.id !== 'string') throw new TaggedError('thread/start returned no thread ID', 'protocol');
       entry.threadId = result.thread.id;
     }
@@ -315,6 +332,18 @@ export class CodexAppServerPool implements TurnTransport {
     else if (entry.catalog.current.model) {
       const effort = entry.models.get(entry.catalog.current.model)?.defaultEffort;
       if (effort) entry.catalog.current.thoughtLevel = effort;
+    }
+  }
+
+  /** Overrides for a worker that loads only AgentMux, from the user's effective config. */
+  private async workerConfig(entry: Entry, request: AcpTurnRequest, warnings: string[]): Promise<Record<string, unknown> | undefined> {
+    try {
+      const read = await entry.conn.request('config/read', { cwd: request.launch.cwd }, THREAD_TIMEOUT);
+      return codexWorkerConfig(read?.config, request.mcpServers?.[0]);
+    } catch (error) {
+      if (!entry.conn.alive) throw new TaggedError(message(error), 'exited');
+      warnings.push('Could not read the Codex configuration (' + message(error) + '); this Codex worker loads your own MCP servers.');
+      return undefined;
     }
   }
 

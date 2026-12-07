@@ -253,6 +253,8 @@ export interface RunRequest {
   model?: string;
   effort?: string;
   access: AccessMode;
+  /** Claude Code: MCP config file that replaces the user's MCP servers for this run. */
+  mcpConfig?: string;
 }
 
 export interface ExecutionOwner {
@@ -364,6 +366,9 @@ export interface ProviderOutput {
   response?: string;
   error?: string;
   success: boolean;
+  /** Context-window fill after the last model call of this run, and this run's own cost.
+   * Either part may be missing, for example a run that failed before its first model call. */
+  usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } };
 }
 
 export interface ProviderAdapter {

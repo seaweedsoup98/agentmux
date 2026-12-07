@@ -167,18 +167,61 @@ const codex: ProviderAdapter = {
   },
 };
 
-function claudePermissionArgs(access: AccessMode): string[] {
-  if (access === 'read-only') return ['--permission-mode', 'plan', '--tools', 'Read,Glob,Grep'];
-  if (access === 'full') return ['--dangerously-skip-permissions'];
-  return ['--permission-mode', 'acceptEdits'];
+function claudeMcpArgs(request: RunRequest): string[] {
+  return request.mcpConfig ? ['--strict-mcp-config', '--mcp-config', request.mcpConfig] : [];
 }
 
-function claudeTerminal(stdout: string): Record<string, unknown> | undefined {
-  const values = parseJsonLines(stdout);
+/** Headless Claude cannot ask anyone, so tools must be pre-approved. AgentMux's own tools are
+ * approved by server name: the AgentMux server enforces the worker's access ceiling itself.
+ * Read-only workers have only Read, Glob and Grep built in, and dontAsk denies everything else
+ * (plan mode used to block AgentMux's tools too, so a read-only worker could not report back). */
+function claudePermissionArgs(access: AccessMode, strictMcp: boolean): string[] {
+  // dontAsk honours the user's own allow rules, which may cover write-capable MCP tools of their
+  // servers; only with the AgentMux-only config is that safe. Otherwise keep plan mode.
+  if (access === 'read-only' && !strictMcp) return ['--permission-mode', 'plan'];
+  if (access === 'read-only') return ['--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep,mcp__agentmux'];
+  if (access === 'full') return ['--dangerously-skip-permissions'];
+  return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__agentmux'];
+}
+
+function claudeTerminal(values: Record<string, unknown>[]): Record<string, unknown> | undefined {
   return lastMatching(values, (value) => value.type === 'result') ??
     lastMatching(values, (value) => value.type === undefined &&
       (typeof value.result === 'string' || value.is_error === true) &&
       (typeof value.session_id === 'string' || value.is_error === true));
+}
+
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function usageField(usage: ProviderOutput['usage']): Pick<ProviderOutput, 'usage'> {
+  return usage ? { usage } : {};
+}
+
+const CONTEXT_TOKEN_FIELDS = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
+
+/** Context fill after the last model call, the model's context window, and the run's cost.
+ * `usage` and `modelUsage` on the result add up every call of the run, so the fill comes from
+ * the last iteration (or the last assistant message), not from the totals. */
+function claudeUsage(values: Record<string, unknown>[], terminal: Record<string, unknown>): ProviderOutput['usage'] {
+  const totals = objectValue(terminal.usage);
+  const iterations = Array.isArray(totals?.iterations) ? totals.iterations : [];
+  // Messages of Claude's own subagents (Task tool) carry parent_tool_use_id and another model's window.
+  const assistant = objectValue(lastMatching(values, (value) => value.type === 'assistant' && !value.parent_tool_use_id &&
+    Boolean(objectValue(objectValue(value.message)?.usage)))?.message);
+  const last = objectValue(iterations.at(-1)) ?? objectValue(assistant?.usage) ?? totals;
+  const used = last ? CONTEXT_TOKEN_FIELDS.reduce((sum, key) => sum + (typeof last[key] === 'number' ? last[key] as number : 0), 0) : 0;
+
+  const models = objectValue(terminal.modelUsage) ?? {};
+  const model = typeof assistant?.model === 'string' ? assistant.model : undefined;
+  const windows = Object.values(models).map((entry) => objectValue(entry)?.contextWindow).filter((size): size is number => typeof size === 'number' && size > 0);
+  const named = model ? objectValue(models[model])?.contextWindow : undefined;
+  const size = typeof named === 'number' && named > 0 ? named : windows.length ? Math.max(...windows) : undefined;
+  const cost = typeof terminal.total_cost_usd === 'number' && Number.isFinite(terminal.total_cost_usd) && terminal.total_cost_usd > 0
+    ? { amount: terminal.total_cost_usd, currency: 'USD' } : undefined;
+  const fill = used > 0 && size !== undefined ? { used, size } : {};
+  return fill.used !== undefined || cost ? { ...fill, ...(cost ? { cost } : {}) } : undefined;
 }
 
 const claude: ProviderAdapter = {
@@ -189,7 +232,8 @@ const claude: ProviderAdapter = {
       '--output-format',
       'stream-json',
       '--verbose',
-      ...claudePermissionArgs(request.access),
+      ...claudeMcpArgs(request),
+      ...claudePermissionArgs(request.access, Boolean(request.mcpConfig)),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
@@ -203,14 +247,16 @@ const claude: ProviderAdapter = {
       '--verbose',
       '--resume',
       nativeSessionId,
-      ...claudePermissionArgs(request.access),
+      ...claudeMcpArgs(request),
+      ...claudePermissionArgs(request.access, Boolean(request.mcpConfig)),
     ];
     if (request.model) args.push('--model', request.model);
     if (request.effort) args.push('--effort', request.effort);
     return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
   parse(stdout): ProviderOutput {
-    const value = claudeTerminal(stdout);
+    const values = parseJsonLines(stdout);
+    const value = claudeTerminal(values);
     if (!value) {
       return { success: false, error: 'Claude Code returned no JSON result' };
     }
@@ -227,6 +273,7 @@ const claude: ProviderAdapter = {
           Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
         : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
       success: terminalSuccess,
+      ...usageField(claudeUsage(values, value)),
     };
   },
   parseProgressLine(line): ProviderProgress[] {

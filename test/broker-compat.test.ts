@@ -24,7 +24,7 @@ test('health probes use broker environment; idle stop is refused for pending wor
   await writeFakeCommand(bin,'codex',[
     '#!/usr/bin/env node',
     "const id='thread-'+process.env.AGENTMUX_AGENT_ID;",
-    "setTimeout(()=>{console.log(JSON.stringify({type:'thread.started',thread_id:id}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}}));console.log(JSON.stringify({type:'turn.completed'}));},1000);"
+    "setTimeout(()=>{console.log(JSON.stringify({type:'thread.started',thread_id:id}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'+(process.env.AGENTMUX_BROKER_TOKEN||process.env.AGENTMUX_BROKER_ENDPOINT?' broker credentials leaked':'')}}));console.log(JSON.stringify({type:'turn.completed'}));},1000);"
   ].join('\n'));
   await writeFakeCommand(nextBin,'claude',[
     '#!/usr/bin/env node',
@@ -37,7 +37,9 @@ test('health probes use broker environment; idle stop is refused for pending wor
     const manager=await AgentManager.create(store,undefined,execution);
     const job=await manager.spawn({provider:'codex',cwd,prompt:'first',access:'read-only'});
     await assert.rejects(stopIdleBroker(statePath),/pending work/);
-    assert.equal((await manager.wait([job.job.id],20000)).jobs[0].status,'succeeded');
+    const done=(await manager.wait([job.job.id],20000)).jobs[0];
+    assert.equal(done.status,'succeeded');
+    assert.equal(done.response,'ok','workers never inherit the broker token or endpoint');
     process.env.PATH=nextBin+delimiter+dirname(process.execPath);
     const brokerHealth=await manager.providers({refresh:true});
     assert.equal(brokerHealth.find(p=>p.provider==='codex')?.installed,true);

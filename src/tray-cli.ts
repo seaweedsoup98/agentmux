@@ -8,6 +8,7 @@ import { CliError, EXIT_OK, agentView, kindsView, registeredAgents, type CliOutp
 import { KIND_LABELS } from './agent-catalog.js';
 import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
 import { existingBroker } from './broker-client.js';
+import { hostAgentmuxTarget } from './host-targets.js';
 import { runCommand } from './command.js';
 import { redactDiagnostic } from './compatibility.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
@@ -142,6 +143,7 @@ function providerView(p: RuntimeProviderHealth) {
     authMethod: p.authMethod ?? null, version: p.version ?? null, available: p.available, availability: p.availability ?? 'unknown',
     loginRequired, loginHint: p.loginHint ?? null, installHint: p.installHint ?? null,
     error: p.error ? redactDiagnostic(p.error, 300) : null,
+    warnings: (p.warnings ?? []).map((w) => redactDiagnostic(w, 500)),
     blocks: p.blocks.map((b) => ({ code: b.failure.code, model: b.model ?? null, until: b.until, message: redactDiagnostic(b.failure.message, 200) })),
     usage: {
       freshness: p.usageFreshness ?? 'unknown',
@@ -168,7 +170,7 @@ async function providerHealth(store: StateStore, usage: boolean, notes: string[]
     }
   } catch (error) {
     broker = 'unavailable';
-    notes.push('Broker: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 200));
+    notes.push('Broker: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 600));
   }
   const local = new JobRuntime(store, { mode: 'local', persistent: false, pid: process.pid, instanceId: 'tray-snapshot' });
   return { providers: await local.providers(options), broker };
@@ -184,6 +186,13 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
   }
   const state = await store.load();
   const { providers: health, broker } = await providerHealth(store, options.usage === true, notes);
+  for (const host of PROVIDERS) {
+    const target = await hostAgentmuxTarget(host, homedir()).catch(() => undefined);
+    if (target?.status === 'other_version' || target?.status === 'missing_entry') {
+      notes.push(KIND_LABELS[host] + ' launches ' + (target.status === 'missing_entry' ? 'a missing AgentMux file' : 'AgentMux ' + target.version) +
+        ' (' + (target.entry ?? target.command) + '). Run agentmux setup from this version and restart it.');
+    }
+  }
   const now = Date.now();
   const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p)).map(providerView);
   const sessions = sessionsView(state, now);
@@ -200,7 +209,8 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
       ...agentView(agent),
       health: provider ? {
         installed: provider.installed, state: provider.state, auth: provider.auth, available: provider.available,
-        availability: provider.availability, version: provider.version, loginRequired: provider.loginRequired, blocks: provider.blocks,
+        availability: provider.availability, version: provider.version, loginRequired: provider.loginRequired,
+        warnings: provider.warnings, blocks: provider.blocks,
       } : null,
       usage: {
         quota: provider?.usage ?? null,

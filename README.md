@@ -110,6 +110,8 @@ Version numbers must match. If no model is named, the default chosen at registra
 
 One agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. Tool calls, plans, context-window usage and cost are recorded on the job (`status`, `wait`, `team_status`) and in the event stream.
 
+Claude Code and Codex (app-server transport) workers start with only the AgentMux MCP server, not every MCP server in your settings. A large personal MCP setup can add well over 100k tokens of tool definitions to every worker turn. Claude workers use `--strict-mcp-config`; Codex workers start their thread with your MCP servers, plugins and ChatGPT apps turned off and AgentMux pointed at the running version (your `config.toml` is not changed; other settings such as the service tier are kept). If your workers need your own servers, run `agentmux agents worker-mcp claude user` or `agentmux agents worker-mcp codex user`; `... agentmux` restores the default. Codex registered with another transport keeps your servers. The setting is stored in `~/.agentmux/settings.json`, separate from the agent registry. Other ACP workers (not AGY, whose own config already registers AgentMux) receive the AgentMux server in their session, so they can call `whoami`, `message_send` and `spawn` too.
+
 ### Parent-approved permissions
 
 When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` returns early with `permissions`, a `permission_request` message is delivered, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
@@ -523,6 +525,8 @@ This keeps parallel writers reproducible while leaving integration authority wit
 - Prompts travel over UTF-8 stdin, not command-line arguments; the broker uses one shared scheduler and persistent JSON state.
 - `queued` is persisted but not started, `running` is claimed, and `unknown` means execution may have had side effects before the broker disappeared. Never blindly replay unknown work.
 - A `wait` timeout does not cancel the job. Use `kill` to request termination and cancel queued turns, then verify completion before workspace cleanup.
+- A provider path override (`AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`) that points to a missing file falls back to the CLI on PATH; `doctor` and the tray warn about the stale variable.
+- Upgrading (0.2.x or 0.3.0 to 0.4): a 0.4 host that finds an idle broker of another protocol stops it and starts its own. A broker with pending work is left running and reported; let it finish, then retry. `agentmux doctor` and the tray warn when a host still launches another AgentMux version (an old checkout or a missing file); run `agentmux setup` from the version you want and restart the host. Setup updates an existing Claude Code user entry in place, keeping its env.
 - Upgrade from 0.1.x: close old hosts and let their broker exit before starting 0.2.0. The new runtime refuses incompatible broker protocols.
 
 ## Access modes
@@ -531,8 +535,8 @@ This keeps parallel writers reproducible while leaving integration authority wit
 
 | agentmux | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
-| `read-only` | `read-only` sandbox | `plan` permission mode | `plan` + sandbox + read-only tool profile |
-| `workspace-write` | `workspace-write` sandbox | `acceptEdits` | `accept-edits` + terminal sandbox |
+| `read-only` | `read-only` sandbox | `dontAsk` with only Read, Glob, Grep and AgentMux tools (`plan` when workers load your own MCP servers) | `plan` + sandbox + read-only tool profile |
+| `workspace-write` | `workspace-write` sandbox | `acceptEdits`, AgentMux tools pre-allowed | `accept-edits` + terminal sandbox |
 | `full` | `danger-full-access` | skip permission prompts | `accept-edits` + skip permission prompts |
 
 For Antigravity, `read-only` uses the bundled `agentmux-readonly` custom agent. Its native tool allowlist includes only repository-reading tools (`view_file`, `list_dir`, `find_by_name`, and `grep_search`) and excludes `run_command` and native file-writing tools. MCP inheritance permits AgentMux delegation; explicitly allow AgentMux tools and deny unrelated write-capable MCP tools through the provider's permission policy. This avoids headless permission prompts for shell-based reads while preserving a native read-only review surface. Provider permission enforcement must be checked separately.

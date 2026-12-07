@@ -72,7 +72,7 @@ export async function updateRegistry<T>(path: string, mutate: (registry: AgentRe
     const temporary = path + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp';
     await writeFile(temporary, JSON.stringify(registry, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
     try {
-      await replace(temporary, path);
+      await replaceFile(temporary, path);
     } catch (error) {
       await rm(temporary, { force: true });
       throw error;
@@ -83,7 +83,8 @@ export async function updateRegistry<T>(path: string, mutate: (registry: AgentRe
   }
 }
 
-async function replace(from: string, to: string): Promise<void> {
+/** rename() that retries the transient Windows sharing errors of a file another process has open. */
+export async function replaceFile(from: string, to: string): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try { await rename(from, to); return; } catch (error: any) {
       if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 20) throw error;

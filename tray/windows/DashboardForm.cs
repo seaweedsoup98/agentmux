@@ -112,6 +112,7 @@ namespace AgentMux.Tray
 
             var usageRows = new List<string[]>();
             var notes = new StringBuilder();
+            foreach (var warning in TrayContext.Warnings(snap)) notes.AppendLine("Warning: " + warning);
             var sources = agents.Count > 0
                 ? agents.Select(a => (label: J.Str(a, "label"), quota: J.Obj(a, "usage", "quota"), agent: a))
                 : J.List(snap, "providers").Where(p => J.Bool(p, "installed")).Select(p => (label: J.Str(p, "label"), quota: J.Obj(p, "usage"), agent: (Dictionary<string, object>)null));

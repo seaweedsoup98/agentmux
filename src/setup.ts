@@ -239,7 +239,10 @@ export async function configureHost(
       };
     }
 
-    await upsertCliMcp(
+    // An existing user-scope entry (for example one left by an older AgentMux) is updated in
+    // place; `claude mcp add` refuses to replace it.
+    const updated = await updateClaudeUserEntry(homeDir, runtime, Boolean(options.claudeChannel));
+    if (!updated) await upsertCliMcp(
       native,
       [
         'mcp',
@@ -406,6 +409,26 @@ async function replaceFile(source: string, destination: string): Promise<void> {
       );
     }
   }
+}
+
+/** Points Claude Code's user-scope `agentmux` MCP entry at this AgentMux, keeping its other
+ * fields (env, type). Returns false when there is no such entry. The file is replaced only if
+ * Claude did not change it meanwhile, with a backup next to it. */
+export async function updateClaudeUserEntry(homeDir: string, runtime: { command: string; args: string[] }, channel: boolean): Promise<boolean> {
+  const path = join(process.env.CLAUDE_CONFIG_DIR ?? homeDir, '.claude.json');
+  let before: string;
+  try { before = await readFile(path, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  const value = JSON.parse(before.replace(/^﻿/, '')) as { mcpServers?: Record<string, Record<string, unknown>> };
+  const entry = value.mcpServers?.agentmux;
+  if (!entry || typeof entry !== 'object') return false;
+  const env = { ...(entry.env && typeof entry.env === 'object' ? entry.env as Record<string, string> : {}) };
+  if (channel) env.AGENTMUX_CLAUDE_CHANNEL = '1';
+  value.mcpServers!.agentmux = { ...entry, type: entry.type ?? 'stdio', command: runtime.command, args: runtime.args, ...(Object.keys(env).length ? { env } : {}) };
+  await updatePersonalFile(path, JSON.stringify(value, null, 2) + (before.endsWith('\n') ? '\n' : ''), { before });
+  return true;
 }
 
 async function upsertCliMcp(
