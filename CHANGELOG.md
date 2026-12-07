@@ -8,6 +8,8 @@
 - The tray's Register and Settings dialogs list only the chosen model's levels and switch the list when the model changes; a model without levels shows "(this model has no thought level)".
 - At spawn, the same per-model check applies to AGY: a named level the model lacks is asked back, and a level from a role or the default is dropped.
 - `spawn` and `spawn_many` report the `effort` the worker started with next to its `model`, so a default that applied is visible.
+- Registering a model other than the one the probe session ran no longer stores the probe session's level as its default.
+- After an upgrade, a catalog written by an older AgentMux is probed again once (no prompt), on the first spawn of that agent or when the tray refreshes, so per-model checks work without a manual `agents refresh`. A stored default level the model does not offer (such as an Orchestrator model with `xhigh`) is cleared, and the tray and `agents list` say what changed until the defaults are set again.
 
 ### Usage and status
 - An AGY quota report stored with no windows (written by an older broker) is parsed again when read, so its weekly and five-hour windows show without a new probe. A report that still cannot be parsed is shown as "usage unparsed" with the report.

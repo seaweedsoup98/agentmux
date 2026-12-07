@@ -24,6 +24,12 @@ export interface RegisteredAgent {
   defaults: { model?: string; thoughtLevel?: string };
   catalog?: AgentCatalog;
   agentInfo?: { name?: string; version?: string };
+  /** Catalog format the stored catalog was probed with (agent-upkeep CATALOG_VERSION); absent = 1. */
+  catalogVersion?: number;
+  /** When an upgrade probe last failed, so other processes do not retry it at once. */
+  catalogProbeFailedAt?: string;
+  /** A change AgentMux made to this agent's defaults on its own, shown until the user sets them. */
+  notice?: { at: string; message: string };
   registeredAt: string;
   updatedAt: string;
 }

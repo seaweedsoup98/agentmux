@@ -1,5 +1,5 @@
 import { loadRegistry, registryPath, updateRegistry, type AgentRegistry } from './agents.js';
-import { probeAgentCatalog } from './agent-catalog.js';
+import { ensureCurrentCatalogs, refreshAgentCatalog } from './agent-upkeep.js';
 import { NeedsInputError, resolveSelection, type NeedsInput } from './model-policy.js';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
@@ -100,19 +100,7 @@ type SpawnManyResult =
 const CATALOG_REFRESH_MS = 10 * 60_000;
 
 async function refreshCatalog(path: string, kind: ProviderName): Promise<AgentRegistry | undefined> {
-  const entry = (await loadRegistry(path))?.agents[kind];
-  if (!entry) return undefined;
-  const probe = await probeAgentCatalog(kind, {
-    transport: entry.transport, timeoutMs: 30_000,
-    ...(entry.command ? { command: entry.command } : {}), ...(entry.args ? { args: entry.args } : {}),
-  });
-  await updateRegistry(path, (registry) => {
-    const live = registry.agents[kind];
-    if (!live) return;
-    live.catalog = probe.catalog;
-    if (probe.agentInfo) live.agentInfo = probe.agentInfo;
-    live.updatedAt = new Date().toISOString();
-  });
+  if (!(await refreshAgentCatalog(path, kind, 30_000))) return undefined;
   return loadRegistry(path);
 }
 
@@ -288,6 +276,8 @@ export class AgentManager {
   /** Registered agents resolve models against their catalog (asking back when needed); without a registry v0.2 behaviour applies. */
   private async selection(options: SpawnOptions): Promise<{ model?: string; effort?: string; transport?: AgentSession['transport'] }> {
     const path = registryPath(this.store.path);
+    // A catalog written by an older AgentMux lacks per-model data: probe it once (no prompt) first.
+    await ensureCurrentCatalogs(path, [options.provider]).catch(() => undefined);
     const registry = await loadRegistry(path);
     if (!registry) return { model: options.model, effort: options.effort };
     const pick = (from: AgentRegistry) => {
