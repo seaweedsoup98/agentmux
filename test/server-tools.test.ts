@@ -50,6 +50,9 @@ test('the tool list stays small', async () => {
 
 test('spawn returns at once with the way the result will reach the host', async () => {
   const waits: number[] = [];
+  // Queueing needs a codex executable; the test must not depend on one being installed.
+  const codexPath = process.env.AGENTMUX_CODEX_PATH;
+  process.env.AGENTMUX_CODEX_PATH = process.execPath;
   const client = await connect({
     async spawn() { return { agent: { id: 'a_1', provider: 'codex', model: 'gpt-x' }, job: { ...done, status: 'queued', response: undefined } } as never; },
     async wait(_ids: string[], timeoutMs: number) { waits.push(timeoutMs); return { jobs: [done], progress: [], timedOut: false }; },
@@ -69,7 +72,10 @@ test('spawn returns at once with the way the result will reach the host', async 
     assert.equal(queued.continuation, 'queue');
     assert.equal(queued.wait_command, undefined);
     assert.equal(waits.length, 0, 'no host blocks in spawn');
-  } finally { await client.close(); }
+  } finally {
+    await client.close();
+    if (codexPath === undefined) delete process.env.AGENTMUX_CODEX_PATH; else process.env.AGENTMUX_CODEX_PATH = codexPath;
+  }
 });
 
 test('a host that cannot be woken still gets the result in the spawn call', async () => {
