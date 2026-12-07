@@ -143,9 +143,32 @@ export async function readCodexModels(executable:string,timeoutMs=8000,cwd=homed
   return {models,note:r.note??(!models.length?'Native catalog unavailable':undefined)};
 }
 
+export function parseAgyUsage(report:string,observedAt=new Date().toISOString()):UsageWindow[]{
+  const windows:UsageWindow[]=[];
+  for(const raw of report.split(/\r?\n/)){
+    const cols=raw.split('\t').map(s=>s.trim());
+    if(cols.length<3||!cols[0]||!cols[1])continue;
+    const pct=/^(\d+(?:\.\d+)?)%$/.exec(cols[2]);
+    if(!pct)continue;
+    const remaining=Number(pct[1]);
+    if(!Number.isFinite(remaining)||remaining<0||remaining>100)continue;
+    const pool=/gemini/i.test(cols[0])?'gemini'
+      :/claude/i.test(cols[0])&&/gpt/i.test(cols[0])?'claude-gpt'
+      :cols[0].toLowerCase().replace(/\bmodels?\b/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')||'antigravity';
+    const w=/five\s*hour|5\s*h/i.test(cols[1])?{window:'five_hour',durationMinutes:300}
+      :/weekly|7\s*d|seven\s*day/i.test(cols[1])?{window:'weekly',durationMinutes:10080}
+      :/monthly|30\s*d/i.test(cols[1])?{window:'monthly',durationMinutes:43200}
+      :/daily|24\s*h|1\s*d/i.test(cols[1])?{window:'daily',durationMinutes:1440}
+      :{window:cols[1].toLowerCase().replace(/\b(limit|remaining)\b/g,'').replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')||'unknown'};
+    const resetMs=cols[3]?Date.parse(cols[3]):NaN;
+    const resetsAt=Number.isFinite(resetMs)&&resetMs>0?new Date(resetMs).toISOString():undefined;
+    windows.push({pool,window:w.window,...(w.durationMinutes?{durationMinutes:w.durationMinutes}:{}),usedPercent:Math.round((100-remaining)*100)/100,...(resetsAt?{resetsAt}:{}),observedAt});
+  }
+  return windows.slice(0,16);
+}
+
 /** /usage is a CLI-handled command, not an agent turn. Require the explicit
- * slash-command switch so a user setting cannot send /usage to the model.
- * The text report has no stable JSON schema, so do not infer quota fractions. */
+ * slash-command switch so a user setting cannot send /usage to the model. */
 export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir()):Promise<UsageProbe>{
   const help=await runCommand(executable,['--help'],{cwd,timeoutMs:3000,maxOutput:64*1024});
   if(help.exitCode!==0||!(/--disable-slash-commands\b/.test(help.stdout+'\n'+help.stderr))){
@@ -156,8 +179,9 @@ export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir(
     return {note:'AGY did not return a recognized native quota report; use native /usage'};
   }
   // Do not store email addresses or known credential patterns in the report.
+  const observedAt=new Date().toISOString();
   const report=redactDiagnostic(r.stdout,8192).replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,'[account]');
-  return {snapshot:{provider:'antigravity',source:'agy-report',observedAt:new Date().toISOString(),windows:[],report}};
+  return {snapshot:{provider:'antigravity',source:'agy-report',observedAt,windows:parseAgyUsage(report,observedAt),report}};
 }
 
 /** Optional official statusline feed; callers supply only the native JSON. */

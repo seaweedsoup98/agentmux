@@ -139,7 +139,7 @@ Spawn results report `continuation: "push"` when this is active, and `"wait"` ot
 agentmux tray install            # add --autostart to start with Windows
 ```
 
-The tray registers and unregisters agents (choosing their default model and thought level), changes defaults later, and shows per-agent usage, running sessions and pending permissions. It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through `agentmux agents ... --json` and `agentmux tray-snapshot --json`. It never dispatches work or approves permissions.
+The tray is a right-click menu, with no separate window: status and running count, warnings (click one to copy it), remaining quota per provider ("Codex — 5h 72% left · 7d 90% left · resets 18:20"), running sessions, an Agents submenu to register, enable or disable agents and change their defaults, Refresh quota, Start with Windows and Quit. Quota is checked at start, every 5 minutes and when the menu opens (at most every 2 minutes). Claude Code quota appears after a Claude worker has run, because Claude reports it only during a turn. It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through `agentmux agents ... --json` and `agentmux tray-snapshot --json`. It never dispatches work or approves permissions.
 
 ## How it works
 

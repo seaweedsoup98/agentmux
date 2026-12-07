@@ -138,7 +138,7 @@ claude --dangerously-load-development-channels server:agentmux
 agentmux tray install            # Windows 시작 시 실행하려면 --autostart
 ```
 
-Tray에서 agent를 등록·해제하고(기본 모델과 thought level 선택), 나중에 기본값을 바꾸고, agent별 사용량과 실행 중인 session, 대기 중인 권한 요청을 볼 수 있습니다. Windows에 기본 포함된 .NET Framework 4.8 기반의 작은 WinForms 앱이며, `agentmux agents ... --json`과 `agentmux tray-snapshot --json`으로 AgentMux와 통신합니다. 작업을 맡기거나 권한을 승인하지는 않습니다.
+Tray는 별도 창 없이 우클릭 메뉴만 있습니다. 상태와 실행 중인 작업 수, 경고(클릭하면 복사), provider별 남은 quota("Codex — 5h 72% left · 7d 90% left · resets 18:20"), 실행 중인 session, agent 등록·활성화·기본값 변경을 위한 Agents 하위 메뉴, Refresh quota, Start with Windows, Quit이 있습니다. Quota는 시작할 때, 5분마다, 그리고 메뉴를 열 때(최대 2분에 한 번) 확인합니다. Claude Code는 turn 중에만 quota를 알려 주므로 Claude worker가 한 번 실행된 뒤에 표시됩니다. Windows에 기본 포함된 .NET Framework 4.8 기반의 작은 WinForms 앱이며, `agentmux agents ... --json`과 `agentmux tray-snapshot --json`으로 AgentMux와 통신합니다. 작업을 맡기거나 권한을 승인하지는 않습니다.
 
 ## 동작 구조
 

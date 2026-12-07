@@ -77,7 +77,7 @@ export class ProviderRegistry {
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
       const usage = state.providerUsage?.[usageKey(provider)];
-      const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>120_000?'stale':'observed') : 'unknown';
+      const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
       return { ...health, profile, blocks, usage, usageFreshness, defaultModel:state.providerDefaults?.[provider],
         availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
         available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
