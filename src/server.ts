@@ -5,18 +5,21 @@ import { AgentManager } from './manager.js';
 import { progressLine, type JobProgress } from './progress.js';
 import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession, type PendingPermission } from './types.js';
 import { NeedsInputError } from './model-policy.js';
-import { CHANNEL_CAPABILITY, HostPush } from './host-push.js';
+import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation } from './host-push.js';
 
-/** How long spawn, spawn_many and send wait for the result before returning a running job.
+/** How long the wait tool (and spawn for a host that cannot be woken) blocks before returning a running job.
  * Below the 60-second tool timeout of common MCP clients (Codex). */
 export const INLINE_WAIT_MS = 45_000;
 
 const INSTRUCTIONS =
   'When the user names Codex, Claude Code, AGY or Antigravity as a subagent, reviewer or worker, use AgentMux spawn, not a native subagent or shell command. ' +
-  'spawn waits up to 45 seconds and returns the result; if the job is still running, call wait with its job id until it finishes. Use spawn_many for parallel workers and send for follow-ups to the same worker. ' +
+  'spawn, spawn_many and send return at once with job ids; the result comes to you, so do not poll. The reply\'s continuation says how: ' +
+  '"background": run wait_command as a background shell command (Claude Code: Bash with run_in_background; AGY: run_command that goes async), then keep working or end your turn; you are woken with the results when it exits. ' +
+  '"queue": the result arrives as a new message in this conversation when the job ends; keep working or end your turn. ' +
+  '"push": the result arrives as a channel event; tell the user what was dispatched and end your turn (if none arrives, call inbox). ' +
+  '"wait": call wait with the job ids until they finish. ' +
   'Use read-only access for reviews and analysis. Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
-  'Report the worker\'s actual outcome, not only the job status. If a reply lists permissions, decide with permission_respond (never beyond your own access). ' +
-  'If spawn returns continuation "push", tell the user what was dispatched and end your turn; the result arrives later as a channel event (if none arrives, call wait with the job id). Workers message their parent with message_send to "parent".';
+  'Report the worker\'s actual outcome, not only the job status. If a result lists permissions, decide with permission_respond (never beyond your own access). Workers message their parent with message_send to "parent".';
 
 function clean<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== '')) as Partial<T>;
@@ -37,7 +40,7 @@ export function brief(job: AgentJob, progress?: JobProgress) {
   });
 }
 
-function permission(p: PendingPermission) {
+export function permissionBrief(p: PendingPermission) {
   return clean({ id: p.id, job: p.jobId, agent: p.agentId, kind: p.toolCall.kind, tool: p.toolCall.title, paths: p.toolCall.paths,
     input: p.toolCall.input, options: p.options.map(o => clean({ id: o.optionId, kind: o.kind, name: o.name !== o.optionId ? o.name : undefined })), expires: p.expiresAt });
 }
@@ -55,7 +58,6 @@ function failure(error: unknown) {
 }
 
 const spawnProvider = z.enum([...PROVIDERS, 'agy']).transform(provider => provider === 'agy' ? 'antigravity' : provider);
-const waitMs = z.number().int().min(0).max(INLINE_WAIT_MS).optional();
 const spawnItem = {
   provider: spawnProvider,
   prompt: z.string().min(1),
@@ -80,7 +82,17 @@ export function buildServer(manager: AgentManager): McpServer {
   const previousClose = server.server.onclose;
   server.server.onclose = () => { push.stop(); previousClose?.(); };
 
-  type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number }; notify: (n: never) => Promise<void> } };
+  type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; notify: (n: never) => Promise<void> } };
+  /** How the result of dispatched jobs reaches this host; only a host that cannot be woken blocks here. */
+  async function dispatched(jobIds: string[], ctx: Ctx, started: number) {
+    const how: Continuation = await push.dispatched(jobIds, ctx.mcpReq._meta);
+    if (how === 'wait') {
+      const settled = await settle(jobIds, INLINE_WAIT_MS - (Date.now() - started), ctx);
+      const pending = settled.jobs.some(j => j.status === 'queued' || j.status === 'running');
+      return { how, settled: { ...settled, ...(pending ? { continuation: how } : {}) } };
+    }
+    return { how, next: { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(jobIds) } : {}) } };
+  }
   /** Wait for jobs and return them briefly; progress notifications go to hosts that asked for them. */
   async function settle(jobIds: string[], timeoutMs: number, ctx: Ctx) {
     const token = ctx.mcpReq._meta?.progressToken;
@@ -96,67 +108,59 @@ export function buildServer(manager: AgentManager): McpServer {
     }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0); throw error; });
     return {
       jobs: result.jobs.map((job, index) => brief(job, result.progress[index])),
-      ...(result.permissions?.length ? { permissions: result.permissions.map(permission) } : {}),
+      ...(result.permissions?.length ? { permissions: result.permissions.map(permissionBrief) } : {}),
     };
   }
   const options = ({ timeout_ms, ...input }: { timeout_ms?: number } & Record<string, unknown>) => ({ ...input, timeoutMs: timeout_ms });
-  const remaining = (started: number, waitMs?: number) => (waitMs ?? INLINE_WAIT_MS) - (Date.now() - started);
   const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, worktree: agent.worktreePath });
 
   server.registerTool('spawn', {
-    description: 'Start a coding-agent worker (Codex, Claude Code or AGY) and wait up to wait_ms (default 45s) for its result. Children inherit the caller cwd and access.',
-    inputSchema: z.object({ ...spawnItem, wait_ms: waitMs }),
-  }, async ({ wait_ms, ...input }, ctx) => {
+    description: 'Start a coding-agent worker (Codex, Claude Code or AGY). Returns at once; continuation says how the result reaches you. Children inherit the caller cwd and access.',
+    inputSchema: z.object(spawnItem),
+  }, async (input, ctx) => {
     try {
       const started = Date.now();
       const { agent, job } = await manager.spawn(options(input) as never);
-      push.arm();
-      const continuation = push.continuation();
       const head = describeAgent(agent);
-      if (continuation === 'push' || wait_ms === 0) return text({ ...brief(job), ...head, continuation });
-      const settled = await settle([job.id], remaining(started, wait_ms), ctx as never);
-      return text({ ...settled.jobs[0], ...head, ...(settled.permissions ? { permissions: settled.permissions } : {}) });
+      const d = await dispatched([job.id], ctx as never, started);
+      if (d.settled) return text({ ...d.settled.jobs[0], ...head, ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      return text({ ...brief(job), ...head, ...d.next });
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('spawn_many', {
-    description: 'Start up to 16 workers that run in parallel (concurrent writers get separate worktrees) and wait up to wait_ms for their results.',
-    inputSchema: z.object({ agents: z.array(z.object(spawnItem)).min(1).max(16), wait_ms: waitMs }),
-  }, async ({ agents, wait_ms }, ctx) => {
+    description: 'Start up to 16 workers that run in parallel (concurrent writers get separate worktrees). Returns at once; continuation says how the results reach you.',
+    inputSchema: z.object({ agents: z.array(z.object(spawnItem)).min(1).max(16) }),
+  }, async ({ agents }, ctx) => {
     try {
       const started = Date.now();
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
       const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, error: r.error }]);
       const ok = results.flatMap(r => r.ok ? [r] : []);
       if (!ok.length) return text({ jobs: [], errors });
-      push.arm();
-      const continuation = push.continuation();
       const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
       const extra = errors.length ? { errors } : {};
-      if (continuation === 'push' || wait_ms === 0) {
-        return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, continuation });
-      }
-      const settled = await settle(ok.map(r => r.job.id), remaining(started, wait_ms), ctx as never);
-      return text({ ...settled, jobs: settled.jobs.map(j => ({ ...j, ...heads.get(String(j.job)) })), ...extra });
+      const d = await dispatched(ok.map(r => r.job.id), ctx as never, started);
+      if (d.settled) return text({ ...d.settled, jobs: d.settled.jobs.map(j => ({ ...j, ...heads.get(String(j.job)) })), ...extra });
+      return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, ...d.next });
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('send', {
-    description: 'Send a follow-up to an existing worker (same native session) and wait up to wait_ms for the reply.',
-    inputSchema: z.object({ agent_id: z.string().min(1), prompt: z.string().min(1), wait_ms: waitMs }),
-  }, async ({ agent_id, prompt, wait_ms }, ctx) => {
+    description: 'Send a follow-up to an existing worker (same native session). Returns at once; continuation says how the reply reaches you.',
+    inputSchema: z.object({ agent_id: z.string().min(1), prompt: z.string().min(1) }),
+  }, async ({ agent_id, prompt }, ctx) => {
     try {
+      const started = Date.now();
       const job = await manager.send(agent_id, prompt);
-      push.arm();
-      const continuation = push.continuation();
-      if (continuation === 'push' || wait_ms === 0) return text({ ...brief(job), continuation });
-      const settled = await settle([job.id], wait_ms ?? INLINE_WAIT_MS, ctx as never);
-      return text({ ...settled.jobs[0], ...(settled.permissions ? { permissions: settled.permissions } : {}) });
+      const d = await dispatched([job.id], ctx as never, started);
+      if (d.settled) return text({ ...d.settled.jobs[0], ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      return text({ ...brief(job), ...d.next });
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('wait', {
-    description: 'Wait up to timeout_ms (default 45s) for jobs to finish. Returns each job\'s result, or its current activity if it is still running. A timeout does not cancel jobs.',
+    description: 'Block up to timeout_ms (default 45s) for jobs to finish; timeout_ms 0 reads their state now. Only when continuation is "wait" or a result is overdue. A timeout does not cancel jobs.',
     inputSchema: z.object({ job_ids: z.array(z.string().min(1)).min(1).max(32), timeout_ms: z.number().int().min(0).max(60_000).optional() }),
   }, async ({ job_ids, timeout_ms }, ctx) => {
     try { return text(await settle(job_ids, timeout_ms ?? INLINE_WAIT_MS, ctx as never)); } catch (error) { return failure(error); }
@@ -186,11 +190,13 @@ export function buildServer(manager: AgentManager): McpServer {
       job_id: z.string().min(1), mode: z.enum(['retry', 'resume', 'handoff']), prompt: z.string().min(1).max(65536).optional(),
       provider: z.enum(PROVIDERS).optional(), model: z.string().min(1).optional(), effects_checked: z.boolean().default(false),
     }),
-  }, async ({ job_id, mode, prompt, provider, model, effects_checked }) => {
+  }, async ({ job_id, mode, prompt, provider, model, effects_checked }, ctx) => {
     try {
+      const started = Date.now();
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
-      push.arm();
-      return text({ ...brief(job), continuation: push.continuation() });
+      const d = await dispatched([job.id], ctx as never, started);
+      if (d.settled) return text({ ...d.settled.jobs[0], ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      return text({ ...brief(job), ...d.next });
     } catch (error) { return failure(error); }
   });
 

@@ -34,7 +34,7 @@ Fully restart native hosts. Use their native approval UI to allow only necessary
 - **Mix providers in one task.** A Codex session can delegate to Claude Code or Antigravity, and managed agents can spawn children across providers.
 - **Preserve native conversations.** Codex `thread_id`, Claude `session_id`, and Antigravity `conversation_id` are retained so work can resume in the same provider-native session.
 - **Delegate durable work.** By default, jobs run through a detached local broker, and jobs and messages are persisted across MCP/UI process restarts.
-- **Cheap for the calling agent.** 13 small MCP tools (about 1.6k tokens of definitions), and `spawn` returns the worker's result in the same call when it finishes within 45 seconds.
+- **Cheap for the calling agent.** 13 small MCP tools (about 1.6k tokens of definitions), and `spawn` returns at once: the result comes back to the host by itself (a background command, a queued Codex message or a channel event), so the calling model never polls.
 - **Parallelize without immediately colliding on files.** Writable agents can be isolated in Git worktrees, with explicit diff/apply control before changes reach the base workspace.
 - **Reuse provider authentication.** agentmux invokes the installed provider CLIs and does not store provider credentials itself.
 - **Configure all three with one command.** Direct MCP and personal skills are the common path; native plugins are optional.
@@ -115,23 +115,30 @@ Claude Code and Codex (app-server transport) workers start with only the AgentMu
 
 ### Parent-approved permissions
 
-When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` returns early with `permissions`, a `permission_request` message is delivered, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
+When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` and the background `agentmux wait` command return early with it, a Codex host gets it as a queued message, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
 
 - The access ceiling decides first: read-only workers are never allowed to write; `full` workers are approved automatically.
 - A parent cannot approve beyond its own access. A Codex request to run outside its sandbox needs `full`. `allow_always` is offered only to parents with full access.
 - `permission_respond(..., remember=true)` also approves that worker's later requests of the same kind (for example every shell command of an implementer), still within its access ceiling; a change outside its workspace keeps asking.
 - Unanswered requests are rejected after 10 minutes.
 
-### Dispatch-and-continue (Claude Code)
+### Dispatch-and-continue
 
-A Claude Code control tower can dispatch work, end its turn, and continue the same conversation when the result arrives, like a built-in background task. AgentMux pushes job receipts and permission requests as Claude Code channel events. Channels are a Claude Code research preview, so this is opt-in:
+A control tower dispatches work, keeps working or ends its turn, and continues the same conversation when the result arrives. `spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
+
+| Host | `continuation` | How the result arrives |
+|---|---|---|
+| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. It returns early when a worker needs a permission decision. |
+| Codex | `queue` | AgentMux runs `codex queue --thread <id>` for the thread that dispatched the job. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
+| Claude Code with the AgentMux channel | `push` | A channel event (research preview, opt-in, below). |
+| Managed workers | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report. |
+
+No hook, daemon or settings change is needed for `background` and `queue`. To use Claude Code channels instead:
 
 ```bash
 agentmux setup --hosts claude --claude-channel
 claude --dangerously-load-development-channels server:agentmux
 ```
-
-Spawn results report `continuation: "push"` when this is active, and `"wait"` otherwise (Codex and Antigravity hosts keep waiting with progress snapshots).
 
 ## Windows tray
 
@@ -163,9 +170,9 @@ The interactive host can remain the external control tower, or a managed agent c
 
 The MCP server exposes 13 tools:
 
-- `spawn` / `spawn_many` — start one or several workers; each call waits up to 45 seconds (`wait_ms`) and returns the result, or the running job
-- `send` — continue the same provider-native conversation, also waiting for the reply
-- `wait` — wait up to 45 seconds for jobs; returns each result or the current activity
+- `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
+- `send` — continue the same provider-native conversation; the reply arrives the same way
+- `wait` — block up to 45 seconds for jobs (only for `continuation: "wait"` or an overdue result); returns each result or the current activity
 - `list` — list your workers and named host sessions
 - `kill` — cancel a worker's running and queued work and stop it
 - `recover` — explicitly retry, resume or hand off an interrupted job
@@ -430,7 +437,7 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 
 ## Completion and communication inside the native harness
 
-There is no separate AgentMux user-facing monitor or session UI. `spawn`, `spawn_many` and `send` wait up to 45 seconds (below the 60-second tool timeout of common MCP clients) and return the result; a longer job comes back as `running` with its current activity, and the control tower calls `wait` (also 45 seconds by default) until it finishes. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
+There is no separate AgentMux user-facing monitor or session UI. `spawn`, `spawn_many` and `send` return at once, and the result reaches the control tower through a background `agentmux wait` command, a queued Codex message or a channel event (see Dispatch-and-continue). Managed workers instead wait up to 45 seconds in the call (below the 60-second tool timeout of common MCP clients) and then call `wait` until the job finishes. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
 
 Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID and a bounded result/error preview. It is not a new task and never wakes an agent. When `wait` (or an inline `spawn`) already returned the result to that caller, the receipt is marked read, so the result is not delivered twice. If the control tower finishes its turn before the worker, the receipt stays unread for the next inbox call.
 
@@ -475,7 +482,7 @@ This keeps parallel writers reproducible while leaving integration authority wit
 
 ## Lightweight runtime limits
 
-- Normal delegation: `spawn` or `spawn_many` returns the result directly when the work takes under 45 seconds; otherwise `wait` on the job IDs. Independent batches automatically get a team.
+- Normal delegation: `spawn` or `spawn_many` returns at once; follow the reply's `continuation` (run the `wait_command` in the background, or let the queued message or channel event arrive). Independent batches automatically get a team.
 - Defaults: 30-minute execution deadline per turn, nesting depth at most 4, at most 16 pending turns per agent and 32 pending jobs across the state (`AGENTMUX_MAX_PENDING_JOBS` overrides the last).
 - Prompts travel over UTF-8 stdin, not command-line arguments; the broker uses one shared scheduler and persistent JSON state.
 - `queued` is persisted but not started, `running` is claimed, and `unknown` means execution may have had side effects before the broker disappeared. Never blindly replay unknown work.

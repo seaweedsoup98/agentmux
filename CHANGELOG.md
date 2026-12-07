@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Results come to the host; no wait loop
+- `spawn`, `spawn_many`, `send` and `recover` return at once. The reply's `continuation` says how the result reaches the host, so the calling model no longer calls `wait` every 45 seconds:
+  - `"background"` (Claude Code, Antigravity): the reply carries a `wait_command` (`agentmux wait <jobs>`). The host runs it as a background shell command and starts a new turn with the results when it exits, also when it was idle. It returns early when a worker asks for a permission decision.
+  - `"queue"` (Codex): Codex sends its thread id with every MCP call. When the job ends, AgentMux runs `codex queue --thread <id>` with the receipt; an idle thread starts a turn with it within seconds, a busy one after its current turn, a closed one on resume. No daemon or hook is needed. `AGENTMUX_CODEX_QUEUE=0` turns it off.
+  - `"push"`: Claude Code with the AgentMux channel, as before.
+  - `"wait"`: managed workers (their turn must not end before their children report) and Codex builds without a thread id still wait up to 45 seconds in the call.
+- New CLI command `agentmux wait <job...> [--timeout-s N] [--state F]`.
+- Each path marks the receipt it delivered as read, so a result is not delivered twice.
+- `wait_ms` is removed from `spawn`, `spawn_many` and `send`.
+
 ### Fewer tokens between agents
 - `spawn`, `spawn_many` and `send` wait up to 45 seconds and return the worker's result in the same call; a longer job returns as `running` with its current activity, and `wait` (now 45 seconds by default instead of 5) collects it. A short review is one tool call instead of a spawn followed by a wait every five seconds.
 - Replies are compact JSON. A finished job is its response (or error and recovery action) and native session ID; a running job is one activity line. Runtime fields (owner process, checkpoints, duplicated progress, partial output) are no longer sent to the calling model.

@@ -34,7 +34,7 @@ agentmux doctor
 - **하나의 작업에서 provider를 섞어 쓸 수 있습니다.** Codex가 Claude Code나 Antigravity에 일을 맡길 수 있고, managed agent가 다시 다른 provider의 child agent를 만들 수도 있습니다.
 - **native conversation을 유지합니다.** Codex의 `thread_id`, Claude의 `session_id`, Antigravity의 `conversation_id`를 보존하므로 같은 provider-native session에서 이어서 작업할 수 있습니다.
 - **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, job과 message는 MCP/UI process가 재시작되어도 유지됩니다.
-- **호출하는 agent의 토큰을 아낍니다.** MCP tool은 13개(정의 약 1.6k 토큰)이고, `spawn`은 worker가 45초 안에 끝나면 같은 호출에서 결과를 돌려줍니다.
+- **호출하는 agent의 토큰을 아낍니다.** MCP tool은 13개(정의 약 1.6k 토큰)이고, `spawn`은 바로 반환하고 결과는 host에게 알아서 돌아옵니다(백그라운드 명령, Codex 대기열 메시지, channel event). 호출하는 모델이 polling하지 않습니다.
 - **병렬 작업의 파일 충돌을 줄일 수 있습니다.** 쓰기 권한이 있는 agent들을 Git worktree로 분리하고, 변경사항을 base workspace에 적용하기 전에 diff/apply를 명시적으로 검토할 수 있습니다.
 - **기존 provider 인증을 그대로 사용합니다.** agentmux는 설치된 provider CLI를 호출하며 provider credential 자체를 저장하지 않습니다.
 - **세 환경을 같은 명령으로 설정합니다.** Direct MCP와 개인 skill을 공통 지원하고 native plugin은 선택 사항입니다.
@@ -114,23 +114,30 @@ Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP
 
 ### 부모 agent가 승인
 
-Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`가 `permissions`와 함께 바로 반환되고, `permission_request` 메시지가 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.
+Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`와 백그라운드 `agentmux wait` 명령이 그 요청과 함께 바로 반환되고, Codex host에는 대기열 메시지로 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.
 
 - Access ceiling이 먼저 결정합니다. read-only worker의 쓰기는 항상 거부되고, `full` worker는 자동 승인됩니다.
 - 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. `allow_always`는 full access 부모에게만 제시됩니다.
 - `permission_respond(..., remember=true)`로 승인하면 그 worker의 같은 종류 요청(예: 구현 worker의 셸 명령)은 이후 자동 승인됩니다. access ceiling은 그대로이며, workspace 밖 변경은 계속 묻습니다.
 - 10분 안에 답이 없으면 자동으로 거부됩니다.
 
-### 실행해두고 이어서 대화하기 (Claude Code)
+### 실행해두고 이어서 대화하기
 
-Claude Code control tower는 작업을 맡긴 뒤 turn을 끝내고, 결과가 도착하면 같은 대화를 이어갈 수 있습니다. Claude의 background task와 같은 방식입니다. AgentMux가 job 결과와 권한 요청을 Claude Code channel event로 보내줍니다. Channel은 Claude Code research preview이므로 직접 켜야 합니다.
+control tower는 작업을 맡긴 뒤 다른 일을 하거나 turn을 끝내고, 결과가 도착하면 같은 대화를 이어갑니다. `spawn`, `spawn_many`, `send`는 바로 반환하고, `continuation`이 결과가 오는 방법을 알려줍니다.
+
+| Host | `continuation` | 결과가 오는 방법 |
+|---|---|---|
+| Claude Code, Antigravity | `background` | host가 응답의 `wait_command`(`agentmux wait <jobs>`)를 백그라운드 셸 명령으로 실행합니다. 명령이 끝나면 host가 idle 상태여도 결과와 함께 새 turn을 시작합니다. worker가 권한 결정을 기다리면 일찍 끝납니다. |
+| Codex | `queue` | AgentMux가 job을 맡긴 thread에 `codex queue --thread <id>`로 결과를 넣습니다. idle thread는 몇 초 안에 새 turn을 시작하고, 작업 중인 thread는 현재 turn이 끝난 뒤 처리합니다. `AGENTMUX_CODEX_QUEUE=0`으로 끌 수 있습니다. |
+| AgentMux channel을 켠 Claude Code | `push` | channel event(research preview, 직접 켜야 함, 아래 참고). |
+| Managed worker | `wait` | 호출이 최대 45초 기다리고, 이후 끝날 때까지 `wait`를 호출합니다. worker의 turn은 자식이 보고하기 전에 끝나면 안 되기 때문입니다. |
+
+`background`와 `queue`는 hook, daemon, 설정 변경이 필요 없습니다. Claude Code channel을 쓰려면:
 
 ```bash
 agentmux setup --hosts claude --claude-channel
 claude --dangerously-load-development-channels server:agentmux
 ```
-
-켜져 있으면 spawn 결과에 `continuation: "push"`가, 아니면 `"wait"`가 표시됩니다. Codex와 Antigravity host는 진행 상황을 보며 계속 기다립니다.
 
 ## Windows tray
 
@@ -162,9 +169,9 @@ interactive host는 외부 control tower로 남을 수 있고, managed agent가 
 
 MCP server는 tool 13개를 제공합니다.
 
-- `spawn` / `spawn_many` — worker 하나 또는 여러 개를 시작. 호출마다 최대 45초(`wait_ms`) 기다렸다가 결과나 실행 중인 job을 반환
-- `send` — 같은 provider-native conversation을 이어서 실행하고 응답을 기다림
-- `wait` — job을 최대 45초 기다림. 끝난 job은 결과를, 실행 중인 job은 현재 활동을 반환
+- `spawn` / `spawn_many` — worker 하나 또는 여러 개를 시작. 바로 반환하며 결과가 오는 방법(`continuation`)을 알려줌
+- `send` — 같은 provider-native conversation을 이어서 실행. 응답도 같은 방법으로 돌아옴
+- `wait` — job을 최대 45초 기다림(`continuation: "wait"`이거나 결과가 늦을 때만). 끝난 job은 결과를, 실행 중인 job은 현재 활동을 반환
 - `list` — 내 worker와 이름 붙은 host session 목록
 - `kill` — worker의 실행 중·대기 중 작업을 취소하고 종료
 - `recover` — 중단된 job의 명시적 재시도·재개·인수인계
@@ -433,7 +440,7 @@ spawn, job, message, workspace 반영, provider progress 같은 lifecycle transi
 
 ## 기존 agent UI 안에서 완료 확인 및 통신
 
-별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`를 사용합니다. `spawn`, `spawn_many`, `send`는 최대 45초(흔한 MCP client의 60초 tool 제한시간보다 짧게) 기다렸다가 결과를 반환합니다. 더 오래 걸리면 현재 활동과 함께 `running`으로 돌아오고, control tower는 끝날 때까지 `wait`(기본 45초)를 호출합니다. progress token을 보내는 host는 진행 알림도 받습니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
+별도의 AgentMux 사용 화면이나 monitor 명령은 없습니다. 평소 사용하는 host에서 자연어로 위임하면 MCP `spawn` / `spawn_many`를 사용합니다. `spawn`, `spawn_many`, `send`는 바로 반환하고, 결과는 백그라운드 `agentmux wait` 명령, Codex 대기열 메시지, channel event로 control tower에 돌아옵니다. Managed worker만 호출 안에서 최대 45초(흔한 MCP client의 60초 tool 제한시간보다 짧게) 기다린 뒤 끝날 때까지 `wait`를 호출합니다. progress token을 보내는 host는 진행 알림도 받습니다. 네이티브 턴의 종료 상태와 요청한 작업의 실제 결과를 함께 확인합니다.
 
 MCP에서 생성된 job은 요청자의 mailbox로 종료 결과를 자동 전송합니다. 성공·실패·차단·취소·결과 불명확을 구분하고 job ID와 제한된 응답/오류 내용을 남깁니다. job의 terminal transition과 함께 한 번만 저장되며 새 작업을 깨우지 않습니다. `wait`(또는 바로 결과를 받은 `spawn`)가 이미 그 요청자에게 결과를 돌려줬다면 종료 메시지는 읽음으로 표시되어 같은 결과가 두 번 전달되지 않습니다. 요청자가 먼저 turn을 끝내면 메시지는 다음 inbox 호출까지 읽지 않은 상태로 남습니다.
 

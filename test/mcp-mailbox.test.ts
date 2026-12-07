@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn,type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -93,10 +94,13 @@ test('two actual MCP stdio clients exchange named mail and receive terminal resu
     const reply=await b.call<{id:string}>('message_send',{to_agent_id:'optimizer',message:'reply'});
     const read=await a.call<{id:string}[]>('inbox');
     assert.equal(read[0].id,reply.id);
-    // spawn waits for the result itself; the receipt is then not repeated in the inbox.
-    const launched=await a.call<{job:string;status:string;response?:string}>('spawn',{provider:'codex',prompt:'test',cwd,access:'read-only'},'test-progress');
-    assert.equal(launched.status,'succeeded');assert.equal(launched.response,'confirmed');
-    assert.ok(a.notifications.some(n=>n.method==='notifications/progress'&&n.params?.progressToken==='test-progress'&&String(n.params?.message).includes('succeeded')));
+    // spawn returns at once; the host runs the wait command in the background and is woken with the result,
+    // which is then not repeated in the inbox.
+    const launched=await a.call<{job:string;status:string;continuation:string;wait_command:string}>('spawn',{provider:'codex',prompt:'test',cwd,access:'read-only'});
+    assert.equal(launched.continuation,'background');
+    assert.match(launched.wait_command,/ wait --state ".+" j_/);
+    const woken=execSync(launched.wait_command,{encoding:'utf8',timeout:60_000});
+    assert.match(woken,/finished/);assert.equal(JSON.parse(woken.trim().split(/\r?\n/)[1]).response,'confirmed');
     const done=await a.call<{jobs:{job:string;status:string}[]}>('wait',{job_ids:[launched.job],timeout_ms:0});
     assert.equal(done.jobs[0].status,'succeeded');
     assert.deepEqual(await a.call('inbox'),[]);
