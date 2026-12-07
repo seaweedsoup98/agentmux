@@ -333,6 +333,22 @@ test('mode and thought-level failures are warnings; a model failure stops the tu
   assert.equal((await h.calls('session/prompt')).length, 1);
 });
 
+test('a model without thought levels drops the level instead of sending one the agent rejects', TEST_TIMEOUT, async (t) => {
+  // AGY leaves the thought_level option out while Orchestrator (Neon) is selected.
+  const h = await harness(t, undefined, { FAKE_ACP_LEVELLESS: 'gemini-pro-orchestrator-neon' });
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gemini-pro-orchestrator-neon', thoughtLevel: 'xhigh' }));
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.response, 'model=gemini-pro-orchestrator-neon thought=high mode=accept-edits');
+  assert.deepEqual(result.configWarnings, ['gemini-pro-orchestrator-neon has no thought level setting; xhigh was not applied']);
+  const levelCalls = (await h.calls('session/set_config_option')).filter((c) => c.params.configId === 'thought_level');
+  assert.equal(levelCalls.length, 0, 'the rejected level is not sent');
+
+  // Back on a model with levels, the option returns and the level is applied.
+  const next = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gemini-4-neon', thoughtLevel: 'xhigh', nativeSessionId: result.nativeSessionId }));
+  assert.equal(next.response, 'model=gemini-4-neon thought=xhigh mode=accept-edits');
+  assert.deepEqual(next.configWarnings, []);
+});
+
 test('legacy set_mode and set_model failures', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'legacy', FAKE_ACP_FAIL_CONFIG: 'set_mode,set_model' });
   const result = await h.pool.runTurn(h.turn({ access: 'read-only', model: 'gpt-6-luna[high]' }));

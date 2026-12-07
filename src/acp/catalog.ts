@@ -78,12 +78,18 @@ export function parseCatalog(result: unknown, observedAt = new Date().toISOStrin
 /** Merge a later config update into a cached catalog without losing slots it does not mention. */
 export function mergeCatalog(base: AgentCatalog | undefined, update: AgentCatalog): AgentCatalog {
   if (!base) return update;
+  // Thought levels belong to the model: an update that reports the model option without a
+  // thought-level option means the selected model has none (AGY's Orchestrator models).
+  const levelless = Boolean(update.configIds.model) && !update.configIds.thoughtLevel;
+  const current = { ...base.current, ...update.current };
+  const configIds = { ...base.configIds, ...update.configIds };
+  if (levelless) { delete current.thoughtLevel; delete configIds.thoughtLevel; }
   return {
     models: update.models.length ? update.models : base.models,
-    thoughtLevels: update.thoughtLevels.length ? update.thoughtLevels : base.thoughtLevels,
+    thoughtLevels: levelless ? [] : update.thoughtLevels.length ? update.thoughtLevels : base.thoughtLevels,
     modes: update.modes.length ? update.modes : base.modes,
-    current: { ...base.current, ...update.current },
-    configIds: { ...base.configIds, ...update.configIds },
+    current,
+    configIds,
     legacyModelState: update.models.length ? update.legacyModelState : base.legacyModelState,
     legacyModeState: update.modes.length ? update.legacyModeState : base.legacyModeState,
     observedAt: update.observedAt,

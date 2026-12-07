@@ -296,6 +296,9 @@ export class AcpSessionPool implements TurnTransport {
     // The agent is the authority on accepted values (it may accept models it does not list),
     // so values are not pre-validated; a refusal names what the catalog offers.
     const offered = (list: { value: string }[]) => list.length ? ' (available: ' + list.map((c) => c.value).join(', ') + ')' : '';
+    // Whether the agent offered a thought level before the model switch: if it is gone after
+    // the switch, the chosen model has none (AGY's Orchestrator models).
+    const offeredLevels = Boolean(catalog().configIds.thoughtLevel);
     if (request.model && catalog().current.model !== request.model) {
       try {
         if (catalog().configIds.model) await set(catalog().configIds.model!, request.model);
@@ -309,7 +312,8 @@ export class AcpSessionPool implements TurnTransport {
     }
     if (request.thoughtLevel && catalog().current.thoughtLevel !== request.thoughtLevel) {
       if (!catalog().configIds.thoughtLevel) {
-        warnings.push('Agent exposes no thought level option; ' + request.thoughtLevel + ' was not applied');
+        const model = catalog().current.model;
+        warnings.push((offeredLevels && model ? model + ' has no thought level setting' : 'Agent exposes no thought level option') + '; ' + request.thoughtLevel + ' was not applied');
       } else {
         try {
           await set(catalog().configIds.thoughtLevel!, request.thoughtLevel);

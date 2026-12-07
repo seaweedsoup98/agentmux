@@ -13,6 +13,7 @@
 - `wait_ms` is removed from `spawn`, `spawn_many` and `send`.
 
 ### Delivery and lifecycle fixes
+- An AGY worker on a model without thought levels (the Orchestrator models) no longer sends the registered thought level and gets it rejected. The level is left out with a clear warning ("<model> has no thought level setting; <level> was not applied"), and it is applied again after switching back to a model that has levels.
 - `background` is used only for Claude Code and Antigravity (by MCP client name). Other clients, and Codex run as `codex exec`, wait in the call instead of being given a command or a queued message they would never act on.
 - `agentmux wait --any` returns as each job ends and prints the command that waits for the rest; `spawn_many(wake="each")` hands it to a background host.
 - The `wait_command` falls back to the node running AgentMux when the host shell has no `node` on PATH.
