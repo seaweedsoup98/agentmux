@@ -10,6 +10,8 @@ import { installPersonalAssets, updatePersonalFile } from './personal-assets.js'
 import { ensureCodexForwarding,updateExistingCodexLaunch } from './setup-codex.js';
 import { discoverExecutable } from './discovery.js';
 import { PROVIDERS, type ProviderName } from './types.js';
+import { askClaudeChannel, makePrompter, setupAgents, setupClaudeStatusline, setupReadiness, setupTray, type ExtraAction } from './setup-agents.js';
+import type { AgentReadiness } from './readiness.js';
 
 export interface RuntimeSpec {
   command: string;
@@ -25,6 +27,14 @@ export interface SetupOptions {
   homeDir?: string;
   /** Register AgentMux for Claude Code with AGENTMUX_CLAUDE_CHANNEL=1 (dispatch-and-continue via channels). */
   claudeChannel?: boolean;
+  /** Set the Claude Code statusline to feed AgentMux's Claude quota (only when none is set). Asked when undefined. */
+  claudeStatusline?: boolean;
+  /** Install the Windows tray. Asked when undefined. */
+  tray?: boolean;
+  /** Start the tray with Windows. Asked when undefined. */
+  trayAutostart?: boolean;
+  /** Register the installed agents (default true). */
+  registerAgents?: boolean;
 }
 
 export interface SetupAction {
@@ -38,6 +48,10 @@ export interface SetupResult {
   runtime: RuntimeSpec;
   selectedHosts: ProviderName[];
   actions: SetupAction[];
+  /** Agent registration, quota feed and tray steps. */
+  extras: ExtraAction[];
+  /** Per agent: registered, defaults valid, login, usage. */
+  readiness: AgentReadiness[];
   ok: boolean;
 }
 
@@ -49,6 +63,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   const homeDir = options.homeDir ?? homedir();
   const hostHealth = await doctorHosts(providers, homeDir);
   const actions: SetupAction[] = [];
+  const prompter = makePrompter(!options.yes && Boolean(input.isTTY && output.isTTY));
+  try {
+  let claudeChannel = options.claudeChannel;
+  if (claudeChannel === undefined && selectedHosts.includes('claude')) claudeChannel = await askClaudeChannel(prompter, homeDir);
 
   for (const host of selectedHosts) {
     const health = providers.find((item) => item.provider === host);
@@ -84,7 +102,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
         Boolean(options.dryRun),
         homeDir,
         health.executable,
-        { claudeChannel: options.claudeChannel },
+        { claudeChannel },
       );
       actions.push(action);
     } catch (error) {
@@ -97,12 +115,27 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
     }
   }
 
+  // Workers: every installed agent ends registered with a model and a level that model offers.
+  const extras: ExtraAction[] = [];
+  if (options.registerAgents !== false) extras.push(...(await setupAgents(installed, prompter, Boolean(options.dryRun))).map((a) => ({ ...a, item: 'Agent ' + a.item })));
+  let readiness = await setupReadiness(!options.dryRun);
+  const statusline = await setupClaudeStatusline(prompter, runtime, homeDir, options.claudeStatusline, Boolean(options.dryRun), readiness.find((r) => r.kind === 'claude'));
+  if (statusline) extras.push(statusline);
+  const tray = await setupTray(prompter, options.tray, options.trayAutostart, Boolean(options.dryRun));
+  if (tray) extras.push(tray);
+  if (statusline?.status === 'done') readiness = await setupReadiness(!options.dryRun);
+
   return {
     runtime,
     selectedHosts,
     actions,
-    ok: actions.every((action) => action.status !== 'failed'),
+    extras,
+    readiness,
+    ok: actions.every((action) => action.status !== 'failed') && extras.every((e) => e.status !== 'failed'),
   };
+  } finally {
+    prompter.close();
+  }
 }
 
 export async function resolveRuntimeSpec(): Promise<RuntimeSpec> {

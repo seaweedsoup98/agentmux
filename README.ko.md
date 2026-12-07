@@ -31,12 +31,14 @@ Codex:  AGY 리뷰가 도착했습니다. refresh()에서 두 가지를 지적�
    npm install -g '@jiho.ko/agentmux@latest'
    ```
 
-2. 가지고 있는 host에 등록하고 상태를 확인합니다.
+2. 가지고 있는 host에 등록하고, 설치된 agent를 worker로 등록한 뒤 상태를 확인합니다.
 
    ```bash
    agentmux setup
    agentmux doctor
    ```
+
+   Setup은 마지막에 agent별 준비 상태(등록 여부, 기본 모델과 level이 맞는지, 로그인, quota 추적)를 보여 줍니다.
 
 3. Codex, Claude Code, Antigravity를 완전히 종료했다가 다시 열고 *"Claude Code한테 이 diff 리뷰 맡겨"* 라고 말합니다.
 
@@ -45,7 +47,8 @@ Setup은 provider CLI를 설치하거나, 로그인하거나, 결제 방식을 �
 <details>
 <summary>Setup 옵션과 주의사항</summary>
 
-- 묻지 않고 host 지정: `agentmux setup --hosts codex,claude,antigravity`. 바뀔 내용만 보려면 `--dry-run`.
+- 묻지 않고 host 지정: `agentmux setup --hosts codex,claude,antigravity`. 바뀔 내용만 보려면 `--dry-run`, agent 등록을 건너뛰려면 `--no-agents`.
+- Setup은 Claude quota 수집, Claude channel push, Windows tray도 제안합니다. 내 설정(Claude Code statusline, Windows 시작 시 tray 실행)은 "예"라고 답하거나 `--claude-statusline`, `--tray`, `--tray-autostart`를 줄 때만 바꿉니다.
 - 패키지 이름의 따옴표는 일부러 넣은 것입니다. PowerShell과 POSIX shell 모두에 그대로 붙여 넣을 수 있습니다.
 - 전역 설치 없이: `npx -y '@jiho.ko/agentmux@latest' setup`.
 - 기존 AgentMux plugin이 켜져 있는 host는 tool이 두 번 등록되지 않도록 건너뜁니다. Native plugin은 선택 사항이며, Windows에서는 이 direct setup을 권장합니다.
@@ -92,13 +95,13 @@ AGY한테 테스트 스위트를 프로파일링해서 느린 곳을 알려 달�
 
 Claude Code는 channel event로 결과를 받을 수도 있습니다(직접 켜야 함). Managed worker와 그 밖의 MCP client는 tool 호출 안에서 결과를 기다립니다. 어떤 worker든 provider와 상관없이 자기 worker를 만들 수 있습니다.
 
-**모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Agent 등록은 선택 사항입니다. 등록하면 기본 모델이 정해지고, Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. CLI나 Windows tray에서 등록합니다.
+**모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Setup이 각 agent를 기본 모델과 그 모델이 지원하는 thought level로 등록합니다. Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. 기본값은 나중에 CLI나 Windows tray에서 바꿀 수 있습니다.
 
 ```bash
-agentmux agents register codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "6 luna" --thought medium
 ```
 
-모르는 이름이거나 여러 모델에 해당하면 아무것도 시작하기 전에 다시 묻습니다. 등록하지 않은 provider와 Claude Code는 headless CLI로 실행되고, turn마다 native session을 이어 갑니다. [docs/reference.md](docs/reference.md#agents-and-models)(영문)를 참고하세요.
+모르는 이름이거나 여러 모델에 해당하거나, 모델이 지원하지 않는 level이면 아무것도 시작하기 전에 다시 묻습니다. Claude Code와 등록하지 않은 agent는 headless CLI로 실행되고, turn마다 native session을 이어 갑니다. `agentmux agents check`로 모든 agent가 준비됐는지 확인할 수 있습니다. [docs/reference.md](docs/reference.md#agents-and-models)(영문)를 참고하세요.
 
 ## 동작 구조
 

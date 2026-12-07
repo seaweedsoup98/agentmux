@@ -1,4 +1,5 @@
 import { CATALOG_VERSION, refreshAgentCatalog } from './agent-upkeep.js';
+import { checkReadiness, formatReadiness } from './readiness.js';
 import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
   AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
@@ -177,6 +178,28 @@ async function probe(kind: ProviderName, transport: RegisteredAgent['transport']
   }
 }
 
+/** Write a registration from a probe and an already validated model/level pair. */
+export async function storeRegistration(path: string, kind: ProviderName, transport: RegisteredAgent['transport'],
+  result: AgentCatalogProbe, model: string, thoughtLevel?: string): Promise<RegisteredAgent> {
+  const now = new Date().toISOString();
+  return updateRegistry(path, (registry) => {
+    const previous = registry.agents[kind];
+    const next: RegisteredAgent = {
+      id: kind, kind, enabled: true, transport,
+      ...(previous?.transport === transport && previous.command ? { command: previous.command } : {}),
+      ...(previous?.transport === transport && previous.args ? { args: previous.args } : {}),
+      defaults: { model, ...(thoughtLevel ? { thoughtLevel } : {}) },
+      catalog: result.catalog,
+      catalogVersion: CATALOG_VERSION,
+      ...(result.agentInfo ? { agentInfo: result.agentInfo } : {}),
+      registeredAt: previous?.registeredAt ?? now,
+      updatedAt: now,
+    };
+    registry.agents[kind] = next;
+    return next;
+  });
+}
+
 function requireAgent(registry: AgentRegistry, kind: ProviderName): RegisteredAgent {
   const agent = registry.agents[kind];
   if (!agent) throw new CliError('not_registered', KIND_LABELS[kind] + ' is not registered. Use agentmux agents register ' + kind + ' --model <name>.');
@@ -242,27 +265,14 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       ? levelsForModel(result.catalog, selection.model!.value).find((l) => l.value === result.catalog.current.thoughtLevel)
       : undefined;
     const thoughtLevel = selection.thoughtLevel ?? fallbackLevel;
-    const now = new Date().toISOString();
-    const agent = await updateRegistry(path, (registry) => {
-      const previous = registry.agents[kind];
-      const next: RegisteredAgent = {
-        id: kind, kind, enabled: true, transport,
-        ...(previous?.transport === transport && previous.command ? { command: previous.command } : {}),
-        ...(previous?.transport === transport && previous.args ? { args: previous.args } : {}),
-        defaults: { model: selection.model!.value, ...(thoughtLevel ? { thoughtLevel: thoughtLevel.value } : {}) },
-        catalog: result.catalog,
-        catalogVersion: CATALOG_VERSION,
-        ...(result.agentInfo ? { agentInfo: result.agentInfo } : {}),
-        registeredAt: previous?.registeredAt ?? now,
-        updatedAt: now,
-      };
-      registry.agents[kind] = next;
-      return next;
-    });
+    const agent = await storeRegistration(path, kind, transport, result, selection.model!.value, thoughtLevel?.value);
+    // End with what is still missing for this agent (login, usage), not just "registered".
+    const readiness = (await checkReadiness({ kinds: [kind], probeUsage: !argv.includes('--no-usage') }).catch(() => []))[0];
     return emit(out, {
       ok: true, action: 'registered', agent: agentView(agent), source: result.source,
       resolved: { input: modelInput, model: choiceView(selection.model!), thoughtLevel: thoughtLevel ? choiceView(thoughtLevel) : null },
-    }, 'Registered ' + describe(agent));
+      ...(readiness ? { readiness } : {}),
+    }, 'Registered ' + describe(agent) + (readiness ? '\n' + formatReadiness([readiness]) : ''));
   }
 
   if (sub === 'set-default') {
@@ -317,6 +327,12 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     });
     return emit(out, { ok: true, action: 'defaults-updated', agent: agentView(agent), catalogRefreshed: Boolean(refreshed), ...(thoughtCleared ? { thoughtLevelCleared: true } : {}) },
       'Updated ' + describe(agent) + (thoughtCleared ? '\nThe previous thought level is not offered by ' + agent.defaults.model + ', so it was cleared.' : ''));
+  }
+
+  if (sub === 'check') {
+    const kinds = args.length ? args.map(parseKind) : undefined;
+    const readiness = await checkReadiness({ ...(kinds ? { kinds } : {}), probeUsage: !argv.includes('--no-usage') });
+    return emit(out, { ok: true, action: 'checked', ready: readiness.filter((r) => r.installed).every((r) => r.ready), readiness }, formatReadiness(readiness));
   }
 
   if (sub === 'enable' || sub === 'disable' || sub === 'remove') {

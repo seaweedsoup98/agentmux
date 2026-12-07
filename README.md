@@ -31,12 +31,14 @@ Codex:  AGY's review is back with two findings in refresh(). Fixing both,
    npm install -g '@jiho.ko/agentmux@latest'
    ```
 
-2. Register it with the hosts you have, then check the machine:
+2. Register it with the hosts you have and each installed agent as a worker, then check the machine:
 
    ```bash
    agentmux setup
    agentmux doctor
    ```
+
+   Setup ends with a readiness summary per agent: registered, default model and level valid, signed in, quota tracked.
 
 3. Fully restart Codex, Claude Code or Antigravity and ask: *"Have Claude Code review this diff."*
 
@@ -45,7 +47,8 @@ Setup does not install provider CLIs, log in, change billing, or store credentia
 <details>
 <summary>Setup options and caveats</summary>
 
-- Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`.
+- Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip agent registration with `--no-agents`.
+- Setup also offers the Claude quota feed, Claude channel push and the Windows tray. It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
 - The quotes around the package name are intentional: the command pastes unchanged into PowerShell and POSIX shells.
 - Without a global install: `npx -y '@jiho.ko/agentmux@latest' setup`.
 - If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
@@ -92,13 +95,13 @@ Handing off returns at once and the result comes back to the host by itself, so 
 
 Claude Code can receive results as channel events instead (opt-in). Managed workers and other MCP clients wait in the call. Any worker can start its own workers, of any provider.
 
-**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Registering an agent is optional: it sets the agent's default model, and Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Register from the CLI or the Windows tray:
+**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each agent with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
 
 ```bash
-agentmux agents register codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "6 luna" --thought medium
 ```
 
-An unknown or ambiguous model name is asked back before anything starts. Unregistered providers, and Claude Code always, run through their headless CLIs and resume the native session each turn. See [docs/reference.md](docs/reference.md#agents-and-models).
+An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code, and agents you do not register, run through their headless CLIs and resume the native session each turn. `agentmux agents check` shows whether every agent is ready. See [docs/reference.md](docs/reference.md#agents-and-models).
 
 ## How it works
 

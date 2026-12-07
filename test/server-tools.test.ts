@@ -65,7 +65,7 @@ test('spawn returns at once with the way the result will reach the host', async 
     const body = JSON.parse(result.content![0].text);
     assert.equal(body.status, 'queued');
     assert.equal(body.continuation, 'background');
-    assert.match(body.wait_command, /^(node|npx tsx) ".+index\.(js|ts)" wait j_1$/);
+    assert.match(body.wait_command, /^(node|npx tsx) ".+index\.(js|ts)" wait (--state "[^"]+" )?j_1$/); // --state when the state file is not the default one
     // Codex sends its thread id with every call: the result is queued into that thread.
     const codex = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review' }, _meta: { threadId: '01a24fd9-8fdd-78b0-8cf1-6eb639e5313f' } });
     const queued = JSON.parse(codex.content![0].text);
