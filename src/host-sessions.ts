@@ -36,7 +36,7 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
   name:string;provider:ProviderName;sessionId?:string;
 }):HostSession{
   const name=options.name.normalize('NFC').trim();
-  if(!name||name.length>80||/[\x00-\x1f\x7f]/.test(name)||/^(?:a|h|j|msg|d|t)_/i.test(name))
+  if(!name||name.length>80||/[\x00-\x1f\x7f]/.test(name)||/^(?:a|h|j|msg|d|t)_/i.test(name)||name.toLowerCase()==='parent')
     throw new Error('Choose a unique session name, not an internal ID');
   const existing=findHost(state,name);
   if(existing&&existing.id!==(options.sessionId??currentId))throw new Error('Session name already registered; use its explicit session_id to reconnect after the previous host exits');

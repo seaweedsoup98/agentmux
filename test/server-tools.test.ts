@@ -58,9 +58,10 @@ test('spawn returns the worker result in the same call', async () => {
     const result = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review' } });
     assert.notEqual(result.isError, true);
     assert.deepEqual(JSON.parse(result.content![0].text), { job: 'j_1', agent: 'a_1', provider: 'codex', status: 'succeeded', response: 'looks good', session: 'thread-1', model: 'gpt-x' });
-    assert.deepEqual(waits, [45_000]);
+    assert.equal(waits.length, 1);
+    assert.ok(waits[0] <= 45_000 && waits[0] > 44_000, 'the inline wait counts the time spawn took: ' + waits[0]);
     const detached = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review', wait_ms: 0 } });
     assert.equal(JSON.parse(detached.content![0].text).status, 'queued');
-    assert.deepEqual(waits, [45_000], 'wait_ms 0 returns at once');
+    assert.equal(waits.length, 1, 'wait_ms 0 returns at once');
   } finally { await client.close(); }
 });

@@ -853,7 +853,7 @@ function finishFailedJob(
 
 function withProviderAction(provider: ProviderName, failure: ProviderFailure): ProviderFailure {
   return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
-    ? {...failure,action:loginHint(provider)+'; then use recover with refresh_auth=true.'} : failure;
+    ? {...failure,action:loginHint(provider)+'; then use recover.'} : failure;
 }
 function automaticSubscriptionSafe(provider: ProviderName): boolean {
   const forbidden = provider === 'codex'

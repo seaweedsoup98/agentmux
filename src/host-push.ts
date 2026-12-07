@@ -67,7 +67,7 @@ export class HostPush {
         await this.server.server.notification({
           method: 'notifications/claude/channel',
           params: { content: render(message), meta: meta(message) },
-        } as never).then(() => this.manager.acknowledgeMessages([message.id]), () => this.pushed.delete(message.id)).catch(() => undefined);
+        } as never).catch(() => this.pushed.delete(message.id));
       }
     } catch {
       // The next poll retries; receipts stay in the inbox either way.

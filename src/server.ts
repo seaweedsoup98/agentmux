@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { AgentManager } from './manager.js';
 import { progressLine, type JobProgress } from './progress.js';
-import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type PendingPermission } from './types.js';
+import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession, type PendingPermission } from './types.js';
 import { NeedsInputError } from './model-policy.js';
 import { CHANNEL_CAPABILITY, HostPush } from './host-push.js';
 
@@ -39,7 +39,7 @@ export function brief(job: AgentJob, progress?: JobProgress) {
 
 function permission(p: PendingPermission) {
   return clean({ id: p.id, job: p.jobId, agent: p.agentId, kind: p.toolCall.kind, tool: p.toolCall.title, paths: p.toolCall.paths,
-    input: p.toolCall.input, options: p.options.map(o => o.optionId), expires: p.expiresAt });
+    input: p.toolCall.input, options: p.options.map(o => clean({ id: o.optionId, kind: o.kind, name: o.name !== o.optionId ? o.name : undefined })), expires: p.expiresAt });
 }
 
 function message(m: AgentMessage) {
@@ -85,32 +85,36 @@ export function buildServer(manager: AgentManager): McpServer {
   async function settle(jobIds: string[], timeoutMs: number, ctx: Ctx) {
     const token = ctx.mcpReq._meta?.progressToken;
     let sequence = 0;
-    const result = await manager.wait(jobIds, timeoutMs, {
+    // A canceled call still reports the jobs it started; the jobs keep running.
+    const result = await manager.wait(jobIds, Math.max(0, timeoutMs), {
       signal: ctx.mcpReq.signal,
       ...(token === undefined ? {} : { onProgress: async (jobs: JobProgress[]) => {
         await ctx.mcpReq.notify({ method: 'notifications/progress', params: {
           progressToken: token, progress: ++sequence, message: jobs.map(progressLine).join('\n').slice(0, 4096),
         } } as never);
       } }),
-    });
+    }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0); throw error; });
     return {
       jobs: result.jobs.map((job, index) => brief(job, result.progress[index])),
       ...(result.permissions?.length ? { permissions: result.permissions.map(permission) } : {}),
     };
   }
   const options = ({ timeout_ms, ...input }: { timeout_ms?: number } & Record<string, unknown>) => ({ ...input, timeoutMs: timeout_ms });
+  const remaining = (started: number, waitMs?: number) => (waitMs ?? INLINE_WAIT_MS) - (Date.now() - started);
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, worktree: agent.worktreePath });
 
   server.registerTool('spawn', {
     description: 'Start a coding-agent worker (Codex, Claude Code or AGY) and wait up to wait_ms (default 45s) for its result. Children inherit the caller cwd and access.',
     inputSchema: z.object({ ...spawnItem, wait_ms: waitMs }),
   }, async ({ wait_ms, ...input }, ctx) => {
     try {
+      const started = Date.now();
       const { agent, job } = await manager.spawn(options(input) as never);
       push.arm();
       const continuation = push.continuation();
-      const head = clean({ model: agent.model, worktree: agent.worktreePath });
+      const head = describeAgent(agent);
       if (continuation === 'push' || wait_ms === 0) return text({ ...brief(job), ...head, continuation });
-      const settled = await settle([job.id], wait_ms ?? INLINE_WAIT_MS, ctx as never);
+      const settled = await settle([job.id], remaining(started, wait_ms), ctx as never);
       return text({ ...settled.jobs[0], ...head, ...(settled.permissions ? { permissions: settled.permissions } : {}) });
     } catch (error) { return failure(error); }
   });
@@ -120,16 +124,20 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: z.object({ agents: z.array(z.object(spawnItem)).min(1).max(16), wait_ms: waitMs }),
   }, async ({ agents, wait_ms }, ctx) => {
     try {
+      const started = Date.now();
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
+      const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, error: r.error }]);
+      const ok = results.flatMap(r => r.ok ? [r] : []);
+      if (!ok.length) return text({ jobs: [], errors });
       push.arm();
       const continuation = push.continuation();
-      const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, error: r.error }]);
-      const jobs = results.flatMap(r => r.ok ? [r.job] : []);
-      if (continuation === 'push' || wait_ms === 0 || !jobs.length) {
-        return text(clean({ jobs: jobs.map(job => brief(job)), errors: errors.length ? errors : undefined, continuation }));
+      const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
+      const extra = errors.length ? { errors } : {};
+      if (continuation === 'push' || wait_ms === 0) {
+        return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, continuation });
       }
-      const settled = await settle(jobs.map(job => job.id), wait_ms ?? INLINE_WAIT_MS, ctx as never);
-      return text({ ...settled, ...(errors.length ? { errors } : {}) });
+      const settled = await settle(ok.map(r => r.job.id), remaining(started, wait_ms), ctx as never);
+      return text({ ...settled, jobs: settled.jobs.map(j => ({ ...j, ...heads.get(String(j.job)) })), ...extra });
     } catch (error) { return failure(error); }
   });
 
@@ -139,7 +147,9 @@ export function buildServer(manager: AgentManager): McpServer {
   }, async ({ agent_id, prompt, wait_ms }, ctx) => {
     try {
       const job = await manager.send(agent_id, prompt);
-      if (wait_ms === 0) return text(brief(job));
+      push.arm();
+      const continuation = push.continuation();
+      if (continuation === 'push' || wait_ms === 0) return text({ ...brief(job), continuation });
       const settled = await settle([job.id], wait_ms ?? INLINE_WAIT_MS, ctx as never);
       return text({ ...settled.jobs[0], ...(settled.permissions ? { permissions: settled.permissions } : {}) });
     } catch (error) { return failure(error); }
@@ -159,7 +169,7 @@ export function buildServer(manager: AgentManager): McpServer {
     try {
       return text((await manager.listSessions()).map(s => s.kind === 'external'
         ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host' })
-        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId })));
+        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, worktree: s.worktreePath })));
     } catch (error) { return failure(error); }
   });
 
@@ -179,7 +189,8 @@ export function buildServer(manager: AgentManager): McpServer {
   }, async ({ job_id, mode, prompt, provider, model, effects_checked }) => {
     try {
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
-      return text(brief(job));
+      push.arm();
+      return text({ ...brief(job), continuation: push.continuation() });
     } catch (error) { return failure(error); }
   });
 

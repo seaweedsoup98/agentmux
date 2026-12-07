@@ -89,7 +89,7 @@ export async function resolveProviderModel(
         catalog.ambiguous
           .map((model) => model.id + ' (' + model.displayName + ')')
           .join(', ') +
-        '. Use the models tool to inspect available AGY models.',
+        '. Run agentmux agents models antigravity to see available AGY models.',
     );
   }
 
@@ -105,7 +105,7 @@ export async function resolveProviderModel(
             .join(', ') +
           '.'
         : '') +
-      ' Use the models tool to inspect the current model catalog.',
+      ' Run agentmux agents models to see the current model catalog.',
   );
 }
 
