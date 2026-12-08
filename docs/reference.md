@@ -1,0 +1,222 @@
+# AgentMux reference
+
+[README](../README.md) · [Install](install.md) · **Reference** · [Access and safety](access.md) · [Operations](operations.md)
+
+## MCP tools
+
+The MCP server exposes 12 tools (about 1.5k tokens of definitions):
+
+- `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
+- `send` — continue the same provider-native conversation; the reply arrives the same way
+- `wait` — block up to 45 seconds for jobs (only for `continuation: "wait"` or an overdue result); returns each result or the current activity
+- `list` — list your workers and named host sessions
+- `kill` — cancel a worker's running and queued work and stop it, along with the workers it started
+- `recover` — explicitly retry, resume or hand off an interrupted job (see [Recovery](operations.md#provider-compatibility-and-recovery))
+- `message_send` / `inbox` — messages between workers, their parent (`"parent"`) and named hosts; `inbox` marks what it returns as read
+- `session_register` — optionally name an independently opened host for messaging
+- `providers` — install, sign-in and cooldown state, and remaining quota with `usage=true`
+- `workspace` — status, diff, apply or clean up a worker's isolated worktree (see [Workspace isolation](access.md#workspace-isolation))
+
+Replies are compact JSON: a finished job is its response (or error and recovery action), its native session ID and any warnings; a running job is one activity line. `agentmux doctor` and `agentmux agents list` cover diagnostics and model catalogs from the command line.
+
+## How results arrive
+
+A control tower dispatches work, keeps working or ends its turn, and continues the same conversation when the result arrives. `spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
+
+| Host | `continuation` | How the result arrives |
+|---|---|---|
+| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
+| Codex | `queue` | AgentMux runs `codex queue --thread <id>` for the thread that dispatched the job. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
+| Claude Code with the AgentMux channel | `push` | A channel event (research preview, opt-in; see [Claude Code channel](install.md#claude-code-channel-optional)). |
+| Managed workers, `codex exec`, other MCP clients | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
+
+No hook, daemon or settings change is needed for `background` and `queue`.
+
+Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID, warnings and a bounded result/error preview. It is not a new task and never wakes an agent. When `wait` (or an inline reply) already returned the result to that caller, the receipt is marked read, so the result is not delivered twice. If the control tower finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
+
+Managed workers wait up to 45 seconds in the call (below the 60-second tool timeout of common MCP clients) and then call `wait` until the job finishes. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
+
+There is no separate AgentMux user-facing monitor or session UI.
+
+## Agents and models
+
+### Registered agents
+
+Register the agents you want to use once, in the Windows tray or from the CLI. Registration asks each agent for its own model and thought-level list (no prompt, no quota) and requires a default model:
+
+```bash
+agentmux agents register antigravity --model "gemini 4 neon" --thought high
+agentmux agents register codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "5.6 luna"
+agentmux agents disable claude
+agentmux agents list
+```
+
+Other agent commands:
+
+```text
+agentmux agents probe <kind> [--transport t]       Read the live model catalog (no prompt is sent)
+agentmux agents register <kind> --model <name> [--thought <level>] [--transport acp|app-server|cli]
+agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]
+agentmux agents enable|disable|remove|refresh <kind>
+agentmux agents role-default <role> --thought <level> | --clear
+agentmux agents worker-mcp claude|codex agentmux|user
+```
+
+Agent kinds are `antigravity` (`agy`), `codex` and `claude`. Without a registry (`~/.agentmux/agents.json`) AgentMux keeps the v0.2 behaviour: every installed provider is usable through its headless CLI.
+
+### Informal model names
+
+For registered agents, model names are matched against the list the agent itself reports (Claude Code on the CLI transport uses a built-in list and also accepts full model ids such as `claude-opus-5-5`):
+
+```text
+"gemini 4 neon", "agy gemini 4 neon high"   -> gemini-4-neon (+ thought level high)
+"6 luna", "codex 6 luna"                     -> gpt-6-luna
+"opus", "claude opus 5.5"                    -> the Opus entry
+```
+
+Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "gemini 4" matches several AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the control tower asks you to choose. A name missing from a cached catalog refreshes it once (catalogs older than 10 minutes) before asking back.
+
+## Transports and native sessions
+
+| Provider | Transport (registered agents) | Native session |
+| --- | --- | --- |
+| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` |
+| Codex | Codex app-server (official JSON-RPC) | `thread_id` |
+| Claude Code | headless CLI (`claude -p`); `claude-agent-acp` optional | `session_id` |
+
+With the ACP and app-server transports, one agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. The CLI transport starts a process per turn and resumes the native session by ID. Tool calls, plans, context-window usage and cost are recorded on the job and in the state's event journal; `wait` shows the current activity.
+
+Without a registry, providers run through their headless CLIs:
+
+| Provider | CLI | Native session ID |
+| --- | --- | --- |
+| Codex | `codex exec --json ... -` | `thread_id` |
+| Claude Code | `claude -p --output-format stream-json --verbose` | `session_id` |
+| Antigravity | `agy --input-format stream-json --output-format stream-json` | `conversation_id` |
+
+Job results include the provider-native session ID. Use the native provider to inspect a completed conversation if supported; do not resume the same active session from two places.
+
+## Main agent and subagents
+
+AgentMux does not hard-code one model as the main agent. When a team has no `supervisorAgentId`, the interactive MCP host is the control tower:
+
+```text
+You
+ |
+Codex UI                 <- external supervisor
+ |
+agentmux team
+ |- Claude reviewer
+ |- Antigravity implementer
+ `- Codex researcher
+```
+
+A managed agent can also supervise children. Provider subprocesses inherit `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE`. If that coding agent starts its configured AgentMux MCP server, nested `spawn` automatically creates children inside the same team (up to 4 levels deep), and `message_send` to `"parent"` reaches the agent that started it. Independent batches automatically get a team. Named roles are lightweight session metadata, not persistent templates.
+
+Managed agents are team-scoped; see [Team scope](access.md#team-scope).
+
+### Example prompts
+
+Once AgentMux is registered in your host, ask the host agent naturally. The host stays the control tower:
+
+```text
+Use Codex as the control tower.
+Ask Claude Code to review the API design.
+Ask Antigravity to inspect the implementation for edge cases.
+Wait for both and summarize the disagreements.
+```
+
+```text
+Spawn two Antigravity agents to review this repository independently.
+Use one Codex agent to compare their findings, then report the consensus.
+```
+
+```text
+Delegate the implementation to Claude Code in an isolated worktree.
+Have Codex review the resulting diff before applying it to the main workspace.
+```
+
+## Messaging
+
+### Between agents
+
+Direct `send` is available to the external control tower and to managed agents for their descendants or their own session; peers in a team use messages. A worker reports to whoever started it with `message_send(to_agent_id="parent", ...)`. A managed agent must not wait on its own turn or an ancestor.
+
+```text
+message_send(
+  to_agent_id="<peer>",
+  message="I changed the repository interface. Rebase your implementation on it.",
+  wake=false
+)
+```
+
+Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox; `inbox` returns unread messages and marks them read. For a managed worker only, `wake=true` queues the next turn even when busy, and the turn carries the message. A `wake=true` message whose wake turn never started returns to the inbox. Independent external hosts use inbox delivery without a new turn.
+
+### Independently opened native hosts
+
+Open two independent native host processes with the same AgentMux state, for example Codex and AGY. In each host, ask naturally:
+
+- Codex: "Register this session as optimizer for communication with other agents."
+- AGY: "Register this session as reviewer and wait for a message."
+- Codex: "Send reviewer a message asking it to check my formulation."
+- AGY: "Send the counterexample to optimizer."
+
+The harness uses `session_register(name, provider)`, `list`, `message_send(to_agent_id, message)` (ID or unique session name) and `inbox(wait_ms)`. Registration binds an address to the current MCP connection, not a provider's native conversation ID. A shared MCP connection serving multiple native chats cannot distinguish those chats. Use separate native host processes, verify distinct mailbox IDs, and use an explicit `session_id` to reconnect a mailbox after its previous owner exits. The process-presence hint is not proof of an active model.
+
+An independent host can wait in its MCP inbox for up to 60 seconds per call; a user-authorized bounded receive loop can repeat that wait. Messages remain unread until `inbox` returns them. A disconnected or idle host receives durable mailbox messages on its next MCP request. Standard MCP cannot promise an unsolicited new model turn in every native UI. `wake=true` is available only for managed workers; for independently launched hosts it stores the message and reports that no wake was launched. No native-session takeover, simulated keyboard input, provider-specific private API, background model polling or automatic reply loop is used.
+
+### Event journal
+
+Lifecycle transitions (spawns, jobs, messages, workspace integration, provider progress) are appended to an ordered, bounded event journal in the state file. It records metadata only, not message bodies or provider output.
+
+## CLI
+
+```text
+agentmux                 Start the MCP stdio server
+agentmux setup           Direct MCP and personal skills for installed hosts
+agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
+agentmux broker stop     Stop only an idle broker
+agentmux wait <job...> [--any] [--timeout-s N] [--state F]   Block until the jobs finish, then print their results
+agentmux usage capture-claude        Optional native statusline stdin feed
+agentmux plugins [install|status]    Optional native plugins
+agentmux agents ...      Registered agents (see above)
+agentmux tray-snapshot --json [--usage]   Tray status document
+agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray
+agentmux tray uninstall | start
+```
+
+`agentmux --help` prints the full list.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `AGENTMUX_HOME` | Directory for state, worktrees and settings (default `~/.agentmux`) |
+| `AGENTMUX_STATE_PATH` | Explicit state file path |
+| `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker |
+| `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
+| `AGENTMUX_CLAUDE_CHANNEL=1` | Push results to Claude Code as channel events (set by `setup --claude-channel`) |
+| `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) |
+| `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH` | Absolute provider executable overrides |
+| `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS` | Pacing and timeout of the real-provider smoke run |
+
+`AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE` are set by AgentMux for managed workers; do not set them yourself.
+
+## Design principles
+
+1. Keep the existing Codex, Claude Code or other MCP-host UI.
+2. Treat main vs subagent as a session relationship, not a model property.
+3. Preserve native provider sessions instead of flattening everything into stateless API calls.
+4. Make workspace isolation optional; `auto` only isolates concurrent writers.
+5. Keep the core small. Worktrees, messaging policy and richer supervision sit above provider adapters.
+
+## Deliberate non-goals
+
+To keep the runtime small, AgentMux intentionally does not add:
+
+- a separate multi-agent UI — the existing Codex, Claude Code or Antigravity UI stays in control
+- a workflow/task-DAG DSL — nested agents, `send` and messages cover ownership without another orchestration language
+- tracked delegations or event-stream tools — they were removed in 0.5 to keep the tool list small
+- automatic worktree merging — the control tower explicitly inspects and applies isolated changes
+- provider-specific workflow abstractions in the core — provider adapters stop at execution/session/progress normalization

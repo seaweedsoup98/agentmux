@@ -57,7 +57,7 @@ test('a host replaces an idle broker of the old protocol; observers and busy bro
     const execution = await BrokerExecutionController.create(statePath);
     assert.ok(idle.seen.includes('stop-idle'));
     assert.notEqual(execution.owner.pid, 4242);
-    assert.equal(BROKER_PROTOCOL, 6);
+    assert.equal(BROKER_PROTOCOL, 7);
   } finally {
     await stopIdleBroker(statePath).catch(() => undefined);
     await idle.close().catch(() => undefined);

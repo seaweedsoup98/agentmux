@@ -14,10 +14,10 @@ import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
-import { ACP_PACKAGES, acpCommand, acpLaunchArgs, loadRegistry, registryPath } from './agents.js';
+import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
-import { accessFor, allowOnceDecision, ceilingPolicy, createPermission, outsideWorkspace, rejectDecision, settlePermission } from './permissions.js';
-import type { NormalizedUpdate, PermissionDecision, PermissionRequest, TurnTransport } from './transport.js';
+import { answerPermission, type PermissionAnswer } from './permissions.js';
+import type { NormalizedUpdate, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
   AgentJob,
@@ -171,18 +171,6 @@ export class JobRuntime {
           if (head?.id !== job.id) return undefined;
           if (!firstRun && !agent.nativeSessionId) {
             finishFailedJob(state,agent,job,makeFailure('SESSION_NOT_FOUND','preflight','runtime','Previous turn did not produce a resumable session'),prompt,checkpoint);
-            return undefined;
-          }
-          // A turn queued to ask for a permission decision is not run once the request was decided or expired.
-          const asked = job.messageId ? state.messages[job.messageId] : undefined;
-          const request = state.permissions?.[asked?.permissionId ?? ''];
-          if (asked?.kind === 'permission_request' && (request?.status !== 'pending' || Date.parse(request.expiresAt) <= Date.now())) {
-            const now = new Date().toISOString();
-            job.status = 'canceled'; job.finishedAt = now; job.request = undefined; job.error = 'Permission request was already settled';
-            if (agent.activeJobId === job.id) agent.activeJobId = undefined;
-            if (!agent.activeJobId) agent.status = 'idle';
-            agent.updatedAt = now;
-            appendEvent(state, { type: 'job.canceled', createdAt: now, teamId: agent.teamId, agentId: agent.id, jobId: job.id, detail: { reason: job.error } });
             return undefined;
           }
         }
@@ -476,6 +464,7 @@ export class JobRuntime {
       launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
+      ...(kind === 'acp' ? { mode: acpModeFor(selected.provider, selected.access) } : {}),
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       ...(mcpServers?.length ? { mcpServers } : {}),
       ...(isolateMcp ? { isolateMcp } : {}),
@@ -493,7 +482,10 @@ export class JobRuntime {
           job.activity = { label: 'native session connected', at: checkpoint.updatedAt };
         });
       },
-      onPermission: (permission) => this.decidePermission(selected, jobId, permission),
+      // AGY's --sandbox (acpLaunchArgs) contains the commands it runs below full access.
+      onPermission: (permission) => flusher.permission(permission, answerPermission({
+        access: selected.access, cwd: selected.cwd, sandboxedCommands: kind === 'acp' && selected.provider === 'antigravity',
+      }, permission)),
     });
     await flusher.close();
     const sessionMismatch = !firstRun && Boolean(result.nativeSessionId && selected.nativeSessionId && result.nativeSessionId !== selected.nativeSessionId);
@@ -518,9 +510,8 @@ export class JobRuntime {
       const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
       job.response = failure ? checkpoint.partialResponse : result.response ?? checkpoint.partialResponse;
       job.stderr = !ok && result.stderr.trim() ? redactDiagnostic(result.stderr, 8192) : undefined;
-      const warnings = [...runWarnings, ...result.configWarnings];
+      const warnings = [...flusher.denialWarnings(), ...runWarnings, ...result.configWarnings];
       if (warnings.length) job.warnings = warnings.slice(0, 8);
-      job.pendingPermissionId = undefined;
       if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
       if (failure && !canceled) {
         finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
@@ -540,50 +531,6 @@ export class JobRuntime {
       appendEvent(state,{type:canceled?'job.canceled':'job.succeeded',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,
         detail:canceled?{error:job.error!}:{transport:kind,...(result.stopReason?{stopReason:result.stopReason}:{})}});
     });
-  }
-
-  /** Ceiling first; otherwise the parent decides through permission_respond. */
-  private async decidePermission(agent: AgentSession, jobId: string, original: PermissionRequest): Promise<PermissionDecision> {
-    // A change outside the worker's workspace needs full access, whatever the tool kind.
-    const request = !original.requires && accessFor(original) !== 'read-only' && outsideWorkspace(agent.cwd, original.toolCall.locations)
-      ? { ...original, requires: 'full' as const } : original;
-    const policy = ceilingPolicy(agent.access, request);
-    if (policy) {
-      await this.store.transaction(state => {
-        appendEvent(state,{type:'permission.resolved',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId:agent.id,jobId,
-          detail:{automatic:true,reason:policy.reason,outcome:policy.decision.outcome==='selected'?policy.decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
-      }).catch(() => undefined);
-      return policy.decision;
-    }
-    // A sandbox escalation (Codex outside its sandbox, AGY BypassSandbox) always asks again.
-    const escalates = Boolean(request.requires) || /"BypassSandbox"\s*:\s*true/.test(JSON.stringify(request.toolCall.rawInput ?? null));
-    const remembered = escalates ? undefined : (await this.store.load().catch(() => undefined))?.agents[agent.id]?.approvedKinds;
-    if (remembered?.includes(request.toolCall.kind ?? 'tool')) {
-      const decision = allowOnceDecision(request);
-      await this.store.transaction(state => {
-        appendEvent(state,{type:'permission.resolved',createdAt:new Date().toISOString(),teamId:agent.teamId,agentId:agent.id,jobId,
-          detail:{automatic:true,reason:'approved earlier for this session',outcome:decision.outcome==='selected'?decision.optionId:'cancelled',...(request.toolCall.kind?{toolKind:request.toolCall.kind}:{})}});
-      }).catch(() => undefined);
-      return decision;
-    }
-    const created = await this.store.transaction(state => createPermission(state, {
-      agentId: agent.id, jobId, request, ownerMode: this.owner.mode, ownerPid: this.owner.pid, ownerInstanceId: this.owner.instanceId,
-    }));
-    if (!created) return rejectDecision(request);
-    void this.scan();
-    for (;;) {
-      await delay(300);
-      if (this.closing) return rejectDecision(request);
-      const state = await this.store.load().catch(() => undefined);
-      if (!state) continue; // transient read error: keep waiting
-      const live = state?.permissions?.[created.id];
-      const job = state?.jobs[jobId];
-      const stillWaiting = live?.status === 'pending' && Date.parse(live.expiresAt) > Date.now() && job && isPendingJob(job) && !job.cancelRequestedAt && !this.closing;
-      if (stillWaiting) continue;
-      const settled = await this.store.transaction(s => settlePermission(s, created.id)).catch(() => undefined);
-      if (settled?.decision) return settled.decision;
-      if (!settled && !state.permissions?.[created.id]) return rejectDecision(request);
-    }
   }
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
@@ -726,7 +673,8 @@ class NativeUpdateFlusher {
   private activity?: { label: string; state?: string };
   private plan?: { content: string; status: string }[];
   private usage?: { used: number; size: number; cost?: { amount: number; currency: string } };
-  private events: { type: 'provider.tool_started' | 'provider.tool_completed' | 'provider.progress'; detail: Record<string, string | number | boolean | null> }[] = [];
+  private events: { type: 'provider.tool_started' | 'provider.tool_completed' | 'provider.progress' | 'permission.resolved'; detail: Record<string, string | number | boolean | null> }[] = [];
+  private readonly denials: string[] = [];
   private readonly toolsStarted = new Set<string>();
   private readonly toolsDone = new Set<string>();
   /** Titles seen per tool call: a tool_call_update often carries only the id and status. */
@@ -774,6 +722,26 @@ class NativeUpdateFlusher {
       case 'usage': this.usage = { used: update.used, size: update.size, ...(update.cost ? { cost: update.cost } : {}) }; break;
       default: return;
     }
+    this.schedule();
+  }
+
+  /** Record how a permission request was answered; denials become the job's warnings. */
+  permission(request: PermissionRequest, answer: PermissionAnswer): PermissionAnswer['decision'] {
+    const label = redactDiagnostic(request.toolCall.title ?? request.toolCall.kind ?? 'tool', 120);
+    this.events.push({ type: 'permission.resolved', detail: { provider: this.agent.provider, label, allowed: answer.allowed, reason: answer.reason,
+      ...(request.toolCall.kind ? { toolKind: request.toolCall.kind } : {}) } });
+    if (!answer.allowed && this.denials.length < 5) this.denials.push(label + ' (' + answer.reason + ')');
+    this.schedule();
+    return answer.decision;
+  }
+
+  denialWarnings(): string[] {
+    if (!this.denials.length) return [];
+    const ending = this.agent.provider === 'antigravity' ? ' AGY ends its turn when a request is denied, so its answer may be missing.' : '';
+    return ['AgentMux denied what ' + this.agent.access + ' access does not cover: ' + this.denials.join('; ') + '.' + ending];
+  }
+
+  private schedule(): void {
     this.dirty = true;
     if (!this.timer) {
       this.timer = setTimeout(() => { this.timer = undefined; this.chain = this.chain.then(() => this.flush()); }, 750);
@@ -796,7 +764,7 @@ class NativeUpdateFlusher {
       const agent = state.agents[this.agentId], job = state.jobs[this.jobId];
       if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.ownerInstanceId) return;
       const at = new Date().toISOString();
-      if (activity && !job.pendingPermissionId) job.activity = { ...activity, at };
+      if (activity) job.activity = { ...activity, at };
       if (plan) job.plan = plan;
       if (usage) job.contextUsage = { ...usage, at };
       job.checkpoint = { ...(job.checkpoint ?? { updatedAt: at }), ...(text ? { partialResponse: redactDiagnostic(text, 65536) } : {}), toolActivity: Boolean(job.checkpoint?.toolActivity || toolActivity), updatedAt: at };

@@ -71,28 +71,6 @@ test('busy sessions serialize durable wake and follow-up turns in FIFO order', a
   });
 });
 
-test('a queued permission turn is skipped when the request was settled before it could run', async () => {
-  await fixture(async (manager, store, cwd) => {
-    const { agent, job } = await manager.spawn({ provider: 'codex', prompt: 'first', cwd, access: 'read-only' });
-    await until(async () => Boolean((await store.load()).jobs[job.id]?.startedAt));
-    await store.transaction(state => {
-      const running = state.jobs[job.id];
-      state.permissions = { ...state.permissions, perm_x: { id: 'perm_x', agentId: 'a_child', jobId: 'j_child', recipientId: agent.id, status: 'approved',
-        toolCall: {}, options: [], createdAt: running.createdAt, expiresAt: running.createdAt } as never };
-      state.messages.msg_perm_perm_x = { id: 'msg_perm_perm_x', fromAgentId: 'a_child', toAgentId: agent.id, body: 'ask', createdAt: running.createdAt,
-        wakeRequested: true, wakeJobId: 'j_permwake', kind: 'permission_request', permissionId: 'perm_x', readAt: running.createdAt } as never;
-      state.jobs.j_permwake = { id: 'j_permwake', agentId: agent.id, status: 'queued', createdAt: running.createdAt, messageId: 'msg_perm_perm_x',
-        request: { prompt: 'second', firstRun: false }, ownerMode: running.ownerMode, ownerPid: running.ownerPid, ownerInstanceId: running.ownerInstanceId } as never;
-    });
-    await until(async () => (await store.load()).jobs.j_permwake.status === 'canceled');
-    const persisted = await store.load();
-    assert.equal(persisted.jobs.j_permwake.startedAt, undefined);
-    assert.ok(persisted.messages.msg_perm_perm_x.readAt, 'a settled request stays read');
-    assert.doesNotMatch(await readFile(join(cwd, 'trace.txt'), 'utf8'), /second/);
-    assert.equal(persisted.agents[agent.id].activeJobId, undefined);
-  });
-});
-
 test('kill cancels queued turns and confirms the active turn has exited', async () => {
   await fixture(async (manager, store, cwd) => {
     const { agent, job } = await manager.spawn({ provider: 'codex', prompt: 'slow', cwd, access: 'read-only' });

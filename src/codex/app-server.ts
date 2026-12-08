@@ -1,7 +1,7 @@
 import { AcpConnection, AcpError, type AcpLaunch } from '../acp/connection.js';
 import type { AgentCatalog, CatalogChoice } from '../acp/catalog.js';
 import type {
-  AcpTurnRequest, AcpTurnResult, NormalizedUpdate, PermissionDecision, PermissionOption, PermissionRequest, TurnTransport,
+  AcpTurnRequest, AcpTurnResult, NormalizedUpdate, TurnTransport,
 } from '../transport.js';
 import type { AccessMode } from '../types.js';
 import { codexWorkerConfig } from '../worker-mcp.js';
@@ -31,6 +31,10 @@ const LABEL = 'Codex app-server';
 const INIT_TIMEOUT = 60_000;
 const MODEL_LIST_TIMEOUT = 30_000;
 const THREAD_TIMEOUT = 120_000;
+/** Codex starts MCP servers when a thread opens and fixes the model's tools when a turn starts, so
+ * the first turn waits this long for the AgentMux server (Codex's own startup timeout is 10 s). */
+const MCP_STARTUP_TIMEOUT = 15_000;
+const AGENTMUX_SERVER = 'agentmux';
 const TURN_START_TIMEOUT = 120_000;
 const INTERRUPT_TIMEOUT = 10_000;
 const CANCEL_GRACE = 5_000;
@@ -43,15 +47,11 @@ const OPT_OUT_NOTIFICATIONS = [
 ];
 
 type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
-type ApprovalPolicy = 'on-request' | 'never';
 
+/** The worker's access level is its sandbox. Workers run with approval policy "never" at every
+ * level: an action the sandbox blocks comes back to Codex as an error and the turn goes on. */
 export function sandboxForAccess(access: AccessMode): SandboxMode {
   return access === 'read-only' ? 'read-only' : access === 'full' ? 'danger-full-access' : 'workspace-write';
-}
-
-/** Approvals must reach the parent (onPermission) except for full access. */
-export function approvalPolicyForAccess(access: AccessMode): ApprovalPolicy {
-  return access === 'full' ? 'never' : 'on-request';
 }
 
 export interface CodexModel { id: string; displayName: string; description?: string; hidden: boolean; efforts: string[]; defaultEffort?: string; isDefault: boolean }
@@ -72,15 +72,10 @@ interface ActiveTurn {
   completed: Map<string, any>;
   onCompleted?: (turn: any) => void;
   errorMessage?: string;
-  fileChanges: Map<string, string[]>;
   canceled: boolean;
   timedOut: boolean;
   interruptSent: boolean;
-  /** Resolves when the turn is canceled or timed out, so pending approvals are answered. */
-  aborted: Promise<void>;
-  abort: () => void;
   onUpdate?: (update: NormalizedUpdate) => void;
-  onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
   cancel: () => void;
 }
 
@@ -94,6 +89,9 @@ interface Entry {
   catalogWarning?: string;
   active?: ActiveTurn;
   idleTimer?: ReturnType<typeof setTimeout>;
+  /** MCP server startup reported by Codex, keyed by thread ID and server name. */
+  mcpStartup: Map<string, { status: string; error?: string }>;
+  mcpWaiters: Set<() => void>;
 }
 
 class TaggedError extends Error {
@@ -167,16 +165,14 @@ export class CodexAppServerPool implements TurnTransport {
     if (entry.catalogWarning) warnings.push(entry.catalogWarning);
 
     let killTimer: ReturnType<typeof setTimeout> | undefined;
-    let abort!: () => void;
-    const aborted = new Promise<void>((resolve) => { abort = resolve; });
     const active: ActiveTurn = {
-      jobId: request.jobId, streamed: new Map(), emittedAny: false, completed: new Map(), fileChanges: new Map(),
-      canceled: startup.canceled, timedOut: false, interruptSent: false, aborted, abort,
-      onUpdate: request.onUpdate, onPermission: request.onPermission,
+      jobId: request.jobId, streamed: new Map(), emittedAny: false, completed: new Map(),
+      canceled: startup.canceled, timedOut: false, interruptSent: false,
+      onUpdate: request.onUpdate,
       cancel: () => { active.canceled = true; requestCancel(); },
     };
     const requestCancel = () => {
-      active.abort();
+      for (const check of entry.mcpWaiters) check();
       this.sendInterrupt(entry, active);
       if (!killTimer) {
         killTimer = setTimeout(() => entry.conn.kill(), CANCEL_GRACE);
@@ -229,7 +225,6 @@ export class CodexAppServerPool implements TurnTransport {
     } finally {
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      active.abort();
       entry.active = undefined;
       this.byJob.delete(request.jobId);
       if (!entry.conn.alive) {
@@ -274,7 +269,7 @@ export class CodexAppServerPool implements TurnTransport {
     if (existing && existing.conn.alive && existing.launchKey === request.launchKey) return existing;
     if (existing) await this.closeAgent(request.agentId);
     const conn = new AcpConnection(request.launch, { label: LABEL });
-    const entry: Entry = { conn, launchKey: request.launchKey, init: undefined, catalog: emptyCatalog(), models: new Map() };
+    const entry: Entry = { conn, launchKey: request.launchKey, init: undefined, catalog: emptyCatalog(), models: new Map(), mcpStartup: new Map(), mcpWaiters: new Set() };
     this.wire(entry);
     conn.onExit(() => { if (this.entries.get(request.agentId) === entry) this.entries.delete(request.agentId); });
     this.entries.set(request.agentId, entry);
@@ -302,23 +297,27 @@ export class CodexAppServerPool implements TurnTransport {
     const common = {
       cwd: request.launch.cwd,
       sandbox: sandboxForAccess(request.access),
-      approvalPolicy: approvalPolicyForAccess(request.access),
+      approvalPolicy: 'never',
       approvalsReviewer: 'user',
       ...(request.model ? { model: request.model } : {}),
     };
-    const config = request.isolateMcp ? await this.workerConfig(entry, request, warnings) : undefined;
-    // Worker isolation is a context saving, not a reason to fail the turn: a Codex that rejects
-    // the overrides runs the thread with the user's own configuration.
+    const config = await this.workerConfig(entry, request, warnings);
+    let overridden = false;
+    // The overrides are not a reason to fail the turn: a Codex that rejects them runs the thread
+    // with the user's own configuration.
     const open = async (method: string, params: Record<string, unknown>) => {
       if (!config) return entry.conn.request(method, params, THREAD_TIMEOUT);
       try {
-        return await entry.conn.request(method, { ...params, config }, THREAD_TIMEOUT);
+        const opened = await entry.conn.request(method, { ...params, config }, THREAD_TIMEOUT);
+        overridden = true;
+        return opened;
       } catch (error) {
         // Only a JSON-RPC error about the configuration: after a timeout Codex may still open
         // the thread, and a session error (thread not found) is not the overrides' fault.
         if (!entry.conn.alive || !(error instanceof AcpError) || error.code === undefined
-            || !/config|mcp_servers|feature|plugin|transport/i.test(error.message)) throw error;
-        warnings.push('Codex rejected the worker MCP overrides (' + message(error) + '); this Codex worker loads your own MCP servers.');
+            || !/config|mcp_servers|feature|plugin|transport|approval/i.test(error.message)) throw error;
+        warnings.push('Codex rejected the worker MCP overrides (' + message(error) + '); this Codex worker uses your own MCP configuration'
+          + ' and may be refused AgentMux tools.');
         return entry.conn.request(method, params, THREAD_TIMEOUT);
       }
     };
@@ -336,6 +335,8 @@ export class CodexAppServerPool implements TurnTransport {
       if (typeof result?.thread?.id !== 'string') throw new TaggedError('thread/start returned no thread ID', 'protocol');
       entry.threadId = result.thread.id;
     }
+    // The approval override is set exactly when the thread has an AgentMux server.
+    if (overridden && config?.['mcp_servers.agentmux.default_tools_approval_mode']) await this.awaitMcpServer(entry, AGENTMUX_SERVER, warnings);
     if (typeof result?.model === 'string') entry.catalog.current.model = result.model;
     if (typeof result?.reasoningEffort === 'string') entry.catalog.current.thoughtLevel = result.reasoningEffort;
     else if (entry.catalog.current.model) {
@@ -344,14 +345,36 @@ export class CodexAppServerPool implements TurnTransport {
     }
   }
 
-  /** Overrides for a worker that loads only AgentMux, from the user's effective config. */
+  /** Waits until Codex reports the thread's MCP server as started or failed: a turn that starts
+   * earlier runs without that server's tools. */
+  private async awaitMcpServer(entry: Entry, name: string, warnings: string[]): Promise<void> {
+    const key = entry.threadId + '/' + name;
+    const settled = () => { const s = entry.mcpStartup.get(key); return s && s.status !== 'starting' ? s : undefined; };
+    let wake = () => {};
+    const timer = new Promise<void>((resolve) => { const t = setTimeout(resolve, MCP_STARTUP_TIMEOUT); t.unref(); wake = () => { clearTimeout(t); resolve(); }; });
+    // A cancel or timeout before the prompt is sent ends the wait too.
+    const check = () => { if (settled() || entry.active?.canceled || entry.active?.timedOut) wake(); };
+    entry.mcpWaiters.add(check);
+    try {
+      check();
+      await Promise.race([timer, entry.conn.exited]);
+    } finally { entry.mcpWaiters.delete(check); }
+    const state = settled();
+    if (!entry.conn.alive || state?.status === 'ready') return;
+    warnings.push(state
+      ? 'The AgentMux server did not start in this Codex worker (' + (state.error ?? state.status) + '); it runs without AgentMux tools.'
+      : 'The AgentMux server had not started in this Codex worker after ' + MCP_STARTUP_TIMEOUT / 1000 + ' s; this turn may run without AgentMux tools.');
+  }
+
+  /** Overrides for a worker (see codexWorkerConfig), from the user's effective config. */
   private async workerConfig(entry: Entry, request: AcpTurnRequest, warnings: string[]): Promise<Record<string, unknown> | undefined> {
     try {
       const read = await entry.conn.request('config/read', { cwd: request.launch.cwd }, THREAD_TIMEOUT);
-      return codexWorkerConfig(read?.config, request.mcpServers?.[0]);
+      return codexWorkerConfig(read?.config, request.mcpServers?.[0], Boolean(request.isolateMcp));
     } catch (error) {
       if (!entry.conn.alive) throw new TaggedError(message(error), 'exited');
-      warnings.push('Could not read the Codex configuration (' + message(error) + '); this Codex worker loads your own MCP servers.');
+      warnings.push('Could not read the Codex configuration (' + message(error) + '); this Codex worker uses your own MCP configuration'
+        + ' and may be refused AgentMux tools.');
       return undefined;
     }
   }
@@ -393,6 +416,11 @@ export class CodexAppServerPool implements TurnTransport {
     };
     const emit = (active: ActiveTurn, update: NormalizedUpdate) => { try { active.onUpdate?.(update); } catch { /* listener errors never break the turn */ } };
 
+    conn.onNotification('mcpServer/startupStatus/updated', (params) => {
+      if (typeof params?.threadId !== 'string' || typeof params?.name !== 'string' || typeof params?.status !== 'string') return;
+      entry.mcpStartup.set(params.threadId + '/' + params.name, { status: params.status, ...(typeof params.error === 'string' ? { error: params.error } : {}) });
+      for (const check of entry.mcpWaiters) check();
+    });
     conn.onNotification('turn/completed', (params) => {
       const active = entry.active;
       const turn = params?.turn;
@@ -413,9 +441,6 @@ export class CodexAppServerPool implements TurnTransport {
       if (!active || !item || typeof item.type !== 'string') return;
       if (item.type === 'agentMessage') { this.startMessage(active, String(item.id), emit); return; }
       if (item.type === 'reasoning') { emit(active, { kind: 'thought' }); return; }
-      if (item.type === 'fileChange' && Array.isArray(item.changes)) {
-        active.fileChanges.set(String(item.id), item.changes.map((c: any) => c?.path).filter((p: unknown): p is string => typeof p === 'string'));
-      }
       const update = toolUpdate(item, 'started');
       if (update) emit(active, update);
     });
@@ -472,12 +497,14 @@ export class CodexAppServerPool implements TurnTransport {
       emit(active, { kind: 'config', catalog: entry.catalog });
     });
 
-    conn.onRequest('item/commandExecution/requestApproval', (params) => this.approveCommand(entry, params));
-    conn.onRequest('item/fileChange/requestApproval', (params) => this.approveFileChange(entry, params));
-    conn.onRequest('item/permissions/requestApproval', (params) => this.approvePermissions(entry, params));
-    conn.onRequest('execCommandApproval', (params) => this.approveLegacy(entry, params, 'exec'));
-    conn.onRequest('applyPatchApproval', (params) => this.approveLegacy(entry, params, 'patch'));
-    // No human is attached: questions get no answers and MCP elicitations are declined.
+    // Workers run with approval policy "never", so Codex does not ask; anything it asks anyway is
+    // declined. No human is attached: questions get no answers and MCP elicitations are declined.
+    conn.onRequest('item/commandExecution/requestApproval', async () => ({ decision: 'decline' }));
+    conn.onRequest('item/fileChange/requestApproval', async () => ({ decision: 'decline' }));
+    conn.onRequest('item/permissions/requestApproval', async () => ({ permissions: {}, scope: 'turn' }));
+    const legacyDenied = { decision: { denied: { rejection: 'AgentMux workers run without approvals' } } };
+    conn.onRequest('execCommandApproval', async () => legacyDenied);
+    conn.onRequest('applyPatchApproval', async () => legacyDenied);
     conn.onRequest('item/tool/requestUserInput', async () => ({ answers: {} }));
     conn.onRequest('mcpServer/elicitation/request', async () => ({ action: 'decline', content: null, _meta: null }));
   }
@@ -488,115 +515,7 @@ export class CodexAppServerPool implements TurnTransport {
     if (active.lastMessageItem !== undefined && active.emittedAny) emit(active, { kind: 'message', text: '\n\n' });
     active.lastMessageItem = itemId;
   }
-
-  /** Route an approval through onPermission. Returns the selected option ID, or undefined when
-   * declined, unanswered, canceled or invalid. `turnAborted` tells cancel apart from decline. */
-  private async ask(entry: Entry, params: any, request: PermissionRequest): Promise<{ optionId?: string; turnAborted: boolean }> {
-    const active = entry.active;
-    if (!active || !active.onPermission || params?.threadId !== active.threadId) return { turnAborted: !active };
-    if (active.canceled || active.timedOut) return { turnAborted: true };
-    let decision: PermissionDecision | undefined;
-    try {
-      decision = await Promise.race([active.onPermission(request), active.aborted.then(() => undefined)]);
-    } catch { decision = undefined; }
-    if (active.canceled || active.timedOut) return { turnAborted: true };
-    if (!decision || decision.outcome !== 'selected' || !request.options.some((o) => o.optionId === decision.optionId)) return { turnAborted: false };
-    return { optionId: decision.optionId, turnAborted: false };
-  }
-
-  private async approveCommand(entry: Entry, params: any): Promise<{ decision: string }> {
-    const command = typeof params?.command === 'string' ? params.command : undefined;
-    const request: PermissionRequest = {
-      toolCall: {
-        toolCallId: String(params?.approvalId ?? params?.itemId ?? ''),
-        title: command ?? (typeof params?.reason === 'string' ? params.reason : 'Run command'),
-        kind: 'execute',
-        ...(typeof params?.cwd === 'string' ? { locations: [{ path: params.cwd }] } : {}),
-        rawInput: compactObject({ command, cwd: params?.cwd, reason: params?.reason, kind: params?.kind, networkApprovalContext: params?.networkApprovalContext }),
-      },
-      options: STANDARD_OPTIONS,
-      // Under approvalPolicy on-request an approved command runs outside the sandbox.
-      requires: 'full',
-    };
-    const answer = await this.ask(entry, params, request);
-    return { decision: answer.optionId ?? (answer.turnAborted ? 'cancel' : 'decline') };
-  }
-
-  private async approveFileChange(entry: Entry, params: any): Promise<{ decision: string }> {
-    const paths = entry.active?.fileChanges.get(String(params?.itemId)) ?? [];
-    const request: PermissionRequest = {
-      toolCall: {
-        toolCallId: String(params?.itemId ?? ''),
-        title: paths.length ? 'Edit ' + paths.slice(0, 3).join(', ') + (paths.length > 3 ? ' (+' + (paths.length - 3) + ')' : '') : 'Apply file changes',
-        kind: 'edit',
-        ...(paths.length ? { locations: paths.map((path) => ({ path })) } : {}),
-        rawInput: compactObject({ reason: params?.reason, grantRoot: params?.grantRoot }),
-      },
-      options: STANDARD_OPTIONS,
-      // A grant root allows writes outside the workspace for the rest of the session.
-      ...(params?.grantRoot ? { requires: 'full' as const } : {}),
-    };
-    const answer = await this.ask(entry, params, request);
-    return { decision: answer.optionId ?? (answer.turnAborted ? 'cancel' : 'decline') };
-  }
-
-  private async approvePermissions(entry: Entry, params: any): Promise<{ permissions: Record<string, unknown>; scope: 'turn' | 'session' }> {
-    const requested = params?.permissions ?? {};
-    const request: PermissionRequest = {
-      toolCall: {
-        toolCallId: String(params?.itemId ?? ''),
-        title: typeof params?.reason === 'string' && params.reason ? params.reason : 'Grant additional permissions',
-        kind: 'other',
-        ...(typeof params?.cwd === 'string' ? { locations: [{ path: params.cwd }] } : {}),
-        rawInput: compactObject({ permissions: requested, cwd: params?.cwd, reason: params?.reason }),
-      },
-      options: PERMISSION_OPTIONS,
-      requires: 'full',
-    };
-    const answer = await this.ask(entry, params, request);
-    if (answer.optionId !== 'grant_turn' && answer.optionId !== 'grant_session') return { permissions: {}, scope: 'turn' };
-    const granted: Record<string, unknown> = {};
-    if (requested.network) granted.network = requested.network;
-    if (requested.fileSystem) granted.fileSystem = requested.fileSystem;
-    return { permissions: granted, scope: answer.optionId === 'grant_session' ? 'session' : 'turn' };
-  }
-
-  /** Legacy (v1) approval requests; v2 clients normally receive the item/* variants. */
-  private async approveLegacy(entry: Entry, params: any, kind: 'exec' | 'patch'): Promise<{ decision: unknown }> {
-    const active = entry.active;
-    const shaped = { ...params, threadId: params?.conversationId };
-    const files = kind === 'patch' && params?.fileChanges && typeof params.fileChanges === 'object' ? Object.keys(params.fileChanges) : [];
-    const command = kind === 'exec' && Array.isArray(params?.command) ? params.command.join(' ') : undefined;
-    const request: PermissionRequest = {
-      toolCall: {
-        toolCallId: String(params?.approvalId ?? params?.callId ?? ''),
-        title: command ?? (files.length ? 'Edit ' + files.slice(0, 3).join(', ') : 'Apply file changes'),
-        kind: kind === 'exec' ? 'execute' : 'edit',
-        ...(files.length ? { locations: files.map((path) => ({ path })) } : {}),
-        rawInput: compactObject({ command: params?.command, cwd: params?.cwd, reason: params?.reason }),
-      },
-      options: STANDARD_OPTIONS,
-      ...(kind === 'exec' || params?.grantRoot ? { requires: 'full' as const } : {}),
-    };
-    const answer = active ? await this.ask(entry, shaped, request) : { turnAborted: true };
-    if (answer.optionId === 'accept') return { decision: 'approved' };
-    if (answer.optionId === 'acceptForSession') return { decision: 'approved_for_session' };
-    if (answer.turnAborted) return { decision: 'abort' };
-    return { decision: { denied: { rejection: 'Declined by the AgentMux parent agent' } } };
-  }
 }
-
-const STANDARD_OPTIONS: PermissionOption[] = [
-  { optionId: 'accept', name: 'Allow once', kind: 'allow_once' },
-  { optionId: 'acceptForSession', name: 'Allow for this session', kind: 'allow_always' },
-  { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
-];
-
-const PERMISSION_OPTIONS: PermissionOption[] = [
-  { optionId: 'grant_turn', name: 'Grant for this turn', kind: 'allow_once' },
-  { optionId: 'grant_session', name: 'Grant for this session', kind: 'allow_always' },
-  { optionId: 'decline', name: 'Decline', kind: 'reject_once' },
-];
 
 // ---------------------------------------------------------------------------
 // Helpers

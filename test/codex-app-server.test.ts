@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  CodexAppServerPool, approvalPolicyForAccess, sandboxForAccess,
+  CodexAppServerPool, sandboxForAccess,
 } from '../src/codex/app-server.js';
 import { codexWorkerConfig } from '../src/worker-mcp.js';
-import type { AcpTurnRequest, NormalizedUpdate, PermissionRequest } from '../src/transport.js';
+import type { AcpTurnRequest, NormalizedUpdate } from '../src/transport.js';
 
 /** Fake `codex app-server`: newline-delimited JSON-RPC over stdio speaking the subset AgentMux uses.
  * Every client message is appended to the log file (argv[2]) with the server pid. The prompt text
@@ -41,6 +41,18 @@ function message(threadId, turnId, itemId, text, phase, stream = true) {
   notify('item/started', { threadId, turnId, startedAtMs: Date.now(), item: { type: 'agentMessage', id: itemId, text: '', phase } });
   if (stream) for (const part of text.match(/.{1,4}/gs) || []) notify('item/agentMessage/delta', { threadId, turnId, itemId, delta: part });
   notify('item/completed', { threadId, turnId, completedAtMs: Date.now(), item: { type: 'agentMessage', id: itemId, text, phase } });
+}
+// Like Codex: MCP servers start after the thread opens and report their startup; FAKE_CODEX_MCP
+// chooses how the AgentMux one ends (ready by default, "failed", or "silent" for never).
+function startMcp(threadId, p) {
+  if (!p.config || !p.config['mcp_servers.agentmux.default_tools_approval_mode']) return;
+  const mode = process.env.FAKE_CODEX_MCP || 'ready';
+  notify('mcpServer/startupStatus/updated', { threadId, name: 'agentmux', status: 'starting', error: null, failureReason: null });
+  if (mode === 'silent') return;
+  setTimeout(() => {
+    appendFileSync(log, JSON.stringify({ pid: process.pid, method: 'mcp-' + mode }) + '\n');
+    notify('mcpServer/startupStatus/updated', { threadId, name: 'agentmux', status: mode, error: mode === 'failed' ? 'handshaking with MCP server failed' : null, failureReason: null });
+  }, 150);
 }
 function complete(threadId, turnId, status, error = null) {
   running = undefined;
@@ -110,13 +122,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     case 'config/read':
       if (process.env.FAKE_CODEX_CONFIG === 'fail') return fail('config unreadable');
       return reply({ config: { mcp_servers: { notion: { url: 'https://n' }, 'bad.name': { command: 'x' }, agentmux: { command: 'old-node', args: ['/old/dist/index.js'] } } }, origins: {}, layers: null });
-    case 'thread/start':
+    case 'thread/start': {
       // Like Codex, a key for an unknown server name is an invalid server entry.
       if (process.env.FAKE_CODEX_CONFIG === 'reject' && p.config) return fail('invalid transport in mcp_servers.x');
-      return reply(threadResult('thr-' + process.pid + '-' + (++threads), p));
+      const id = 'thr-' + process.pid + '-' + (++threads);
+      reply(threadResult(id, p));
+      return startMcp(id, p);
+    }
     case 'thread/resume':
       if (p.threadId === 'missing') return fail('thread not found: missing');
-      return reply(threadResult(p.threadId, p));
+      reply(threadResult(p.threadId, p));
+      return startMcp(p.threadId, p);
     case 'turn/start': {
       const turnId = 'turn-' + (++turns);
       running = { threadId: p.threadId, turnId, prompt: p.input[0].text };
@@ -165,13 +181,10 @@ function turn(fx: Fixture, overrides: Partial<AcpTurnRequest> & { prompt: string
   };
 }
 
-test('access modes map to app-server sandbox and approval policy', () => {
+test('access modes map to the app-server sandbox', () => {
   assert.equal(sandboxForAccess('read-only'), 'read-only');
   assert.equal(sandboxForAccess('workspace-write'), 'workspace-write');
   assert.equal(sandboxForAccess('full'), 'danger-full-access');
-  assert.equal(approvalPolicyForAccess('read-only'), 'on-request');
-  assert.equal(approvalPolicyForAccess('workspace-write'), 'on-request');
-  assert.equal(approvalPolicyForAccess('full'), 'never');
 });
 
 test('probe initializes and reads the paginated model catalog without a thread or turn', async () => {
@@ -227,7 +240,7 @@ test('new thread streams messages, tools, plan and usage and applies model and e
     const log = await readLog(fx);
     const start = log.find((m) => m.method === 'thread/start');
     assert.equal(start.params.sandbox, 'workspace-write');
-    assert.equal(start.params.approvalPolicy, 'on-request');
+    assert.equal(start.params.approvalPolicy, 'never');
     assert.equal(start.params.approvalsReviewer, 'user');
     assert.equal(start.params.model, 'gpt-b');
     assert.equal(start.params.cwd, fx.root);
@@ -265,7 +278,7 @@ test('process and thread are reused across turns; a fresh process resumes the th
     const resume = log.find((m) => m.method === 'thread/resume');
     assert.equal(resume.params.threadId, first.nativeSessionId);
     assert.equal(resume.params.sandbox, 'read-only');
-    assert.equal(resume.params.approvalPolicy, 'on-request');
+    assert.equal(resume.params.approvalPolicy, 'never');
     assert.equal(resume.params.excludeTurns, true);
     assert.equal(log.filter((m) => m.method === 'turn/start').at(-1).params.effort, undefined);
 
@@ -281,52 +294,27 @@ test('process and thread are reused across turns; a fresh process resumes the th
   } finally { await cleanup(fx, pool); }
 });
 
-test('approval requests round-trip through onPermission and map decisions', async () => {
+test('approval requests are declined at once: the sandbox is the limit and no one is asked', async () => {
   const fx = await fixture();
   const pool = new CodexAppServerPool();
   try {
-    const seen: PermissionRequest[] = [];
-    const answers = ['accept', 'decline', 'grant_session'];
-    const result = await pool.runTurn(turn(fx, {
-      prompt: 'approve',
-      onPermission: async (request) => { seen.push(request); return { outcome: 'selected', optionId: answers[seen.length - 1] }; },
-    }));
+    // approvalPolicy "never" means Codex should not ask; a request that still arrives is declined.
+    const result = await pool.runTurn(turn(fx, { prompt: 'approve' }));
     assert.equal(result.error, undefined);
-    const replies = JSON.parse(result.response!);
-    assert.deepEqual(replies.cmd, { decision: 'accept' });
-    assert.deepEqual(replies.file, { decision: 'decline' });
-    assert.deepEqual(replies.perm, { permissions: { network: { enabled: true } }, scope: 'session' });
-    assert.deepEqual(replies.input, { answers: {} });
-    assert.equal(seen.length, 3);
-    assert.equal(seen[0].toolCall.kind, 'execute');
-    assert.equal(seen[0].toolCall.title, 'npm install');
-    assert.deepEqual(seen[0].options.map((o) => [o.optionId, o.kind]), [['accept', 'allow_once'], ['acceptForSession', 'allow_always'], ['decline', 'reject_once']]);
-    assert.equal(seen[1].toolCall.kind, 'edit');
-    assert.deepEqual(seen[1].toolCall.locations, [{ path: 'src/x.ts' }]);
-    assert.deepEqual(seen[2].options.map((o) => o.optionId), ['grant_turn', 'grant_session', 'decline']);
-
-    // Cancelled or invalid decisions decline; a missing handler declines too.
-    const declined = await pool.runTurn(turn(fx, {
-      prompt: 'approve', nativeSessionId: result.nativeSessionId,
-      onPermission: async (request) => request.options[0].optionId === 'accept' ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: 'bogus' },
-    }));
-    const declinedReplies = JSON.parse(declined.response!);
-    assert.deepEqual(declinedReplies.cmd, { decision: 'decline' });
-    assert.deepEqual(declinedReplies.file, { decision: 'decline' });
-    assert.deepEqual(declinedReplies.perm, { permissions: {}, scope: 'turn' });
+    assert.deepEqual(JSON.parse(result.response!), {
+      cmd: { decision: 'decline' }, file: { decision: 'decline' }, perm: { permissions: {}, scope: 'turn' }, input: { answers: {} },
+    });
   } finally { await cleanup(fx, pool); }
 });
 
-test('cancel interrupts the turn and answers a pending approval with cancel', async () => {
+test('cancel interrupts a running turn', async () => {
   const fx = await fixture();
   const pool = new CodexAppServerPool();
   try {
-    let asked = false;
-    // The parent never answers: cancel must resolve the pending approval.
-    const request = turn(fx, { prompt: 'approve-hang', onPermission: () => { asked = true; return new Promise(() => undefined); } });
+    const request = turn(fx, { prompt: 'approve-hang' });
     const running = pool.runTurn(request);
-    for (let i = 0; i < 100 && !asked; i++) await delay(20);
-    assert.ok(asked);
+    const answered = async () => (await readLog(fx).catch(() => [])).some((m) => m.method === 'approval-answer');
+    for (let i = 0; i < 100 && !(await answered()); i++) await delay(20);
     assert.equal(pool.activeCount(), 1);
     assert.equal(pool.cancel('unknown-job'), false);
     assert.equal(pool.cancel(request.jobId), true);
@@ -335,7 +323,7 @@ test('cancel interrupts the turn and answers a pending approval with cancel', as
     assert.equal(result.stopReason, 'cancelled');
     assert.equal(result.error, undefined);
     const log = await readLog(fx);
-    assert.deepEqual(log.find((m) => m.method === 'approval-answer').params, { decision: 'cancel' });
+    assert.deepEqual(log.find((m) => m.method === 'approval-answer').params, { decision: 'decline' });
     const interrupt = log.find((m) => m.method === 'turn/interrupt');
     assert.equal(interrupt.params.threadId, result.nativeSessionId);
     assert.equal(interrupt.params.turnId, 'turn-1');
@@ -447,19 +435,24 @@ test('an isolated Codex worker turns off the user servers, plugins and apps and 
     assert.deepEqual(result.configWarnings, []);
     const log = await readLog(fx);
     assert.equal(log.find((m) => m.method === 'config/read').params.cwd, fx.root);
+    // Codex fixes the model's tools when a turn starts: the prompt waits for the AgentMux server.
+    assert.ok(log.findIndex((m) => m.method === 'mcp-ready') < log.findIndex((m) => m.method === 'turn/start'), 'turn/start after the server is ready');
     assert.deepEqual(log.find((m) => m.method === 'thread/start').params.config, {
       'features.apps': false, 'features.plugins': false, 'mcp_servers.notion.enabled': false,
       'mcp_servers.agentmux.command': 'node', 'mcp_servers.agentmux.args': ['/new/dist/index.js'],
       'mcp_servers.agentmux.env': { AGENTMUX_AGENT_ID: 'a_1' }, 'mcp_servers.agentmux.enabled': true,
+      'mcp_servers.agentmux.default_tools_approval_mode': 'approve',
     });
     // Resuming on a fresh process applies the same overrides.
     const resumed = await pool.runTurn(turn(fx, { prompt: 'two', nativeSessionId: result.nativeSessionId, access: 'read-only', isolateMcp: true, mcpServers: [server] }));
     assert.equal(resumed.error, undefined);
     assert.equal((await readLog(fx)).find((m) => m.method === 'thread/resume').params.config['features.plugins'], false);
-    // Without isolation the user's configuration is left alone.
+    // Without isolation the user's configuration is left alone, except that the user's own
+    // AgentMux entry runs its tools without asking (nobody is there to approve them).
     await pool.closeAll();
     await pool.runTurn(turn(fx, { prompt: 'three', agentId: 'codex-2' }));
-    assert.equal((await readLog(fx)).filter((m) => m.method === 'thread/start').at(-1).params.config, undefined);
+    assert.deepEqual((await readLog(fx)).filter((m) => m.method === 'thread/start').at(-1).params.config,
+      { 'mcp_servers.agentmux.default_tools_approval_mode': 'approve' });
   } finally { await cleanup(fx, pool); }
 });
 
@@ -472,7 +465,7 @@ test('a Codex that rejects the worker overrides or cannot read its config runs w
       const result = await pool.runTurn(turn(fx, { prompt: 'one', launch, isolateMcp: true }));
       assert.equal(result.error, undefined, mode);
       assert.equal(result.response, 'echo:one');
-      assert.match(result.configWarnings.join(' '), /this Codex worker loads your own MCP servers/);
+      assert.match(result.configWarnings.join(' '), /this Codex worker uses your own MCP configuration and may be refused AgentMux tools/);
       const starts = (await readLog(fx)).filter((m) => m.method === 'thread/start');
       assert.equal(starts.at(-1).params.config, undefined, mode);
     } finally { await cleanup(fx, pool); }
@@ -493,6 +486,33 @@ test('a session error on resume is not blamed on the worker overrides and is not
 test('codexWorkerConfig leaves a URL-based agentmux entry and unaddressable names alone', () => {
   const server = { name: 'agentmux', command: 'node', args: ['x'], env: [] };
   assert.deepEqual(codexWorkerConfig({ mcp_servers: { agentmux: { url: 'http://h' }, 'a.b': {}, ok_1: {} } }, server),
-    { 'features.apps': false, 'features.plugins': false, 'mcp_servers.ok_1.enabled': false });
+    { 'features.apps': false, 'features.plugins': false, 'mcp_servers.ok_1.enabled': false, 'mcp_servers.agentmux.default_tools_approval_mode': 'approve' });
   assert.deepEqual(codexWorkerConfig(undefined, undefined), { 'features.apps': false, 'features.plugins': false });
+  // Not isolated: only the approval mode of an AgentMux entry the user already has; never a half-made entry.
+  assert.deepEqual(codexWorkerConfig({ mcp_servers: { agentmux: { command: 'x' } } }, server, false), { 'mcp_servers.agentmux.default_tools_approval_mode': 'approve' });
+  assert.equal(codexWorkerConfig({ mcp_servers: {} }, server, false), undefined);
+});
+
+test('a failed AgentMux server leaves a warning, and cancel ends the wait for one that never reports', async () => {
+  for (const mode of ['failed', 'silent']) {
+    const fx = await fixture();
+    const pool = new CodexAppServerPool();
+    const server = { name: 'agentmux', command: 'node', args: ['/new/dist/index.js'], env: [] };
+    try {
+      const launch = { command: process.execPath, args: [fx.script, fx.log], cwd: fx.root, env: { ...process.env, FAKE_CODEX_MCP: mode } };
+      const request = turn(fx, { prompt: 'one', launch, isolateMcp: true, mcpServers: [server] });
+      const running = pool.runTurn(request);
+      // Canceling ends a wait for a server that never reports, without sending the prompt.
+      if (mode === 'silent') { await delay(500); assert.equal(pool.cancel(request.jobId), true); }
+      const result = await running;
+      if (mode === 'failed') {
+        assert.equal(result.response, 'echo:one');
+        assert.match(result.configWarnings.join(' '), /did not start in this Codex worker \(handshaking with MCP server failed\); it runs without AgentMux tools/);
+      } else {
+        assert.equal(result.canceled, true);
+        assert.match(result.error ?? '', /before the prompt was sent/);
+        assert.equal((await readLog(fx)).some((m) => m.method === 'turn/start'), false);
+      }
+    } finally { await cleanup(fx, pool); }
+  }
 });

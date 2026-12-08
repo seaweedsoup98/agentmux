@@ -39,14 +39,14 @@ async function setup(defaults: { model?: string; thoughtLevel?: string } = {}) {
   process.env.PATH = bin + delimiter + (previous ?? '');
   const manager = await AgentManager.create(new StateStore(statePath));
   manager.attachMcp();
-  return { manager, cwd, restore: async () => { await manager.shutdown(); process.env.PATH = previous; } };
+  return { manager, cwd, statePath, restore: async () => { await manager.shutdown(); process.env.PATH = previous; } };
 }
 
 async function finish(manager: AgentManager, jobId: string, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const result = await manager.wait([jobId], 2000);
-    if (!result.timedOut && !result.permissions) return result;
+    if (!result.timedOut) return result;
     if (Date.now() > deadline) throw new Error('job did not finish: ' + jobId);
   }
 }
@@ -111,58 +111,35 @@ test('ACP worker: registered default model and role thought level apply when no 
     assert.equal(agent.effort, 'high');
     const done = (await finish(manager, job.id)).jobs[0];
     assert.equal(done.status, 'succeeded', done.error);
-    assert.match(done.response ?? '', /^echo m-alpha\/high\/plan\//);
+    // Read-only AGY stays in default mode; its plan mode writes a plan file and waits for approval.
+    assert.match(done.response ?? '', /^echo m-alpha\/high\/default\//);
   } finally { await restore(); }
 });
 
-test('ACP worker: permission requests go to the parent, and the access ceiling rejects writes for read-only workers', async () => {
-  const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
+test('ACP worker: permission requests are answered from the access level without asking anyone', async () => {
+  const { manager, cwd, statePath, restore } = await setup({ model: 'm-alpha' });
   try {
-    const { job } = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
-    let asked;
-    for (let i = 0; i < 40 && !asked; i++) asked = (await manager.wait([job.id], 1000)).permissions;
-    assert.ok(asked?.length, 'wait should surface the pending permission');
-    assert.equal(asked![0].toolCall.kind, 'edit');
-    assert.deepEqual(asked![0].toolCall.paths, ['README.md']);
-    assert.ok(!asked![0].options.some((o) => o.optionId === 'always'), 'allow_always would let a workspace-write worker skip later checks');
-    assert.ok(asked![0].options.some((o) => o.optionId === 'ok'));
-    assert.equal((await manager.permissionList()).length, 1);
-    await manager.permissionRespond(asked![0].id, 'ok');
+    const { agent, job } = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
     const done = (await finish(manager, job.id)).jobs[0];
     assert.equal(done.status, 'succeeded', done.error);
+    // An edit inside the workspace, allowed once (never "always", which would stop the agent asking).
     assert.equal(done.response, 'decision=ok');
-    assert.equal((await manager.permissionList()).length, 0);
+    assert.equal(done.warnings, undefined);
+
+    const escape = await manager.send(agent.id, 'PERMISSION BYPASS please');
+    const escaped = (await finish(manager, escape.id)).jobs[0];
+    assert.equal(escaped.response, 'decision=no');
+    assert.match(escaped.warnings?.[0] ?? '', /^AgentMux denied what workspace-write access does not cover: Edit README\.md \(asks to leave the sandbox\)\. AGY ends its turn/);
 
     const ro = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'read-only' });
     const rejected = (await finish(manager, ro.job.id)).jobs[0];
     assert.equal(rejected.response, 'decision=no');
-  } finally { await restore(); }
-});
+    assert.match(rejected.warnings?.[0] ?? '', /Edit README\.md \(read-only access does not cover edit\)/);
 
-test("ACP worker: a remembered approval answers the same worker's later requests of that kind", async () => {
-  const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
-  try {
-    const { agent, job } = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
-    let asked;
-    for (let i = 0; i < 40 && !asked; i++) asked = (await manager.wait([job.id], 1000)).permissions;
-    await manager.permissionRespond(asked![0].id, 'ok', true);
-    assert.equal((await finish(manager, job.id)).jobs[0].response, 'decision=ok');
-    const again = await manager.send(agent.id, 'PERMISSION please');
-    const second = await manager.wait([again.id], 15000);
-    assert.equal(second.permissions, undefined, 'the parent is not asked again');
-    assert.match(second.jobs[0].response ?? '', /^decision=(ok|always)$/);
-    const escalation = await manager.send(agent.id, 'PERMISSION BYPASS please');
-    let escalated;
-    for (let i = 0; i < 40 && !escalated; i++) escalated = (await manager.wait([escalation.id], 1000)).permissions;
-    assert.ok(escalated?.length, 'a sandbox escalation is asked again');
-    await manager.permissionRespond(escalated![0].id, 'no');
-    assert.equal((await finish(manager, escalation.id)).jobs[0].response, 'decision=no');
-
-    const other = await manager.spawn({ provider: 'antigravity', prompt: 'PERMISSION please', cwd, access: 'workspace-write' });
-    let otherAsked;
-    for (let i = 0; i < 40 && !otherAsked; i++) otherAsked = (await manager.wait([other.job.id], 1000)).permissions;
-    assert.ok(otherAsked?.length, 'another worker still asks');
-    await manager.permissionRespond(otherAsked![0].id, 'no');
+    const state = await new StateStore(statePath).load();
+    const decisions = state.events.filter((e) => e.type === 'permission.resolved').map((e) => [e.jobId, e.detail?.allowed]);
+    assert.deepEqual(decisions, [[job.id, true], [escape.id, false], [ro.job.id, false]]);
+    assert.equal(Object.values(state.messages).filter((m) => (m as { kind?: string }).kind === 'permission_request').length, 0);
   } finally { await restore(); }
 });
 

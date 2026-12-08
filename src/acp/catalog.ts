@@ -263,22 +263,3 @@ function nearest(query: string[], models: CatalogChoice[]): CatalogChoice[] {
   }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
   return (ranked.length ? ranked.map((x) => x.m) : models).slice(0, 8);
 }
-
-/** Modes that grant more than workspace-write; never chosen for a restricted access ceiling. */
-const FULL_ACCESS_MODE = [/bypass/, /full.?access/, /^full$/, /yolo/, /danger/, /skip.?permission/, /dont.?ask/];
-
-/** Pick the agent mode that best matches an AgentMux access mode. */
-export function modeForAccess(access: 'read-only' | 'workspace-write' | 'full', modes: CatalogChoice[]): CatalogChoice | undefined {
-  const matches = (pattern: RegExp, mode: CatalogChoice) => pattern.test(mode.value.toLowerCase()) || pattern.test(mode.name.toLowerCase());
-  const eligible = access === 'full' ? modes : modes.filter((m) => !FULL_ACCESS_MODE.some((p) => matches(p, m)));
-  const patterns = access === 'read-only'
-    ? [/^plan$/, /read.?only/, /plan/, /^ask$/]
-    : access === 'full'
-      ? [...FULL_ACCESS_MODE, /^auto$/, /accept.?edits/]
-      : [/accept.?edits/, /workspace/, /^agent$/, /^default$/];
-  for (const pattern of patterns) {
-    const hit = eligible.find((m) => matches(pattern, m));
-    if (hit) return hit;
-  }
-  return undefined;
-}

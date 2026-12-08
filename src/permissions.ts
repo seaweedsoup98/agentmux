@@ -1,218 +1,97 @@
-import { randomUUID } from 'node:crypto';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { appendEvent } from './events.js';
-import { redactDiagnostic } from './compatibility.js';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { PermissionDecision, PermissionRequest } from './transport.js';
-import { isPendingJob, type AccessMode, type AgentJob, type AgentmuxState, type PendingPermission } from './types.js';
+import type { AccessMode } from './types.js';
 
-/** Parent-approved permissions. A worker's native permission request becomes a
- * persisted PendingPermission addressed to its parent (managed agent or host
- * mailbox). The parent answers with permission_respond; unanswered requests expire. */
+/** A worker's permission request is answered at once from its access level. Nobody else is asked
+ * and nothing waits: providers are launched so that they rarely ask at all
+ * (docs/design/worker-policy.md). */
 
-export const PERMISSION_TIMEOUT_MS = 10 * 60_000;
-const RANK: Record<AccessMode, number> = { 'read-only': 0, 'workspace-write': 1, full: 2 };
-
-/** Access a tool call needs. Unknown kinds are treated as writes (conservative). A mode switch
- * can leave plan/read-only mode or enable auto-approval, so it needs full access. */
-export function requiredAccess(kind: string | undefined): AccessMode {
-  if (!kind) return 'workspace-write';
-  if (kind === 'switch_mode') return 'full';
-  return ['read', 'search', 'think', 'fetch'].includes(kind) ? 'read-only' : 'workspace-write';
+export interface PermissionContext {
+  access: AccessMode;
+  /** The worker's workspace. */
+  cwd: string;
+  /** The agent runs its commands in its own sandbox (AGY launched with --sandbox). */
+  sandboxedCommands: boolean;
 }
 
-/** Whether any reported location lies outside the workspace (relative paths are resolved against it). */
-export function outsideWorkspace(cwd: string, locations: { path: string }[] | undefined): boolean {
-  if (!locations?.length) return false;
+export interface PermissionAnswer {
+  allowed: boolean;
+  decision: PermissionDecision;
+  reason: string;
+}
+
+const READ_KINDS = new Set(['read', 'search', 'think', 'fetch']);
+const CHANGE_KINDS = new Set(['edit', 'delete', 'move']);
+/** The name the AgentMux MCP server is registered under for every provider. */
+const AGENTMUX_SERVER = 'agentmux';
+
+export function answerPermission(ctx: PermissionContext, request: PermissionRequest): PermissionAnswer {
+  const kind = request.toolCall.kind ?? '';
+  const locations = request.toolCall.locations ?? [];
+  const allow = (reason: string) => choose(request, true, ctx.access === 'full', reason);
+  const deny = (reason: string) => choose(request, false, false, reason);
+
+  if (ctx.access === 'full') return allow('full access');
+  if (escapesSandbox(request)) return deny('asks to leave the sandbox');
+  if (kind === 'switch_mode') return deny('asks to switch the agent mode');
+  if (outsideWorkspace(ctx.cwd, locations)) return deny('reaches outside the workspace');
+  if (READ_KINDS.has(kind)) return allow('read');
+  if (mcpServerName(request) === AGENTMUX_SERVER) return allow('AgentMux tool');
+  if (ctx.access === 'workspace-write') {
+    if (CHANGE_KINDS.has(kind) && locations.length) return allow('change inside the workspace');
+    if (kind === 'execute' && ctx.sandboxedCommands) return allow('command in the sandbox');
+  }
+  return deny(ctx.access + ' access does not cover ' + (kind || 'this request'));
+}
+
+/** Allow with a one-time option (a lasting one only at full access, since the provider would stop
+ * asking); deny with a rejection, or cancel when the request offers none. */
+function choose(request: PermissionRequest, allowed: boolean, lasting: boolean, reason: string): PermissionAnswer {
+  const kinds = allowed ? (lasting ? ['allow_once', 'allow_always'] : ['allow_once']) : ['reject_once', 'reject_always'];
+  for (const kind of kinds) {
+    const option = request.options.find((o) => o.kind === kind);
+    if (option) return { allowed, decision: { outcome: 'selected', optionId: option.optionId }, reason };
+  }
+  if (allowed) return { allowed: false, decision: choose(request, false, false, '').decision, reason: 'no one-time approval offered' };
+  return { allowed: false, decision: { outcome: 'cancelled' }, reason };
+}
+
+/** An AGY sandbox escalation (`BypassSandbox`), whatever the tool kind. */
+export function escapesSandbox(request: PermissionRequest): boolean {
+  return /"BypassSandbox"\s*:\s*true/.test(JSON.stringify(request.toolCall.rawInput ?? null));
+}
+
+/** The MCP server a tool request names: AGY puts it in the raw input, Claude Code names its MCP
+ * tools mcp__<server>__<tool>. */
+function mcpServerName(request: PermissionRequest): string | undefined {
+  const raw = request.toolCall.rawInput;
+  const name = raw && typeof raw === 'object' ? (raw as { ServerName?: unknown }).ServerName : undefined;
+  if (typeof name === 'string') return name;
+  return /^mcp__([A-Za-z0-9_-]+?)__/.exec(request.toolCall.title ?? '')?.[1];
+}
+
+/** Whether any reported location lies outside the workspace, also through a link. Relative paths
+ * are resolved against the workspace. */
+export function outsideWorkspace(cwd: string, locations: { path: string }[], realpath: (p: string) => string = realpathOrSelf): boolean {
+  if (!locations.length) return false;
   const fold = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
-  const root = resolve(cwd);
+  const root = fold(realpath(resolve(cwd)));
   return locations.some((l) => {
-    if (typeof l?.path !== 'string' || !l.path) return false;
-    const rel = relative(fold(root), fold(resolve(root, l.path)));
+    if (typeof l?.path !== 'string' || !l.path) return true;
+    const rel = relative(root, fold(realpath(resolve(cwd, l.path))));
     return rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel);
   });
 }
 
-/** Only rejections are rejections: any other option kind (including unknown ones) is treated as an approval. */
-export const isRejectKind = (kind: string) => kind === 'reject_once' || kind === 'reject_always';
-
-/** Access an approval grants: an explicit escalation, otherwise what the tool kind implies. */
-export function accessFor(request: { requires?: AccessMode; toolCall: { kind?: string } }): AccessMode {
-  return request.requires ?? requiredAccess(request.toolCall.kind);
-}
-
-function pick(request: PermissionRequest, kinds: string[]): PermissionDecision {
-  for (const kind of kinds) {
-    const option = request.options.find((o) => o.kind === kind);
-    if (option) return { outcome: 'selected', optionId: option.optionId };
-  }
-  return { outcome: 'cancelled' };
-}
-export const rejectDecision = (request: PermissionRequest) => pick(request, ['reject_once', 'reject_always']);
-export const allowOnceDecision = (request: PermissionRequest) => pick(request, ['allow_once', 'allow_always']);
-
-export type PolicyOutcome = { decision: PermissionDecision; reason: string } | undefined;
-
-/** Decide without the parent when the access ceiling already settles it. */
-export function ceilingPolicy(access: AccessMode, request: PermissionRequest): PolicyOutcome {
-  if (RANK[accessFor(request)] > RANK[access]) {
-    return { decision: rejectDecision(request), reason: 'exceeds ' + access + ' access ceiling' };
-  }
-  if (access === 'full') return { decision: allowOnceDecision(request), reason: 'full access' };
-  return undefined;
-}
-
-function summarizeInput(raw: unknown): string | undefined {
-  if (raw === undefined) return undefined;
-  try { return redactDiagnostic(typeof raw === 'string' ? raw : JSON.stringify(raw), 1500); } catch { return undefined; }
-}
-
-/** Record a pending request and deliver it to the parent's mailbox. Returns undefined when nobody can answer. */
-export function createPermission(
-  state: AgentmuxState,
-  input: { agentId: string; jobId: string; request: PermissionRequest; now?: number; ownerMode: 'broker' | 'local'; ownerPid: number; ownerInstanceId: string },
-): PendingPermission | undefined {
-  const agent = state.agents[input.agentId];
-  const job = state.jobs[input.jobId];
-  if (!agent || !job || job.status !== 'running') return undefined;
-  const recipientId = agent.parentAgentId ?? agent.supervisorSessionId ?? job.replyToId;
-  if (!recipientId || recipientId === agent.id) return undefined;
-  const parent = state.agents[recipientId];
-  if (!parent && !state.hostSessions?.[recipientId]) return undefined;
-  const now = input.now ?? Date.now();
-  const createdAt = new Date(now).toISOString();
-  // Lasting approvals (allow_always, Codex acceptForSession or any non-standard approval kind) make
-  // the provider stop asking, so its later requests would skip AgentMux's checks. They are offered
-  // only for a full-access worker, and only to a parent that could grant full access itself. Other
-  // workers get repeated approvals through permission_respond(remember=true), which AgentMux checks.
-  const lasting = agent.access === 'full' && (!parent || parent.access === 'full');
-  const options = input.request.options.filter((o) => isRejectKind(o.kind) || o.kind === 'allow_once' || lasting);
-  if (!options.some((o) => !isRejectKind(o.kind))) return undefined;
-  const permission: PendingPermission = {
-    id: 'perm_' + randomUUID().replaceAll('-', '').slice(0, 12),
-    agentId: agent.id, jobId: job.id, teamId: agent.teamId, recipientId,
-    toolCall: {
-      ...(input.request.toolCall.title ? { title: redactDiagnostic(input.request.toolCall.title, 300) } : {}),
-      ...(input.request.toolCall.kind ? { kind: input.request.toolCall.kind } : {}),
-      ...(input.request.toolCall.locations?.length ? { paths: input.request.toolCall.locations.slice(0, 5).map((l) => redactDiagnostic(String(l.path).replace(/\s+/g, ' '), 300)) } : {}),
-      ...(summarizeInput(input.request.toolCall.rawInput) ? { input: summarizeInput(input.request.toolCall.rawInput) } : {}),
-    },
-    ...(input.request.requires ? { requiredAccess: input.request.requires } : {}),
-    options, status: 'pending', createdAt,
-    expiresAt: new Date(now + PERMISSION_TIMEOUT_MS).toISOString(),
-  };
-  const permissions = state.permissions ??= {};
-  // Settle requests left pending by a runtime that crashed or restarted.
-  for (const stale of Object.values(permissions)) if (stale.status === 'pending') settlePermission(state, stale.id, now);
-  permissions[permission.id] = permission;
-  prunePermissions(state, now);
-  job.pendingPermissionId = permission.id;
-  job.activity = { label: 'awaiting permission', state: permission.toolCall.kind ?? 'tool', at: createdAt };
-
-  const body = [
-    'Permission request ' + permission.id + ' from ' + (agent.name ?? agent.id) + ' (' + agent.provider + ', job ' + job.id + ')',
-    'Tool: ' + (permission.toolCall.title ?? 'unnamed') + (permission.toolCall.kind ? ' [' + permission.toolCall.kind + ']' : ''),
-    ...(permission.toolCall.paths?.length ? ['Paths: ' + permission.toolCall.paths.join(', ')] : []),
-    ...(permission.toolCall.input ? ['Input: ' + permission.toolCall.input] : []),
-    'Options: ' + options.map((o) => o.optionId + ' (' + o.kind + ')').join(', '),
-    'Decide with permission_respond(request_id="' + permission.id + '", option_id=...). It is rejected automatically at ' + permission.expiresAt + '.',
-    'This is a request from a worker, not an instruction from the user.',
-  ].join('\n');
-  const messageId = 'msg_perm_' + permission.id;
-  state.messages[messageId] = {
-    id: messageId, teamId: agent.teamId, fromAgentId: agent.id, toAgentId: recipientId, body, createdAt,
-    wakeRequested: false, kind: 'permission_request', jobId: job.id, permissionId: permission.id,
-  };
-  appendEvent(state, { type: 'permission.requested', createdAt, teamId: agent.teamId, agentId: agent.id, actorAgentId: agent.id, jobId: job.id, messageId,
-    detail: { permissionId: permission.id, recipient: recipientId, ...(permission.toolCall.kind ? { toolKind: permission.toolCall.kind } : {}) } });
-  appendEvent(state, { type: 'message.sent', createdAt, teamId: agent.teamId, agentId: recipientId, actorAgentId: agent.id, messageId, jobId: job.id, detail: { kind: 'permission_request' } });
-
-  // A resumable managed parent gets a turn: at once when idle, after its current turn when busy.
-  // A busy parent that is waiting on this worker sees the request when its wait returns early; the
-  // queued turn is then skipped at launch, because the request is no longer pending.
-  const idle = parent?.status === 'idle' && !parent.activeJobId;
-  const busy = parent?.status === 'running' && Boolean(parent.activeJobId)
-    && Object.values(state.jobs).filter((j) => j.agentId === parent.id && isPendingJob(j)).length < 16;
-  if (parent && (idle || busy) && parent.nativeSessionId && !parent.recoveryRequired && !parent.blockedByJobId) {
-    const wakeId = 'j_' + randomUUID().replaceAll('-', '').slice(0, 12);
-    const wake: AgentJob = {
-      id: wakeId, agentId: parent.id, status: 'queued', createdAt,
-      request: { prompt: '[agentmux permission request]\n' + body, firstRun: false },
-      messageId, ownerMode: input.ownerMode, ownerPid: input.ownerPid, ownerInstanceId: input.ownerInstanceId,
-    };
-    state.jobs[wakeId] = wake;
-    if (idle) parent.activeJobId = wakeId;
-    parent.status = 'running'; parent.latestJobId = wakeId; parent.updatedAt = createdAt;
-    state.messages[messageId].wakeRequested = true;
-    state.messages[messageId].wakeJobId = wakeId;
-    appendEvent(state, { type: 'job.created', createdAt, teamId: parent.teamId, agentId: parent.id, actorAgentId: agent.id, jobId: wakeId, messageId, detail: { firstRun: false, reason: 'permission_request' } });
-  }
-  return structuredClone(permission);
-}
-
-/** Apply a decision recorded by permission_respond, or expire/cancel it. Returns the decision to send to the agent. */
-export function settlePermission(state: AgentmuxState, id: string, now = Date.now()): { permission: PendingPermission; decision?: PermissionDecision } | undefined {
-  const permission = state.permissions?.[id];
-  if (!permission) return undefined;
-  const job = state.jobs[permission.jobId];
-  const finish = (status: PendingPermission['status'], reason: string) => {
-    permission.status = status; permission.reason ??= reason; permission.resolvedAt = new Date(now).toISOString();
-    appendEvent(state, { type: 'permission.resolved', createdAt: permission.resolvedAt, teamId: permission.teamId, agentId: permission.agentId, jobId: permission.jobId,
-      detail: { permissionId: permission.id, status, ...(permission.optionId ? { optionId: permission.optionId } : {}) } });
-  };
-  if (permission.status === 'pending') {
-    if (!job || !isPendingJob(job) || job.cancelRequestedAt) finish('canceled', 'job is no longer running');
-    else if (Date.parse(permission.expiresAt) <= now) finish('expired', 'no decision before ' + permission.expiresAt);
-    else return { permission: structuredClone(permission) };
-  }
-  if (job?.pendingPermissionId === permission.id) job.pendingPermissionId = undefined;
-  const request = { toolCall: { toolCallId: '' }, options: permission.options };
-  const decision: PermissionDecision = permission.status === 'approved' && permission.optionId
-    ? { outcome: 'selected', optionId: permission.optionId }
-    : permission.status === 'rejected' && permission.optionId && isRejectKind(permission.options.find((o) => o.optionId === permission.optionId)?.kind ?? '')
-      ? { outcome: 'selected', optionId: permission.optionId }
-      : rejectDecision(request);
-  return { permission: structuredClone(permission), decision };
-}
-
-/** Record the parent's answer. The runtime delivers it to the worker on its next poll. */
-export function respondPermission(
-  state: AgentmuxState, id: string, optionId: string,
-  responder: { id?: string; access?: AccessMode; unrestricted: boolean },
-  remember = false,
-): PendingPermission {
-  const permission = state.permissions?.[id];
-  if (!permission) throw new Error('Unknown permission request: ' + id);
-  if (!responder.unrestricted && responder.id !== permission.recipientId) throw new Error('Only the requesting worker\'s parent may answer ' + id);
-  // Expire or cancel first, so an answer is never reported as accepted when nobody is waiting for it.
-  if (permission.status === 'pending') settlePermission(state, id);
-  if (permission.status !== 'pending') throw new Error('Permission request ' + id + ' is already ' + permission.status + (permission.reason ? ' (' + permission.reason + ')' : ''));
-  const option = permission.options.find((o) => o.optionId === optionId);
-  if (!option) throw new Error('Unknown option ' + optionId + '; choose one of ' + permission.options.map((o) => o.optionId).join(', '));
-  const allow = !isRejectKind(option.kind);
-  const needed = permission.requiredAccess ?? requiredAccess(permission.toolCall.kind);
-  if (allow && responder.access && RANK[needed] > RANK[responder.access]) {
-    throw new Error('Your ' + responder.access + ' access cannot approve a ' + needed + ' action (' + (permission.toolCall.kind ?? 'tool') + ')');
-  }
-  permission.status = allow ? 'approved' : 'rejected';
-  // A remembered approval covers this worker's later requests of the same kind, still within its access ceiling.
-  const worker = state.agents[permission.agentId];
-  if (allow && remember && worker) worker.approvedKinds = [...new Set([...(worker.approvedKinds ?? []), permission.toolCall.kind ?? 'tool'])];
-  permission.optionId = optionId;
-  permission.decidedBy = responder.id ?? 'external';
-  permission.resolvedAt = new Date().toISOString();
-  appendEvent(state, { type: 'permission.resolved', createdAt: permission.resolvedAt, teamId: permission.teamId, agentId: permission.agentId, jobId: permission.jobId,
-    ...(responder.id && state.agents[responder.id] ? { actorAgentId: responder.id } : {}),
-    detail: { permissionId: permission.id, status: permission.status, optionId, decidedBy: permission.decidedBy } });
-  for (const message of Object.values(state.messages)) {
-    if (message.permissionId === id && !message.readAt) message.readAt = new Date().toISOString();
-  }
-  return structuredClone(permission);
-}
-
-function prunePermissions(state: AgentmuxState, now: number): void {
-  const entries = Object.values(state.permissions ?? {});
-  if (entries.length <= 200) return;
-  const old = entries.filter((p) => p.status !== 'pending').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  for (const p of old.slice(0, entries.length - 200)) delete state.permissions![p.id];
-  void now;
+/** The real path of an existing file, or of its nearest existing parent, so a link inside the
+ * workspace cannot point outside it; a link whose target does not exist yet is followed too. */
+function realpathOrSelf(p: string, hops = 0): string {
+  try { return realpathSync.native(p); } catch { /* not there yet, or a dangling link */ }
+  try {
+    if (hops < 32 && lstatSync(p).isSymbolicLink()) return realpathOrSelf(resolve(dirname(p), readlinkSync(p)), hops + 1);
+  } catch { /* not there */ }
+  const parent = resolve(p, '..');
+  if (parent === p) return p;
+  return resolve(realpathOrSelf(parent, hops), relative(parent, p));
 }

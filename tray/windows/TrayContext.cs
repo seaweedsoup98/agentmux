@@ -319,14 +319,12 @@ namespace AgentMux.Tray
             else
             {
                 var running = (int)(J.Num(summary, "running") ?? 0);
-                var awaiting = (int)(J.Num(summary, "awaitingPermission") ?? 0);
                 var login = J.Strings(summary, "loginRequired").Count;
                 if (_unacknowledgedFailures > 0) icon = TrayIcons.Error;
-                else if (login > 0 || awaiting > 0 || Warnings(Snapshot).Count > 0) icon = TrayIcons.Attention;
+                else if (login > 0 || Warnings(Snapshot).Count > 0) icon = TrayIcons.Attention;
                 else if (running > 0) icon = TrayIcons.Busy;
                 else icon = TrayIcons.Ok;
                 tip = "AgentMux: " + (running > 0 ? running + " running" : "idle") +
-                      (awaiting > 0 ? ", " + awaiting + " waiting" : "") +
                       (_unacknowledgedFailures > 0 ? ", " + _unacknowledgedFailures + " new failure(s)" : "") +
                       (login > 0 ? ", login required" : "");
             }

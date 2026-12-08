@@ -24,7 +24,6 @@ test('a Codex host gets each finished job queued into the thread that dispatched
   const acked: string[] = [];
   const manager = {
     async inbox() { return unread.filter(m => !acked.includes(m.id)); },
-    async permissionList() { return []; },
     async acknowledgeMessages(ids: string[]) { acked.push(...ids); return []; },
   } as unknown as AgentManager;
   const queued: Array<{ thread: string; message: string }> = [];
@@ -46,7 +45,6 @@ test('a Codex host gets each finished job queued into the thread that dispatched
 test('a failed codex queue leaves the receipt unread and retries a bounded number of times', async () => {
   const manager = {
     async inbox() { return [receipt('j_1')]; },
-    async permissionList() { return []; },
     async acknowledgeMessages() { throw new Error('must not acknowledge'); },
   } as unknown as AgentManager;
   let attempts = 0;
@@ -67,7 +65,6 @@ test('long receipts are split across queued messages, never cut off', async () =
   const acked: string[] = [];
   const manager = {
     async inbox() { return unread.filter(m => !acked.includes(m.id)); },
-    async permissionList() { return []; },
     async acknowledgeMessages(ids: string[]) { acked.push(...ids); return []; },
   } as unknown as AgentManager;
   const queued: string[] = [];
@@ -131,7 +128,7 @@ test('isCodexExec reads the subcommand, not words in a prompt', () => {
 });
 
 function memoryStore(state: Partial<AgentmuxState>) {
-  const full = { jobs: {}, agents: {}, messages: {}, permissions: {}, ...state } as AgentmuxState;
+  const full = { jobs: {}, agents: {}, messages: {}, ...state } as AgentmuxState;
   return { state: full, store: { async load() { return structuredClone(full); }, async transaction<T>(fn: (s: AgentmuxState) => T) { return fn(full); } } as never };
 }
 
@@ -154,24 +151,6 @@ test('agentmux wait blocks until the jobs finish, prints their results and marks
   assert.match(lines[0], /finished/);
   assert.equal(JSON.parse(lines[1]).response, 'the answer is 42');
   assert.ok(state.messages.msg_done_j_1.readAt, 'the inbox does not deliver the same result again');
-});
-
-test('agentmux wait returns early when a worker needs a permission decision', async () => {
-  const { store } = memoryStore({
-    jobs: { j_1: job('j_1', 'running') } as never,
-    agents: { a_1: { id: 'a_1', provider: 'codex', status: 'running' } } as never,
-    permissions: { p_1: { id: 'p_1', jobId: 'j_1', agentId: 'a_1', recipientId: 'h_1', status: 'pending', toolCall: { kind: 'execute', title: 'npm test' },
-      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }], createdAt: '2026-12-07T00:00:00.000Z', expiresAt: new Date(Date.now() + 60_000).toISOString() } } as never,
-  });
-  const lines: string[] = [];
-  assert.equal(await runWaitCommand(['j_1'], line => lines.push(line), { store, pollMs: 10 }), 0);
-  assert.match(lines[0], /permission_respond/);
-  assert.equal(JSON.parse(lines[1]).id, 'p_1');
-  assert.equal(JSON.parse(lines[2]).status, 'running');
-  // A host that leaves the request open and waits again is not woken for it a second time.
-  const again: string[] = [];
-  assert.equal(await runWaitCommand(['j_1', '--timeout-s', '0.05'], line => again.push(line), { store, pollMs: 10 }), 0);
-  assert.match(again[0], /still running/);
 });
 
 test('agentmux wait --any returns as each job ends with the command that waits for the rest', async () => {

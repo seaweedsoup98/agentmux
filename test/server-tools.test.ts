@@ -42,7 +42,7 @@ test('the tool list stays small', async () => {
   const client = await connect({});
   try {
     const { tools } = await client.request('tools/list', {});
-    assert.deepEqual(tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'permission_respond', 'providers',
+    assert.deepEqual(tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'providers',
       'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
     assert.ok(JSON.stringify(tools).length < 8000, 'tool schemas cost ' + JSON.stringify(tools).length + ' characters');
   } finally { await client.close(); }
