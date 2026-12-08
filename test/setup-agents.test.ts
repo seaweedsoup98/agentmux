@@ -106,6 +106,8 @@ test('the Claude statusline is set only when none exists, and removed only if it
     assert.equal(captureCommand(runtime), '"C:\\Program Files\\nodejs\\node.exe" "C:\\agentmux\\dist\\index.js" usage capture-claude');
     const installed = await installClaudeStatusline(runtime, home);
     assert.equal(installed.status, 'installed');
+    assert.ok(installed.status === 'installed' && installed.backup, 'an existing settings.json is backed up');
+    assert.match(await readFile(installed.backup!, 'utf8'), /"permissions"/);
     const after = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
     assert.deepEqual(after.permissions, { allow: ['Read'] }, 'other settings are kept');
     assert.equal(after.statusLine.type, 'command');
@@ -119,9 +121,50 @@ test('the Claude statusline is set only when none exists, and removed only if it
     assert.equal(mine.status, 'exists', 'a statusline the user set is never replaced');
     assert.equal((await removeClaudeStatusline(home)).removed, false);
     assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).statusLine.command, '~/.claude/statusline.sh');
+
+    // The user's own command that also feeds AgentMux is theirs, however it is chained.
+    for (const own of ['node index.js usage capture-claude --quiet && ~/.claude/statusline.sh', 'sh -c "node index.js usage capture-claude; my-line"']) {
+      await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: own } }), 'utf8');
+      assert.equal((await removeClaudeStatusline(home)).removed, false, own);
+      assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).statusLine.command, own);
+    }
+    // A statusLine of any other shape is kept as well.
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'static', text: 'hi' } }), 'utf8');
+    assert.equal((await installClaudeStatusline(runtime, home)).status, 'exists');
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).statusLine, { type: 'static', text: 'hi' });
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
   }
   assert.equal(statuslineText({ model: { display_name: 'Opus 5.5' }, context_window: { used_percentage: 33.6 },
     rate_limits: { five_hour: { used_percentage: 12 }, seven_day: { used_percentage: 40.2 } } }), 'Opus 5.5 · ctx 34% · 5h 12% · 7d 40%');
+});
+
+test('readiness is not ready when the CLI does not run or the agent has no models', async () => {
+  const dir = join(root, 'readiness-broken');
+  await mkdir(dir, { recursive: true });
+  const statePath = join(dir, 'state.json');
+  const catalog = (models: string[]) => ({ models: models.map((value) => ({ value })), thoughtLevels: [], current: {}, configIds: {}, observedAt: '2026-12-08T00:00:00Z' });
+  await writeFile(join(dir, 'agents.json'), JSON.stringify({ version: 1, agents: {
+    codex: { kind: 'codex', transport: 'app-server', enabled: true, defaults: { model: 'gpt-x' }, catalog: catalog(['gpt-x']), catalogVersion: 2 },
+    claude: { kind: 'claude', transport: 'cli', enabled: true, defaults: { model: 'claude-opus-9-1' }, catalog: catalog(['claude-opus-5-5']), catalogVersion: 2 },
+    antigravity: { kind: 'antigravity', transport: 'acp', enabled: true, defaults: { model: 'gemini-x-pro' }, catalog: catalog([]), catalogVersion: 2 },
+  } }), 'utf8');
+  const providers = [
+    { provider: 'codex', command: 'codex', installed: true, available: false, installation: 'broken', state: 'unhealthy', auth: 'unknown', error: 'codex --version timed out' },
+    { provider: 'claude', command: 'claude', installed: true, available: true, state: 'ready', auth: 'ready', authMethod: 'api', executable: 'claude' },
+    { provider: 'antigravity', command: 'agy', installed: true, available: true, state: 'ready', auth: 'unknown', executable: 'agy' },
+  ] as any;
+  const [codex, claude, agy] = await checkReadiness({ kinds: ['codex', 'claude', 'antigravity'], providers, statePath, homeDir: dir });
+  assert.equal(codex.ready, false, 'a CLI that does not run is not ready');
+  assert.match(codex.login.detail, /does not run: codex --version timed out/);
+  assert.equal(claude.ready, true, 'a full Claude model id is a valid default, as at spawn');
+  assert.equal(agy.ready, false, 'an agent that reported no models is not ready');
+  assert.equal(agy.catalog.ok, false);
+});
+
+test('--tray-autostart alone installs the tray with autostart', { skip: process.platform !== 'win32' }, async () => {
+  const { makePrompter, setupTray } = await import('../src/setup-agents.js');
+  const planned = await setupTray(makePrompter(false), undefined, true, true);
+  assert.equal(planned?.status, 'planned');
+  assert.match(planned!.detail, /--autostart/);
 });

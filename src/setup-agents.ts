@@ -116,7 +116,9 @@ export async function askClaudeChannel(p: Prompter, homeDir: string): Promise<bo
 
 export async function setupClaudeStatusline(p: Prompter, runtime: { command: string; args: string[] }, homeDir: string,
   want: boolean | undefined, dryRun: boolean, claude: AgentReadiness | undefined): Promise<ExtraAction | undefined> {
-  if (!claude?.installed || claude.usage.state === 'tracked' || claude.usage.state === 'unsupported') return undefined;
+  if (!claude?.installed || claude.usage.state === 'unsupported') return undefined;
+  // Quota seen in a past worker run counts as tracked; an explicit --claude-statusline still sets the feed.
+  if (claude.usage.state === 'tracked' && want !== true) return undefined;
   const state = await claudeStatuslineState(homeDir).catch(() => undefined);
   if (state?.command) {
     return { item: 'Claude quota', status: 'skipped', detail: 'your Claude Code statusline runs its own command; to track Claude quota, also pipe its stdin JSON to `agentmux usage capture-claude --quiet` from that script' };
@@ -140,7 +142,7 @@ export async function setupClaudeStatusline(p: Prompter, runtime: { command: str
 export async function setupTray(p: Prompter, want: boolean | undefined, autostart: boolean | undefined, dryRun: boolean): Promise<ExtraAction | undefined> {
   if (process.platform !== 'win32') return undefined;
   const installed = existsSync(join(trayInstallDir(), TRAY_EXE));
-  let install = want ?? (installed ? false : undefined);
+  let install = want ?? (autostart ? true : installed ? false : undefined);
   if (install === undefined) {
     install = p.interactive ? !no(await p.ask('\nInstall the AgentMux tray (status, warnings and quota in the notification area)? [Y/n]', 'y')) : false;
   }
@@ -158,8 +160,8 @@ export async function setupTray(p: Prompter, want: boolean | undefined, autostar
   }
 }
 
-export async function setupReadiness(probeUsage = true): Promise<AgentReadiness[]> {
-  return checkReadiness({ probeUsage });
+export async function setupReadiness(probeUsage = true, homeDir?: string): Promise<AgentReadiness[]> {
+  return checkReadiness({ probeUsage, ...(homeDir ? { homeDir } : {}) });
 }
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }

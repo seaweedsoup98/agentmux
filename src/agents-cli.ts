@@ -1,4 +1,4 @@
-import { CATALOG_VERSION, refreshAgentCatalog } from './agent-upkeep.js';
+import { CATALOG_VERSION, catalogCurrent, refreshAgentCatalog } from './agent-upkeep.js';
 import { checkReadiness, formatReadiness } from './readiness.js';
 import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
@@ -289,7 +289,8 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     let refreshed: AgentCatalogProbe | undefined;
     let selection: Selection;
     try {
-      if (!catalog) throw new CliError('catalog_missing', 'No cached catalog');
+      // A catalog an older AgentMux wrote has no per-model levels: refresh it before validating.
+      if (!catalog || !catalogCurrent(current)) throw new CliError('catalog_missing', 'No current cached catalog');
       selection = resolveSelection(kind, catalog, modelInput, thoughtInput, current.defaults.model);
     } catch (error) {
       // A miss against the cached catalog triggers one live refresh before asking back.
@@ -332,7 +333,9 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
   if (sub === 'check') {
     const kinds = args.length ? args.map(parseKind) : undefined;
     const readiness = await checkReadiness({ ...(kinds ? { kinds } : {}), probeUsage: !argv.includes('--no-usage') });
-    return emit(out, { ok: true, action: 'checked', ready: readiness.filter((r) => r.installed).every((r) => r.ready), readiness }, formatReadiness(readiness));
+    const installed = readiness.filter((r) => r.installed);
+    const ready = kinds ? readiness.every((r) => r.ready) : installed.length > 0 && installed.every((r) => r.ready);
+    return emit(out, { ok: true, action: 'checked', ready, readiness }, formatReadiness(readiness));
   }
 
   if (sub === 'enable' || sub === 'disable' || sub === 'remove') {

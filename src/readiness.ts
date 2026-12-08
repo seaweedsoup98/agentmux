@@ -6,8 +6,9 @@ import { catalogCurrent } from './agent-upkeep.js';
 import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
 import { claudeStatuslineState } from './claude-statusline.js';
 import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
+import { CLAUDE_MODEL_ID } from './model-policy.js';
 import { listProviders } from './providers.js';
-import { rememberUsage } from './provider-health.js';
+import { rememberUsage, usageKey } from './provider-health.js';
 import { StateStore } from './state.js';
 import { normalizeUsage, readAgyUsage, readCodexUsage, usageStatus, type UsageProbe } from './usage.js';
 import { PROVIDERS, type ProviderName, type UsageSnapshot } from './types.js';
@@ -47,7 +48,7 @@ export async function checkReadiness(options: ReadinessOptions = {}): Promise<Ag
   const state = await store.load().catch(() => undefined);
   return Promise.all(kinds.map(async (kind) => {
     const health = providers.find((p) => p.provider === kind);
-    const stored = normalizeUsage(state?.providerUsage ? Object.values(state.providerUsage).find((u) => u.provider === kind) : undefined);
+    const stored = normalizeUsage(state?.providerUsage?.[usageKey(kind)]);
     const usage = await usageCheck(kind, health, stored, options);
     if (usage.snapshot) await store.transaction((s) => rememberUsage(s, usage.snapshot!)).catch(() => undefined);
     return assemble(kind, registry, health, usage.result);
@@ -59,8 +60,11 @@ function assemble(kind: ProviderName, registry: AgentRegistry | undefined, healt
   const label = KIND_LABELS[kind];
   const agent = registry?.agents[kind];
   const installed = Boolean(health?.installed);
+  const broken = installed && (health!.state === 'unhealthy' || health!.installation === 'broken');
   const login: AgentReadiness['login'] = !installed
     ? { ok: false, state: 'not_installed', detail: 'not installed', ...(health?.installHint ? { step: health.installHint } : {}) }
+    : broken
+      ? { ok: false, state: health!.auth, detail: 'the CLI does not run' + (health!.error ? ': ' + health!.error : ''), ...(health!.installHint ? { step: health!.installHint } : {}) }
     : health!.auth === 'required'
       ? { ok: false, state: 'required', detail: 'login required', step: health!.loginHint ?? loginHint(kind) }
       : health!.auth === 'ready'
@@ -78,7 +82,7 @@ function assemble(kind: ProviderName, registry: AgentRegistry | undefined, healt
   const catalog = agent.catalog;
   let defaults: AgentReadiness['defaults'];
   if (!model) defaults = { ok: false, detail: 'no default model', step: 'agentmux agents set-default ' + kind + ' --model <name>' };
-  else if (catalog && catalog.models.length && !catalog.models.some((m) => m.value === model) && kind !== 'claude') {
+  else if (catalog && catalog.models.length && !catalog.models.some((m) => m.value === model) && !(kind === 'claude' && CLAUDE_MODEL_ID.test(model))) {
     defaults = { ok: false, model, detail: model + ' is no longer offered', step: 'agentmux agents set-default ' + kind + ' --model <name>' };
   } else if (thoughtLevel && catalog && knowsModelLevels(catalog, model) && !levelsForModel(catalog, model).some((l) => l.value === thoughtLevel)) {
     defaults = { ok: false, model, thoughtLevel, detail: model + ' does not offer thought level ' + thoughtLevel, step: 'agentmux agents set-default ' + kind + ' --clear-thought' };
@@ -86,7 +90,7 @@ function assemble(kind: ProviderName, registry: AgentRegistry | undefined, healt
     defaults = { ok: true, model, ...(thoughtLevel ? { thoughtLevel } : {}), detail: model + (thoughtLevel ? ' / ' + thoughtLevel : ' / model default level') };
   }
   const source = catalog ? (kind === 'claude' ? 'static' : agent.transport) : undefined;
-  const catalogCheck: AgentReadiness['catalog'] = !catalog
+  const catalogCheck: AgentReadiness['catalog'] = !catalog?.models.length
     ? { ok: false, detail: 'no catalog', step: 'agentmux agents refresh ' + kind }
     : kind === 'claude'
       ? { ok: true, source, detail: 'built-in list (may lag new releases; full model ids such as claude-opus-5-5 are accepted)' }
@@ -95,7 +99,7 @@ function assemble(kind: ProviderName, registry: AgentRegistry | undefined, healt
         : { ok: true, source, detail: 'written by an older AgentMux; probed again on the next spawn', step: 'agentmux agents refresh ' + kind };
   return {
     kind, label, installed, registered: true, enabled: agent.enabled, defaults, login, usage, catalog: catalogCheck,
-    ready: installed && agent.enabled && defaults.ok && login.state !== 'required',
+    ready: installed && !broken && agent.enabled && defaults.ok && catalogCheck.ok && login.state !== 'required',
   };
 }
 

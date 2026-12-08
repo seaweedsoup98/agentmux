@@ -48,7 +48,8 @@ export async function refreshAgentCatalog(path: string, kind: ProviderName, time
   });
 }
 
-const attempted = new Set<string>();
+/** One upgrade probe per agent and process; concurrent callers wait for it. */
+const probes = new Map<string, Promise<string | undefined>>();
 /** After a failed upgrade probe, wait this long before another process tries again. */
 const RETRY_MS = 60 * 60_000;
 
@@ -58,17 +59,21 @@ export async function ensureCurrentCatalogs(path: string, kinds?: ProviderName[]
   const registry = await loadRegistry(path).catch(() => undefined);
   if (!registry) return [];
   const stale = Object.values(registry.agents).filter((a): a is RegisteredAgent =>
-    Boolean(a) && (!kinds || kinds.includes(a!.kind)) && !catalogCurrent(a!) && !attempted.has(path + '\0' + a!.kind) &&
+    Boolean(a) && (!kinds || kinds.includes(a!.kind)) && !catalogCurrent(a!) &&
     !(a!.catalogProbeFailedAt && Date.now() - Date.parse(a!.catalogProbeFailedAt) < RETRY_MS));
-  const notices: string[] = [];
-  await Promise.all(stale.map(async (agent) => {
-    attempted.add(path + '\0' + agent.kind);
-    try {
-      const done = await refreshAgentCatalog(path, agent.kind, 30_000);
-      if (done?.repaired) notices.push(done.repaired);
-    } catch {
-      await updateRegistry(path, (reg) => { const live = reg.agents[agent.kind]; if (live) live.catalogProbeFailedAt = new Date().toISOString(); }).catch(() => undefined);
+  const notices = await Promise.all(stale.map((agent) => {
+    const key = path + '\0' + agent.kind;
+    let running = probes.get(key);
+    if (!running) {
+      running = refreshAgentCatalog(path, agent.kind, 30_000).then((done) => done?.repaired, async () => {
+        await updateRegistry(path, (reg) => { const live = reg.agents[agent.kind]; if (live) live.catalogProbeFailedAt = new Date().toISOString(); }).catch(() => undefined);
+        return undefined;
+      });
+      probes.set(key, running);
+      return running;
     }
+    // Another call started this probe: wait for it, but report its notice only once.
+    return running.then(() => undefined);
   }));
-  return notices;
+  return notices.filter((n): n is string => Boolean(n));
 }

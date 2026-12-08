@@ -19,6 +19,8 @@ const env = Object.fromEntries(
 );
 // A test that forgets its own state path must never reach the user's ~/.agentmux.
 env.AGENTMUX_HOME = await mkdtemp(join(tmpdir(), 'agentmux-test-home-'));
+// Host config locations come from each test's home directory, never from the user's environment.
+for (const name of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) delete env[name];
 const child = spawn(
   process.execPath,
   ['--import', 'tsx', '--test', ...files],

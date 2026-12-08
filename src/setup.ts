@@ -118,12 +118,12 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   // Workers: every installed agent ends registered with a model and a level that model offers.
   const extras: ExtraAction[] = [];
   if (options.registerAgents !== false) extras.push(...(await setupAgents(installed, prompter, Boolean(options.dryRun))).map((a) => ({ ...a, item: 'Agent ' + a.item })));
-  let readiness = await setupReadiness(!options.dryRun);
+  let readiness = await setupReadiness(!options.dryRun, options.homeDir);
   const statusline = await setupClaudeStatusline(prompter, runtime, homeDir, options.claudeStatusline, Boolean(options.dryRun), readiness.find((r) => r.kind === 'claude'));
   if (statusline) extras.push(statusline);
   const tray = await setupTray(prompter, options.tray, options.trayAutostart, Boolean(options.dryRun));
   if (tray) extras.push(tray);
-  if (statusline?.status === 'done') readiness = await setupReadiness(!options.dryRun);
+  if (statusline?.status === 'done') readiness = await setupReadiness(!options.dryRun, options.homeDir);
 
   return {
     runtime,
