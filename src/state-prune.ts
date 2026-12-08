@@ -1,26 +1,39 @@
-import { isPendingJob, type AgentmuxState } from './types.js';
+import { hostProcessPresent } from './host-sessions.js';
+import { isPendingJob, type AgentSession, type AgentmuxState, type HostSession } from './types.js';
 
 /** Retention for the shared state file. Every transaction rewrites the whole file and the
  * background wait and Codex delivery read it every second or two, so finished history must
- * not accumulate forever. Live work, anything still referenced and anything unread are kept. */
+ * not accumulate forever. Live work, anything still referenced and anything unread are kept.
+ * The event log is not here: it lives in events.jsonl and is bounded by rotation. */
 const DAY = 24 * 60 * 60_000;
 export const RETENTION = {
-  /** Finished jobs (with their full responses) older than this are dropped. */
+  /** Finished jobs are kept this long after they end, */
   jobMs: 7 * DAY,
-  /** At most this many finished, unreferenced jobs are kept, newest first. */
-  maxFinishedJobs: 500,
-  /** Messages read more than this long ago are dropped; unread ones after `unreadMs`. */
+  /** and the newest this many are kept even when older: whichever keeps more. */
+  newestJobs: 200,
+  /** Messages read more than this long ago are dropped; unread ones after `unreadMessageMs`. */
   readMessageMs: 7 * DAY,
   unreadMessageMs: 30 * DAY,
-  /** Unnamed, unreferenced host sessions disconnected this long ago are dropped. */
-  disconnectedHostMs: 7 * DAY,
-  /** Journal entries (diagnostic only) older than this are dropped. */
-  eventMs: 7 * DAY,
+  /** A worker with nothing pending, nothing to recover and no worktree left goes this long after
+   * its last change; a stopped one sooner. */
+  workerMs: 7 * DAY,
+  stoppedWorkerMs: 1 * DAY,
+  /** A team nothing refers to goes this long after its last change (spawn_many makes the team first). */
+  unusedTeamMs: 1 * DAY,
+  /** Unreferenced host sessions that disconnected (or whose process is gone) this long ago are dropped. */
+  deadHostMs: 7 * DAY,
+  deadNamedHostMs: 30 * DAY,
 };
 
 const age = (now: number, at?: string) => (at ? now - Date.parse(at) : 0);
 
-export function pruneState(state: AgentmuxState, now = Date.now()): void {
+export function pruneState(
+  state: AgentmuxState,
+  now = Date.now(),
+  hostAlive: (host: HostSession) => boolean = hostProcessPresent,
+): void {
+  // Workers first: their jobs and inbox go with them.
+  pruneWorkers(state, now);
   pruneJobs(state, now);
 
   for (const message of Object.values(state.messages)) {
@@ -31,11 +44,41 @@ export function pruneState(state: AgentmuxState, now = Date.now()): void {
     if (age(now, message.readAt ?? message.createdAt) > limit) delete state.messages[message.id];
   }
 
-  // The journal is capped by count in appendEvent; old entries go by age too.
-  const firstKept = state.events.findIndex((event) => age(now, event.createdAt) <= RETENTION.eventMs);
-  if (firstKept !== 0) state.events.splice(0, firstKept < 0 ? state.events.length : firstKept);
+  pruneTeams(state, now);
+  pruneHosts(state, now, hostAlive);
+}
 
-  pruneHosts(state, now);
+function hasWorktree(agent: AgentSession): boolean {
+  return agent.workspace === 'worktree' && Boolean(agent.worktreePath) && !agent.worktreeCleanedAt;
+}
+
+/** Readers look up a job's worker (wait, result) and a worker's parent, so a worker goes only
+ * together with all of its jobs, and never while a worker it started stays. */
+function pruneWorkers(state: AgentmuxState, now: number): void {
+  const needed = new Set<string>();
+  for (const job of Object.values(state.jobs)) if (isPendingJob(job)) needed.add(job.agentId);
+  // Unread mail to a worker, from it or about one of its jobs may still be read, answered or waited on.
+  for (const m of Object.values(state.messages)) {
+    if (m.readAt) continue;
+    needed.add(m.toAgentId);
+    if (m.fromAgentId) needed.add(m.fromAgentId);
+    const job = m.jobId ? state.jobs[m.jobId] : undefined;
+    if (job) needed.add(job.agentId);
+  }
+  const drop = new Set<string>();
+  for (const agent of Object.values(state.agents)) {
+    if (needed.has(agent.id) || agent.activeJobId || agent.status === 'running' || agent.recoveryRequired || hasWorktree(agent)) continue;
+    const limit = agent.status === 'stopped' ? RETENTION.stoppedWorkerMs : RETENTION.workerMs;
+    if (age(now, agent.updatedAt) > limit) drop.add(agent.id);
+  }
+  for (let changed = drop.size > 0; changed;) {
+    changed = false;
+    for (const agent of Object.values(state.agents)) {
+      if (agent.parentAgentId && !drop.has(agent.id) && drop.delete(agent.parentAgentId)) changed = true;
+    }
+  }
+  for (const id of drop) delete state.agents[id];
+  if (drop.size) for (const job of Object.values(state.jobs)) if (drop.has(job.agentId)) delete state.jobs[job.id];
 }
 
 function pruneJobs(state: AgentmuxState, now: number): void {
@@ -51,7 +94,7 @@ function pruneJobs(state: AgentmuxState, now: number): void {
     .filter((job) => !keep.has(job.id))
     .sort((a, b) => Date.parse(b.finishedAt ?? b.createdAt) - Date.parse(a.finishedAt ?? a.createdAt));
   const drop = new Set(finished.filter((job, index) =>
-    index >= RETENTION.maxFinishedJobs || age(now, job.finishedAt ?? job.createdAt) > RETENTION.jobMs).map((job) => job.id));
+    index >= RETENTION.newestJobs && age(now, job.finishedAt ?? job.createdAt) > RETENTION.jobMs).map((job) => job.id));
   // recover walks blockedByJobId and recoveryJobId: a job that stays keeps the jobs it points to.
   const stack = Object.keys(state.jobs).filter((id) => !drop.has(id));
   while (stack.length) {
@@ -63,15 +106,29 @@ function pruneJobs(state: AgentmuxState, now: number): void {
   for (const id of drop) delete state.jobs[id];
 }
 
-function pruneHosts(state: AgentmuxState, now: number): void {
+function pruneTeams(state: AgentmuxState, now: number): void {
+  const used = new Set<string>();
+  for (const record of [...Object.values(state.agents), ...Object.values(state.messages), ...Object.values(state.delegations ?? {})]) {
+    if (record.teamId) used.add(record.teamId);
+  }
+  for (const team of Object.values(state.teams)) {
+    if (!used.has(team.id) && age(now, team.updatedAt ?? team.createdAt) > RETENTION.unusedTeamMs) delete state.teams[team.id];
+  }
+}
+
+function pruneHosts(state: AgentmuxState, now: number, alive: (host: HostSession) => boolean): void {
   // A host is still needed while workers report to it, jobs reply to it, requests or mail wait for it.
   const referenced = new Set<string>();
   for (const agent of Object.values(state.agents)) if (agent.supervisorSessionId && agent.status !== 'stopped') referenced.add(agent.supervisorSessionId);
   for (const job of Object.values(state.jobs)) if (job.replyToId && isPendingJob(job)) referenced.add(job.replyToId);
   for (const m of Object.values(state.messages)) if (!m.readAt) referenced.add(m.toAgentId);
   for (const host of Object.values(state.hostSessions ?? {})) {
-    // Only a disconnected host goes: a connected one may be open for weeks.
-    if (host.name || referenced.has(host.id) || !host.disconnectedAt) continue;
-    if (age(now, host.disconnectedAt) > RETENTION.disconnectedHostMs) delete state.hostSessions![host.id];
+    if (referenced.has(host.id)) continue;
+    const limit = host.name ? RETENTION.deadNamedHostMs : RETENTION.deadHostMs;
+    if (age(now, host.disconnectedAt ?? host.updatedAt) <= limit) continue;
+    // A connected host may be open for weeks: only a dead one goes. One that exited without
+    // disconnecting ages from its last update.
+    if (!host.disconnectedAt && alive(host)) continue;
+    delete state.hostSessions![host.id];
   }
 }

@@ -1,16 +1,22 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { pruneState } from './state-prune.js';
 import type {
   AgentDelegation,
+  AgentEvent,
   AgentJob,
   AgentSession,
   AgentMessage,
   AgentTeam,
   AgentmuxState,
+  UsageSnapshot,
 } from './types.js';
+
+/** events.jsonl is rotated before it grows past this; one older file is kept. */
+export const EVENT_LOG_MAX_BYTES = 4 * 1024 * 1024;
+export type UsageStore = Record<string, UsageSnapshot>;
 
 interface LegacyStateV1 {
   version: 1;
@@ -58,13 +64,20 @@ export function agentmuxHome(): string {
   return process.env.AGENTMUX_HOME ?? join(homedir(), '.agentmux');
 }
 
+/** state.json holds the records (workers, jobs, messages, hosts). The event log and provider quota
+ * live next to it, so a log line or a statusline refresh does not rewrite the whole file. They sit in
+ * the state file's folder, like agents.json, so a state path of its own keeps its own copies. */
 export class StateStore {
   readonly path: string;
   readonly lockPath: string;
+  readonly eventLogPath: string;
+  readonly usagePath: string;
 
   constructor(path = join(agentmuxHome(), 'state.json')) {
     this.path = path;
     this.lockPath = path + '.lock';
+    this.eventLogPath = join(dirname(path), 'events.jsonl');
+    this.usagePath = join(dirname(path), 'usage.json');
   }
 
   async load(): Promise<AgentmuxState> {
@@ -79,10 +92,77 @@ export class StateStore {
       const state = await this.loadUnlocked();
       const result = await mutate(state);
       pruneState(state);
+      await this.moveUsage(state).catch(() => undefined);
+      // appendEvent stages events in state.events, and an AgentMux 0.6 process still appends its own
+      // there. They go to events.jsonl only after the state is written, so the log never shows a
+      // change that was not committed (a crash in between loses them instead). Appending under the
+      // lock keeps the log in seq order. The field stays in the file, empty: 0.6 requires it.
+      const events = state.events.splice(0);
       await this.writeUnlocked(state);
+      // The change is committed; failing now would make the caller retry it. The log is diagnostic.
+      if (events.length) await this.appendEvents(events).catch(() => undefined);
       return result;
     } finally {
       await release();
+    }
+  }
+
+  /** The event log, oldest first: events.jsonl, its rotated file, and events an AgentMux 0.6 process
+   * left in state.json that no write has moved yet. Pass a state loaded just before, if there is one. */
+  async events(state?: AgentmuxState): Promise<AgentEvent[]> {
+    // State first: a write that moves its events appends them to the log, which is read after.
+    // The current file before the rotated one: a rotation in between duplicates, never skips.
+    const pending = (state ?? await this.loadUnlocked()).events;
+    const bySeq = new Map<number, AgentEvent>();
+    for (const path of [this.eventLogPath, rotatedEventLog(this.eventLogPath)]) {
+      for (const event of await readEventLog(path)) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
+    }
+    for (const event of pending) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  }
+
+  private async appendEvents(events: AgentEvent[]): Promise<void> {
+    await appendEventLog(this.eventLogPath, events);
+  }
+
+  /** Provider quota by profile. Until usage.json exists, the copy AgentMux 0.6 kept in state.json. */
+  async usage(state?: AgentmuxState): Promise<UsageStore> {
+    return (await this.readUsage()) ??
+      (state ?? await this.loadUnlocked().catch(() => undefined))?.providerUsage ?? {};
+  }
+
+  /** Change usage.json under its own lock. The Claude statusline calls this on every refresh, so it
+   * takes neither the state lock nor a rewrite of state.json. */
+  async updateUsage(mutate: (usage: UsageStore) => void): Promise<void> {
+    const release = await acquireLock(this.usagePath);
+    try {
+      const usage = await this.usage();
+      mutate(usage);
+      await writeAtomic(this.usagePath, JSON.stringify(usage) + '\n');
+    } finally {
+      await release();
+    }
+  }
+
+  /** Quota an older version stored in state.json moves to usage.json once; usage.json wins after that. */
+  private async moveUsage(state: AgentmuxState): Promise<void> {
+    if (!state.providerUsage) return;
+    const release = await acquireLock(this.usagePath);
+    try {
+      if (!(await this.readUsage())) await writeAtomic(this.usagePath, JSON.stringify(state.providerUsage) + '\n');
+      delete state.providerUsage;
+    } finally {
+      await release();
+    }
+  }
+
+  private async readUsage(): Promise<UsageStore | undefined> {
+    try {
+      const value = JSON.parse(await readFile(this.usagePath, 'utf8')) as unknown;
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as UsageStore : undefined;
+    } catch {
+      // Missing or unreadable: the next update writes it again.
+      return undefined;
     }
   }
 
@@ -181,38 +261,94 @@ export class StateStore {
   }
 
   private async writeUnlocked(state: AgentmuxState): Promise<void> {
-    const directory = dirname(this.path);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const temporary =
-      this.path + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp';
     // Compact: hosts and background waits read this file every second or two.
-    const payload = JSON.stringify(state) + '\n';
-
-    try {
-      await writeFile(temporary, payload, { encoding: 'utf8', mode: 0o600 });
-      await replaceFile(temporary, this.path);
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
-    }
+    await writeAtomic(this.path, JSON.stringify(state) + '\n');
   }
 
   private async acquireLock(): Promise<() => Promise<void>> {
-    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-
-    return lockfile.lock(this.path, {
-      realpath: false,
-      lockfilePath: this.lockPath,
-      stale: 30_000,
-      update: 10_000,
-      retries: {
-        retries: 80,
-        factor: 1.2,
-        minTimeout: 25,
-        maxTimeout: 250,
-        randomize: true,
-      },
-    });
+    return acquireLock(this.path, this.lockPath);
   }
+}
+
+async function acquireLock(path: string, lockPath = path + '.lock'): Promise<() => Promise<void>> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+
+  return lockfile.lock(path, {
+    realpath: false,
+    lockfilePath: lockPath,
+    stale: 30_000,
+    update: 10_000,
+    retries: {
+      retries: 80,
+      factor: 1.2,
+      minTimeout: 25,
+      maxTimeout: 250,
+      randomize: true,
+    },
+  });
+}
+
+async function writeAtomic(path: string, payload: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = path + '.' + process.pid + '.' + Date.now().toString(36) + '.tmp';
+  try {
+    await writeFile(temporary, payload, { encoding: 'utf8', mode: 0o600 });
+    await replaceFile(temporary, path);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+export function rotatedEventLog(path: string): string {
+  return path.replace(/\.jsonl$/, '') + '.1.jsonl';
+}
+
+/** Append one transaction's events. A file that would pass `maxBytes` is first renamed to the
+ * rotated name, replacing the older one. Callers hold the state lock. */
+export async function appendEventLog(path: string, events: AgentEvent[], maxBytes = EVENT_LOG_MAX_BYTES): Promise<void> {
+  let text = events.map((event) => JSON.stringify(event) + '\n').join('');
+  let size = await stat(path).then((info) => info.size, () => 0);
+  if (size > 0 && size + Buffer.byteLength(text) > maxBytes) {
+    // If a reader holds the old file open on Windows, keep appending and rotate on a later write.
+    if (await replaceFile(path, rotatedEventLog(path)).then(() => true, () => false)) size = 0;
+  }
+  // A crash during an append can leave a line without its end: start on a new line.
+  if (size > 0 && !(await endsWithNewline(path, size))) text = '\n' + text;
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await appendFile(path, text, { encoding: 'utf8', mode: 0o600 });
+}
+
+async function endsWithNewline(path: string, size: number): Promise<boolean> {
+  const file = await open(path, 'r');
+  try {
+    const last = Buffer.alloc(1);
+    await file.read(last, 0, 1, size - 1);
+    return last[0] === 0x0a;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Events of one log file. A line cut short by a crash, or not an event, is skipped. */
+async function readEventLog(path: string): Promise<AgentEvent[]> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const events: AgentEvent[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line) as AgentEvent;
+      if (typeof event?.seq === 'number' && typeof event.type === 'string') events.push(event);
+    } catch {
+      // skipped
+    }
+  }
+  return events;
 }
 
 

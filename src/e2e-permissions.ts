@@ -67,8 +67,7 @@ async function run(name: string, access: Access, prompt: string, expect: (respon
     console.log('  ... ' + Math.round((Date.now() - started) / 1000) + 's', activity ? [activity.state, activity.label].filter(Boolean).join(' ') : '');
   }
   const stored = await manager.result(job.id);
-  const state = await store.load();
-  const answers = state.events.filter((e) => e.jobId === job.id && e.type === 'permission.resolved')
+  const answers = (await store.events()).filter((e) => e.jobId === job.id && e.type === 'permission.resolved')
     .map((e) => (e.detail?.allowed ? 'allowed ' : 'denied  ') + e.detail?.label + ' (' + e.detail?.reason + ')');
   console.log('  status', done.status, Math.round((Date.now() - started) / 1000) + 's', done.error ?? '');
   console.log('  requests AgentMux answered:', answers.length ? '\n    ' + answers.join('\n    ') : 'none');

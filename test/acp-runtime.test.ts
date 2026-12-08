@@ -136,8 +136,9 @@ test('ACP worker: permission requests are answered from the access level without
     assert.equal(rejected.response, 'decision=no');
     assert.match(rejected.warnings?.[0] ?? '', /Edit README\.md \(read-only access does not cover edit\)/);
 
-    const state = await new StateStore(statePath).load();
-    const decisions = state.events.filter((e) => e.type === 'permission.resolved').map((e) => [e.jobId, e.detail?.allowed]);
+    const store = new StateStore(statePath);
+    const state = await store.load();
+    const decisions = (await store.events()).filter((e) => e.type === 'permission.resolved').map((e) => [e.jobId, e.detail?.allowed]);
     assert.deepEqual(decisions, [[job.id, true], [escape.id, false], [ro.job.id, false]]);
     assert.equal(Object.values(state.messages).filter((m) => (m as { kind?: string }).kind === 'permission_request').length, 0);
   } finally { await restore(); }

@@ -100,7 +100,9 @@ export class AgentManager {
   }
 
   async providers(options: ProviderHealthOptions = {}) {
-    return this.execution.providers ? this.execution.providers(options) : new ProviderRegistry().all(await this.store.load(),options);
+    if (this.execution.providers) return this.execution.providers(options);
+    const state = await this.store.load();
+    return new ProviderRegistry().all(state, await this.store.usage(state), options);
   }
 
   async models(provider: ProviderName, query?: string) {

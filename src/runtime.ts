@@ -47,7 +47,8 @@ export class JobRuntime {
   ) {}
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
-    const health=await this.registry.all(await this.store.load(), options);
+    const state=await this.store.load();
+    const health=await this.registry.all(state, await this.store.usage(state), options);
     if(!options.usage)return health;
     return Promise.all(health.map(async item=>{
       if(item.provider==='claude'||!item.executable||!item.installed||item.auth==='required')return item;
@@ -61,7 +62,7 @@ export class JobRuntime {
         const result=await probe;
         if(result.snapshot){
           const snapshot=result.snapshot;
-          await this.store.transaction(state=>rememberUsage(state,snapshot));
+          await this.store.updateUsage(usage=>rememberUsage(usage,snapshot));
           return {...item,usage:snapshot,usageFreshness:'observed' as const};
         }
         return {...item,usageNote:result.note,usageFreshness:item.usage?'stale' as const:'unknown' as const};
@@ -340,8 +341,11 @@ export class JobRuntime {
           recentProgress.set(k,nowMs);
           return true;
         });
-        if (!checkpointChanged && !observed.usage && updates.length === 0) return;
-        return this.store.transaction(state => {
+        // Quota goes to usage.json, so a line that only reports quota does not rewrite state.json.
+        const quota = observed.usage;
+        const quotaWrite = quota ? this.store.updateUsage(usage => rememberUsage(usage,quota)).catch(() => undefined) : undefined;
+        if (!checkpointChanged && updates.length === 0) return quotaWrite;
+        const stateWrite = this.store.transaction(state => {
           const liveAgent = state.agents[agentId], liveJob = state.jobs[jobId];
           if (!liveAgent || !liveJob || liveJob.status !== 'running' || liveJob.ownerInstanceId !== this.owner.instanceId) return;
           liveJob.checkpoint = checkpoint;
@@ -354,7 +358,6 @@ export class JobRuntime {
             liveAgent.nativeSessionId = checkpoint.nativeSessionId;
           }
           lastCheckpointWrite = nowMs;
-          if (observed.usage) rememberUsage(state,observed.usage);
           for (const update of updates) {
             appendEvent(state,{
               type:update.kind === 'tool_started' ? 'provider.tool_started' : update.kind === 'tool_completed' ? 'provider.tool_completed' : 'provider.progress',
@@ -363,6 +366,7 @@ export class JobRuntime {
             });
           }
         });
+        return quotaWrite ? Promise.all([quotaWrite, stateWrite]).then(() => undefined) : stateWrite;
       },{ timeoutMs: selected.timeoutMs, stream: true });
       const parsed = parser.result();
       if (!firstRun && parsed.nativeSessionId && selected.nativeSessionId && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;

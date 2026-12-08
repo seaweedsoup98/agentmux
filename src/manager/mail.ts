@@ -185,9 +185,10 @@ export async function acknowledgeMessages(ctx: ManagerContext, messageIds: strin
   });
 }
 
+/** The event log (events.jsonl). Diagnostic: no MCP tool and no delivery path reads it. */
 export async function events(ctx: ManagerContext, options: EventsOptions = {}): Promise<AgentEvent[]> {
   const state = await ctx.store.load();
-  return selectEvents(ctx, state, options).map((event) => structuredClone(event));
+  return selectEvents(ctx, state, await ctx.store.events(state), options);
 }
 
 export async function status(
@@ -364,6 +365,7 @@ function selectInbox(
 function selectEvents(
   ctx: ManagerContext,
   state: AgentmuxState,
+  log: AgentEvent[],
   options: EventsOptions,
 ): AgentEvent[] {
   const caller = resolveCaller(ctx, state);
@@ -379,7 +381,7 @@ function selectEvents(
   }
 
   const types = options.types ? new Set(options.types) : undefined;
-  return state.events
+  return log
     .filter((event) => event.seq > afterSeq)
     .filter((event) => !options.teamId || event.teamId === options.teamId)
     .filter((event) => !options.agentId || event.agentId === options.agentId)

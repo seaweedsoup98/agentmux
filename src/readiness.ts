@@ -45,12 +45,12 @@ export async function checkReadiness(options: ReadinessOptions = {}): Promise<Ag
   const registry = await loadRegistry(registryPath(store.path)).catch(() => undefined);
   const kinds = options.kinds ?? [...PROVIDERS];
   const providers = options.providers ?? await Promise.all(listProviders().filter((p) => kinds.includes(p.name)).map((p) => checkProvider(p.name, p.command)));
-  const state = await store.load().catch(() => undefined);
+  const quota = await store.usage();
   return Promise.all(kinds.map(async (kind) => {
     const health = providers.find((p) => p.provider === kind);
-    const stored = normalizeUsage(state?.providerUsage?.[usageKey(kind)]);
+    const stored = normalizeUsage(quota[usageKey(kind)]);
     const usage = await usageCheck(kind, health, stored, options);
-    if (usage.snapshot) await store.transaction((s) => rememberUsage(s, usage.snapshot!)).catch(() => undefined);
+    if (usage.snapshot) await store.updateUsage((u) => rememberUsage(u, usage.snapshot!)).catch(() => undefined);
     return assemble(kind, registry, health, usage.result);
   }));
 }

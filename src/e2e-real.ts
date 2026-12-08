@@ -409,7 +409,7 @@ async function verifyLivePair(parentProvider: ProviderName, childProvider: Provi
     if (!message) throw new Error('Missing attributed/acknowledged reply: ' + marker);
     return message.id;
   });
-  const spawnedEvent = state.events.find((event) => event.type === 'agent.spawned' &&
+  const spawnedEvent = (await store.events(state)).find((event) => event.type === 'agent.spawned' &&
     event.agentId === worker.id && event.actorAgentId === parent.agent.id);
   if (!spawnedEvent) throw new Error('Attributed MCP spawn evidence is missing');
   return {
