@@ -1,21 +1,22 @@
 #!/usr/bin/env node
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { BrokerExecutionController } from './broker-client.js';
-import { runCli } from './cli.js';
+import { CLI_TABLE, EXIT_FAILED, readPackageVersion, runEntry } from './cli/index.js';
 import { AgentManager } from './manager.js';
 import { buildServer } from './server.js';
 import { StateStore } from './state.js';
 
 const args = process.argv.slice(2);
-if (args.length > 0) {
-  try {
-    process.exitCode = await runCli(args);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-  }
-} else {
-  await runMcp();
+try {
+  process.exitCode = await runEntry(args, {
+    table: CLI_TABLE,
+    runMcp,
+    isStdinTTY: () => Boolean(process.stdin.isTTY),
+    version: readPackageVersion,
+  });
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = EXIT_FAILED;
 }
 
 async function runMcp(): Promise<void> {

@@ -40,7 +40,7 @@ Live, with minimal quota (one short read-only turn per provider):
 3. From a control tower, spawn with an unknown and an ambiguous model name; confirm `needs_input` with candidates and no job created.
 4. Permissions (no worker waits for an approval): a read-only AGY worker asked to review named files and call an AgentMux tool finishes with a full answer; a workspace-write AGY worker edits a file and runs a command in its workspace without asking; a read-only Codex worker asked to write a file is refused, keeps going and can call an AgentMux tool. `npx tsx src/e2e-permissions.ts <new folder> agy|codex` creates a scratch repo there and runs these against a disposable AgentMux home and state.
 5. Claude Code with `--claude-channel`: start `claude --dangerously-load-development-channels server:agentmux`, dispatch a short job, end the turn, and confirm the result arrives as a channel event that continues the conversation. Without the launch flag, confirm `continuation` guidance falls back to inbox.
-6. `agentmux tray install`, open the tray: register, change a default, disable and remove an agent; compare usage and sessions with `agentmux tray-snapshot --json`. `agentmux tray uninstall` removes the Run key and files.
+6. `agentmux tray install`, open the tray: register, change a default, disable and remove an agent; compare usage and sessions with `agentmux tray snapshot --json`. `agentmux tray uninstall` removes the Run key and files.
 
 ## Compatibility and recovery validation
 

@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { formatCommand } from './cli/shell-quote.js';
 import { firstLine, runCommand } from './command.js';
 import { listProviders } from './providers.js';
 import { discoverExecutable } from './discovery.js';
@@ -235,8 +236,8 @@ async function checkAuth(
 }
 
 function installHint(provider: ProviderName): string {
-  if (provider === 'codex') return 'npm install -g @openai/codex';
-  if (provider === 'claude') return 'npm install -g @anthropic-ai/claude-code';
+  if (provider === 'codex') return formatCommand(['npm', 'install', '-g', '@openai/codex']);
+  if (provider === 'claude') return formatCommand(['npm', 'install', '-g', '@anthropic-ai/claude-code']);
   if (process.platform === 'win32') {
     return 'PowerShell: irm https://antigravity.google/cli/install.ps1 | iex';
   }

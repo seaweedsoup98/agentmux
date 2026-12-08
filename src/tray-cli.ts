@@ -9,6 +9,9 @@ import { KIND_LABELS } from './agent-catalog.js';
 import { ensureCurrentCatalogs } from './agent-upkeep.js';
 import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
 import { existingBroker } from './broker-client.js';
+import { parseCommandArgs } from './cli/parser.js';
+import { formatCommand } from './cli/shell-quote.js';
+import { UsageError, type CommandSpec, type OptionSpec } from './cli/types.js';
 import { hostAgentmuxTarget } from './host-targets.js';
 import { runCommand } from './command.js';
 import { redactDiagnostic } from './compatibility.js';
@@ -23,6 +26,24 @@ import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type Agentmu
 const RECENT_MS = 24 * 60 * 60_000;
 const MAX_SESSIONS = 50;
 const MAX_FAILURES = 20;
+
+export const TRAY_SNAPSHOT_OPTIONS: readonly OptionSpec[] = [
+  { name: 'json', type: 'boolean', description: 'Output machine-readable JSON' },
+  { name: 'usage', type: 'boolean', description: 'Probe provider quota usage' },
+];
+
+export const TRAY_INSTALL_OPTIONS: readonly OptionSpec[] = [
+  { name: 'autostart', type: 'boolean', negatable: true, description: 'Start the tray when Windows signs in' },
+  { name: 'start', type: 'boolean', description: 'Launch the tray immediately after installing' },
+  { name: 'npx', type: 'boolean', description: 'Launch AgentMux via npx instead of local Node' },
+  { name: 'shortcut', type: 'boolean', negatable: true, description: 'Create Start menu shortcut (default: on)' },
+  { name: 'from', type: 'string', arg: '<path>', description: 'Path to an existing agentmux-tray.exe' },
+  { name: 'json', type: 'boolean', description: 'Output machine-readable JSON' },
+];
+
+export const TRAY_JSON_OPTIONS: readonly OptionSpec[] = [
+  { name: 'json', type: 'boolean', description: 'Output machine-readable JSON' },
+];
 
 type Loose = Record<string, any>;
 
@@ -179,8 +200,8 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
   };
 }
 
-export async function runTraySnapshot(argv: string[], out: CliOutput): Promise<number> {
-  const snapshot = await traySnapshot({ usage: argv.includes('--usage') });
+export async function traySnapshotAction(args: { usage: boolean }, out: CliOutput): Promise<number> {
+  const snapshot = await traySnapshot({ usage: args.usage });
   if (out.json) out.write(JSON.stringify(snapshot, null, 2) + '\n');
   else {
     const s = snapshot.summary;
@@ -189,6 +210,12 @@ export async function runTraySnapshot(argv: string[], out: CliOutput): Promise<n
       (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n');
   }
   return EXIT_OK;
+}
+
+export async function runTraySnapshot(argv: string[], out: CliOutput): Promise<number> {
+  const spec: CommandSpec = { path: ['tray', 'snapshot'], summary: 'Tray status document', options: TRAY_SNAPSHOT_OPTIONS };
+  const parsed = parseCommandArgs(spec, argv);
+  return traySnapshotAction({ usage: parsed.options.usage === true }, { ...out, json: out.json || parsed.options.json === true });
 }
 
 async function packageVersion(): Promise<string | null> {
@@ -281,41 +308,49 @@ async function stopRunningTray(): Promise<void> {
   await runCommand('taskkill.exe', ['/IM', TRAY_EXE, '/F'], { timeoutMs: 10_000 }).catch(() => undefined);
 }
 
-export async function runTrayCommand(argv: string[], out: CliOutput): Promise<number> {
-  const sub = argv[0];
-  if (!sub || !['install', 'uninstall', 'start'].includes(sub)) throw new CliError('invalid_arguments', 'Use agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut] | uninstall | start');
+function trayDone(out: CliOutput, notes: string[], value: Record<string, unknown>, human: string): number {
+  out.write(out.json ? JSON.stringify({ ok: true, ...value, notes }, null, 2) + '\n' : human + (notes.length ? '\n' + notes.join('\n') : '') + '\n');
+  return EXIT_OK;
+}
+
+function requireWin32Tray(): string {
   if (process.platform !== 'win32') throw new CliError('unsupported_platform', 'The AgentMux tray is available on Windows only.');
-  const dir = trayInstallDir();
+  return trayInstallDir();
+}
+
+export async function trayStartAction(out: CliOutput): Promise<number> {
+  const dir = requireWin32Tray();
+  const exe = join(dir, TRAY_EXE);
+  if (!existsSync(exe)) throw new CliError('not_installed', 'The tray is not installed. Run agentmux tray install.');
+  const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: dir });
+  child.unref();
+  return trayDone(out, [], { action: 'started', executable: exe }, 'Started ' + exe);
+}
+
+export async function trayUninstallAction(out: CliOutput): Promise<number> {
+  const dir = requireWin32Tray();
+  const notes: string[] = [];
+  await stopRunningTray();
+  const autostart = await powershell('Remove-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -ErrorAction SilentlyContinue; exit 0', {});
+  if (!autostart.ok) notes.push('Could not remove autostart entry: ' + autostart.detail);
+  const lnk = startMenuShortcut();
+  if (lnk) await rm(lnk, { force: true }).catch(() => undefined);
+  await removeWithRetry(dir);
+  return trayDone(out, notes, { action: 'uninstalled', directory: dir }, 'Removed the AgentMux tray from ' + dir);
+}
+
+export async function trayInstallAction(
+  args: { from?: string; npx: boolean; shortcut: boolean; autostart?: boolean; start: boolean },
+  out: CliOutput,
+): Promise<number> {
+  const dir = requireWin32Tray();
   const exe = join(dir, TRAY_EXE);
   const notes: string[] = [];
-  const done = (value: Record<string, unknown>, human: string) => {
-    out.write(out.json ? JSON.stringify({ ok: true, ...value, notes }, null, 2) + '\n' : human + (notes.length ? '\n' + notes.join('\n') : '') + '\n');
-    return EXIT_OK;
-  };
-
-  if (sub === 'start') {
-    if (!existsSync(exe)) throw new CliError('not_installed', 'The tray is not installed. Run agentmux tray install.');
-    const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: dir });
-    child.unref();
-    return done({ action: 'started', executable: exe }, 'Started ' + exe);
+  if (args.from !== undefined && !args.from) {
+    throw new UsageError('--from requires a path');
   }
-
-  if (sub === 'uninstall') {
-    await stopRunningTray();
-    const autostart = await powershell('Remove-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -ErrorAction SilentlyContinue; exit 0', {});
-    if (!autostart.ok) notes.push('Could not remove autostart entry: ' + autostart.detail);
-    const lnk = startMenuShortcut();
-    if (lnk) await rm(lnk, { force: true }).catch(() => undefined);
-    await removeWithRetry(dir);
-    return done({ action: 'uninstalled', directory: dir }, 'Removed the AgentMux tray from ' + dir);
-  }
-
-  // install
-  const fromIndex = argv.indexOf('--from');
-  const from = fromIndex >= 0 ? argv[fromIndex + 1] : undefined;
-  if (fromIndex >= 0 && (!from || from.startsWith('--'))) throw new CliError('invalid_arguments', '--from requires a path');
-  const source = await locateTrayExecutable(from, notes);
-  const invocation = await trayInvocation(argv.includes('--npx'));
+  const source = await locateTrayExecutable(args.from, notes);
+  const invocation = await trayInvocation(args.npx);
   await mkdir(dir, { recursive: true });
   if (resolve(source).toLowerCase() !== resolve(exe).toLowerCase()) {
     try { await copyFile(source, exe); } catch (error: any) {
@@ -347,26 +382,56 @@ export async function runTrayCommand(argv: string[], out: CliOutput): Promise<nu
 
   let shortcut: string | null = null;
   const lnk = startMenuShortcut();
-  if (!argv.includes('--no-shortcut') && lnk) {
+  if (args.shortcut && lnk) {
     await mkdir(dirname(lnk), { recursive: true });
     const r = await powershell('$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AMX_LNK);$s.TargetPath=$env:AMX_EXE;$s.WorkingDirectory=$env:AMX_DIR;$s.Description=\'AgentMux tray\';$s.Save()',
       { AMX_LNK: lnk, AMX_EXE: exe, AMX_DIR: dir });
     if (r.ok) shortcut = lnk; else notes.push('Start-menu shortcut not created: ' + r.detail);
   }
   let autostart = false;
-  if (argv.includes('--autostart')) {
+  if (args.autostart === true) {
     const r = await powershell('New-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -Value (\'"\' + $env:AMX_EXE + \'"\') -PropertyType String -Force | Out-Null',
       { AMX_EXE: exe });
     if (r.ok) autostart = true; else notes.push('Autostart not enabled: ' + r.detail);
+  } else if (args.autostart === false) {
+    const r = await powershell('Remove-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -ErrorAction SilentlyContinue; exit 0', {});
+    if (!r.ok) notes.push('Could not remove autostart entry: ' + r.detail);
   }
   let started = false;
-  if (argv.includes('--start')) {
+  if (args.start) {
     spawn(exe, [], { detached: true, stdio: 'ignore', cwd: dir }).unref();
     started = true;
   }
   const size = (await stat(exe)).size;
-  return done({ action: 'installed', executable: exe, size, config: join(dir, TRAY_CONFIG), invocation, shortcut, autostart, started },
-    'Installed the AgentMux tray: ' + exe + '\nAgentMux command: ' + [invocation.command, ...invocation.args].join(' ') +
+  return trayDone(out, notes, { action: 'installed', executable: exe, size, config: join(dir, TRAY_CONFIG), invocation, shortcut, autostart, started },
+    'Installed the AgentMux tray: ' + exe + '\nAgentMux command: ' + formatCommand([invocation.command, ...invocation.args]) +
     (shortcut ? '\nStart-menu shortcut: ' + shortcut : '') + (autostart ? '\nStarts with Windows.' : '') +
     (started ? '' : '\nRun agentmux tray start to launch it.'));
+}
+
+export async function runTrayCommand(argv: string[], out: CliOutput): Promise<number> {
+  const sub = argv[0];
+  const rest = argv.slice(1);
+  if (sub === 'start') {
+    const parsed = parseCommandArgs({ path: ['tray', 'start'], summary: 'Start the tray', options: TRAY_JSON_OPTIONS }, rest);
+    return trayStartAction({ ...out, json: out.json || parsed.options.json === true });
+  }
+  if (sub === 'uninstall') {
+    const parsed = parseCommandArgs({ path: ['tray', 'uninstall'], summary: 'Uninstall the tray', options: TRAY_JSON_OPTIONS }, rest);
+    return trayUninstallAction({ ...out, json: out.json || parsed.options.json === true });
+  }
+  if (sub === 'install') {
+    const parsed = parseCommandArgs({ path: ['tray', 'install'], summary: 'Install the tray', options: TRAY_INSTALL_OPTIONS }, rest);
+    return trayInstallAction(
+      {
+        from: parsed.options.from as string | undefined,
+        npx: parsed.options.npx === true,
+        shortcut: parsed.options.shortcut !== false,
+        autostart: parsed.options.autostart as boolean | undefined,
+        start: parsed.options.start === true,
+      },
+      { ...out, json: out.json || parsed.options.json === true },
+    );
+  }
+  throw new UsageError('Unknown tray subcommand: ' + (sub ?? '(missing)') + '. Use install, uninstall, start, or snapshot.');
 }
