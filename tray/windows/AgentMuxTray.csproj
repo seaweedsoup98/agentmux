@@ -15,14 +15,22 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Version>0.6.1</Version>
-    <Product>AgentMux tray</Product>
+    <!-- Roslyn maps AssemblyTitle to Win32 FileDescription (shown by Task Manager). -->
+    <AssemblyTitle>AgentMux</AssemblyTitle>
+    <Product>AgentMux</Product>
     <Description>AgentMux Windows tray: agent registry, usage and session status.</Description>
+    <ApplicationIcon>agentmux.ico</ApplicationIcon>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <Optimize>true</Optimize>
   </PropertyGroup>
+  <ItemGroup>
+    <None Remove="agentmux.ico" />
+    <None Remove="tools\**" />
+    <EmbeddedResource Include="agentmux.ico" LogicalName="AgentMux.Tray.agentmux.ico" />
+  </ItemGroup>
   <ItemGroup>
     <Reference Include="System.Web.Extensions" />
   </ItemGroup>

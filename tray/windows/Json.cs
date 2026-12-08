@@ -13,10 +13,39 @@ namespace AgentMux.Tray
 
         public static Dictionary<string, object> Parse(string text)
         {
-            if (string.IsNullOrWhiteSpace(text)) return null;
-            try { return Serializer.DeserializeObject(text.Trim()) as Dictionary<string, object>; }
-            catch (ArgumentException) { return null; }
-            catch (InvalidOperationException) { return null; }
+            return TryParse(text, out var map, out _) ? map : null;
+        }
+
+        public static bool TryParse(string text, out Dictionary<string, object> result, out string error)
+        {
+            result = null;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                error = "JSON text is empty";
+                return false;
+            }
+            try
+            {
+                var parsed = Serializer.DeserializeObject(text.Trim());
+                if (parsed is Dictionary<string, object> map)
+                {
+                    result = map;
+                    error = null;
+                    return true;
+                }
+                error = "Expected a JSON object";
+                return false;
+            }
+            catch (ArgumentException ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            catch (InvalidOperationException ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         public static object Get(object node, params string[] path)
@@ -42,6 +71,8 @@ namespace AgentMux.Tray
         }
 
         public static bool Bool(object node, params string[] path) => Get(node, path) is bool b && b;
+
+        public static bool? TryBool(object node, params string[] path) => Get(node, path) is bool b ? b : (bool?)null;
 
         public static double? Num(object node, params string[] path)
         {

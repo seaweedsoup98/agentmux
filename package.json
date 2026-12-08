@@ -14,6 +14,8 @@
     "tray/windows/*.cs",
     "tray/windows/*.csproj",
     "tray/windows/app.manifest",
+    "tray/windows/App.config",
+    "tray/windows/agentmux.ico",
     ".agents",
     ".claude-plugin",
     "README.md",
