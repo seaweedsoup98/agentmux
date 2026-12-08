@@ -85,11 +85,12 @@ test('Antigravity bundle includes a command-free read-only reviewer agent', asyn
   );
 
   assert.match(source, /name:\s*agentmux-readonly/);
-  assert.match(source, /- view_file/);
-  assert.match(source, /- list_dir/);
-  assert.match(source, /- find_by_name/);
-  assert.match(source, /- grep_search/);
+  // The tool names the current AGY CLI declares; it has no listing or search tool of its own.
+  assert.match(source, /- read_file/);
+  assert.doesNotMatch(source, /- view_file/);
   assert.doesNotMatch(source, /- run_command/);
+  assert.doesNotMatch(source, /- write_file/);
+  assert.doesNotMatch(source, /- edit_file/);
   assert.doesNotMatch(source, /- write_to_file/);
   assert.doesNotMatch(source, /- replace_file_content/);
   assert.doesNotMatch(source, /- multi_replace_file_content/);

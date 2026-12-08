@@ -1,7 +1,6 @@
 import { loadRegistry, registryPath, updateRegistry, type AgentRegistry } from './agents.js';
 import { probeAgentCatalog } from './agent-catalog.js';
 import { NeedsInputError, resolveSelection, type NeedsInput } from './model-policy.js';
-import { respondPermission } from './permissions.js';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -34,7 +33,6 @@ import type {
   AgentmuxState,
   ExecutionController,
   FallbackPolicy,
-  PendingPermission,
   ProviderName,
   WorkspaceMode,
 } from './types.js';
@@ -120,7 +118,6 @@ async function refreshCatalog(path: string, kind: ProviderName): Promise<AgentRe
 
 export class AgentManager {
   private mcpConnection=false;
-  private readonly surfacedPermissions=new Set<string>();
   private readonly connectionId='h_'+randomUUID().replaceAll('-','');
   private hostSessionId=this.connectionId;
   private registering=false;
@@ -943,7 +940,7 @@ export class AgentManager {
     jobIds: string[],
     timeoutMs = 30_000,
     options: { onProgress?:(jobs:JobProgress[])=>void|Promise<void>;signal?:AbortSignal } = {},
-  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[]; permissions?: PendingPermission[] }> {
+  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
     const ids = [...new Set(jobIds)];
     const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
     const deadline = Date.now() + timeout;
@@ -1009,16 +1006,6 @@ export class AgentManager {
           lastReport=now;lastKey=key;
         }
         if(terminal){await this.markReceiptsRead(ids);return {jobs,timedOut:false,progress};}
-        // A worker blocked on its parent's decision must not leave the parent waiting blindly.
-        // Only requests this caller must answer, and each one only once, so a caller that
-        // chooses not to answer is not returned to in a tight loop.
-        const me=this.callerAgentId??(this.mcpConnection?this.hostSessionId:undefined);
-        const asking=Object.values(state.permissions??{}).filter(p=>p.status==='pending'&&ids.includes(p.jobId)&&
-          (me===undefined||p.recipientId===me)&&!this.surfacedPermissions.has(p.id));
-        if(asking.length){
-          for(const p of asking)this.surfacedPermissions.add(p.id);
-          return {jobs,timedOut:false,progress,permissions:asking.map(p=>structuredClone(p))};
-        }
         const remaining=deadline-Date.now();
         if(remaining<=0)return {jobs,timedOut:true,progress};
         await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
@@ -1044,41 +1031,6 @@ export class AgentManager {
         const receipt=state.messages['msg_done_'+id];
         if(receipt&&receipt.toAgentId===me&&!receipt.readAt)receipt.readAt=now;
       }
-    });
-  }
-
-  /** Whether this caller may answer a request: its own requests; for an external host also requests
-   * whose control tower is gone; for the local CLI operator (no MCP connection) any request. */
-  private mayAnswer(state: AgentmuxState, permission: PendingPermission): boolean {
-    if (this.callerAgentId) return permission.recipientId === this.callerAgentId;
-    if (!this.mcpConnection) return true;
-    if (permission.recipientId === this.hostSessionId) return true;
-    if (state.agents[permission.recipientId]) return false;
-    const host = state.hostSessions?.[permission.recipientId];
-    return !host || Boolean(host.disconnectedAt);
-  }
-
-  /** Pending worker permission requests this caller may answer. */
-  async permissionList(includeResolved = false): Promise<PendingPermission[]> {
-    const state = await this.store.load();
-    return Object.values(state.permissions ?? {})
-      .filter((p) => includeResolved || (p.status === 'pending' && Date.parse(p.expiresAt) > Date.now() &&
-        Boolean(state.jobs[p.jobId] && isPendingJob(state.jobs[p.jobId]))))
-      .filter((p) => this.mayAnswer(state, p))
-      .map((p) => ({ ...structuredClone(p), ...(p.recipientId === (this.callerAgentId ?? this.hostSessionId) ? { mine: true } : {}) }));
-  }
-
-  /** Answer a worker's permission request (the parent agent or an external control tower). */
-  async permissionRespond(requestId: string, optionId: string, remember = false): Promise<PendingPermission> {
-    return this.store.transaction((state) => {
-      const caller = this.caller(state);
-      const permission = state.permissions?.[requestId];
-      if (permission && !this.mayAnswer(state, permission)) throw new Error('Only the parent of the requesting worker may answer ' + requestId);
-      return respondPermission(state, requestId, optionId, {
-        id: caller?.id ?? (this.mcpConnection ? this.actor(state) : undefined),
-        access: caller?.access,
-        unrestricted: !caller,
-      }, remember);
     });
   }
 

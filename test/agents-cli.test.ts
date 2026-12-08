@@ -198,7 +198,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(r.json.source, 'acp');
     });
 
-    await t.test('tray-snapshot summarizes agents, health, sessions, permissions and failures', async () => {
+    await t.test('tray-snapshot summarizes agents, health, sessions and failures', async () => {
       const now = Date.now();
       const iso = (offset: number) => new Date(now - offset).toISOString();
       const state = {
@@ -217,7 +217,6 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
             failure: { code: 'QUOTA_EXHAUSTED', phase: 'execution', source: 'structured', message: 'quota', action: 'Wait for reset', retryable: true, safeToRetry: true, scope: 'provider' } },
         },
         teams: {}, messages: {}, delegations: {}, events: [], nextEventSeq: 1,
-        permissions: { p1: { id: 'p1', agentId: 'a1', status: 'pending' }, p2: { id: 'p2', agentId: 'a1', status: 'answered' } },
       };
       await writeFile(join(home, 'state.json'), JSON.stringify(state), 'utf8');
       const r = await cli(env, 'tray-snapshot', '--json');
@@ -226,12 +225,12 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(s.ok, true);
       assert.deepEqual(s.summary, {
         registeredAgents: 2, enabledAgents: 1, activeSessions: 1, running: 1, queued: 0,
-        awaitingPermission: 1, failedRecent: 1, loginRequired: ['claude'],
+        failedRecent: 1, loginRequired: ['claude'],
       });
       assert.deepEqual(s.providers.map((p: any) => [p.provider, p.installed, p.loginRequired]), [['codex', true, false], ['claude', true, true], ['antigravity', true, false]]);
       assert.deepEqual(s.sessions.map((x: any) => x.id), ['a1', 'a2']);
       const a1 = s.sessions[0];
-      assert.equal(a1.state, 'awaiting_permission');
+      assert.equal(a1.state, 'running');
       assert.deepEqual(a1.activity, { label: 'read_file', state: 'running', at: state.jobs.j1.activity.at });
       assert.equal(a1.startedAt, state.jobs.j1.startedAt);
       assert.deepEqual(s.failures.map((f: any) => [f.id, f.failureCode, f.provider]), [['j2', 'QUOTA_EXHAUSTED', 'codex']]);

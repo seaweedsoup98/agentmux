@@ -34,7 +34,7 @@ Fully restart native hosts. Use their native approval UI to allow only necessary
 - **Mix providers in one task.** A Codex session can delegate to Claude Code or Antigravity, and managed agents can spawn children across providers.
 - **Preserve native conversations.** Codex `thread_id`, Claude `session_id`, and Antigravity `conversation_id` are retained so work can resume in the same provider-native session.
 - **Delegate durable work.** By default, jobs run through a detached local broker, and jobs and messages are persisted across MCP/UI process restarts.
-- **Cheap for the calling agent.** 13 small MCP tools (about 1.6k tokens of definitions), and `spawn` returns at once: the result comes back to the host by itself (a background command, a queued Codex message or a channel event), so the calling model never polls.
+- **Cheap for the calling agent.** 12 small MCP tools (about 1.6k tokens of definitions), and `spawn` returns at once: the result comes back to the host by itself (a background command, a queued Codex message or a channel event), so the calling model never polls.
 - **Parallelize without immediately colliding on files.** Writable agents can be isolated in Git worktrees, with explicit diff/apply control before changes reach the base workspace.
 - **Reuse provider authentication.** agentmux invokes the installed provider CLIs and does not store provider credentials itself.
 - **Configure all three with one command.** Direct MCP and personal skills are the common path; native plugins are optional.
@@ -102,25 +102,26 @@ Version numbers must match. If no model is named, the default chosen at registra
 
 ## Native transports
 
-| Provider | 0.3 transport | Native session | Mid-turn approvals |
-| --- | --- | --- | --- |
-| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` | ✓ |
-| Codex | Codex app-server (official JSON-RPC) | `thread_id` | ✓ |
-| Claude Code | headless CLI (`claude -p`, as in 0.2); `claude-agent-acp` optional | `session_id` | – |
-| Other ACP agents | Agent Client Protocol | agent session ID | ✓ |
+| Provider | 0.3 transport | Native session |
+| --- | --- | --- |
+| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` |
+| Codex | Codex app-server (official JSON-RPC) | `thread_id` |
+| Claude Code | headless CLI (`claude -p`, as in 0.2); `claude-agent-acp` optional | `session_id` |
+| Other ACP agents | Agent Client Protocol | agent session ID |
 
 One agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. Tool calls, plans, context-window usage and cost are recorded on the job and in the state's event journal; `wait` shows the current activity.
 
 Claude Code and Codex (app-server transport) workers start with only the AgentMux MCP server, not every MCP server in your settings. A large personal MCP setup can add well over 100k tokens of tool definitions to every worker turn. Claude workers use `--strict-mcp-config`; Codex workers start their thread with your MCP servers, plugins and ChatGPT apps turned off and AgentMux pointed at the running version (your `config.toml` is not changed; other settings such as the service tier are kept). If your workers need your own servers, run `agentmux agents worker-mcp claude user` or `agentmux agents worker-mcp codex user`; `... agentmux` restores the default. Codex registered with another transport keeps your servers. The setting is stored in `~/.agentmux/settings.json`, separate from the agent registry. Other ACP workers (not AGY, whose own config already registers AgentMux) receive the AgentMux server in their session, so they can call `message_send` and `spawn` too.
 
-### Parent-approved permissions
+### Worker permissions
 
-When a worker asks for permission (an edit, a command), the request goes to whoever started it: its parent agent, or your control-tower session. `wait` and the background `agentmux wait` command return early with it, a Codex host gets it as a queued message, and an idle managed parent is woken. The parent answers with `permission_respond(request_id, option_id)`.
+Workers never wait for an approval. Each provider is launched in its own mode for the worker's access level, so it does not ask (see [Access modes](#access-modes)). When a provider asks anyway, AgentMux answers at once from the access level, and nobody else is asked:
 
-- The access ceiling decides first: read-only workers are never allowed to write; `full` workers are approved automatically.
-- A parent cannot approve beyond its own access. A Codex request to run outside its sandbox needs `full`. Lasting approvals (`allow_always`, Codex "accept for session") are offered only for full-access workers whose parent also has full access; otherwise use `permission_respond(remember=true)`.
-- `permission_respond(..., remember=true)` also approves that worker's later requests of the same kind (for example every shell command of an implementer), still within its access ceiling; a change outside its workspace keeps asking.
-- Unanswered requests are rejected after 10 minutes.
+- Reads, searches and AgentMux's own tools are allowed.
+- At `workspace-write`, edits inside the workspace are allowed, and so are AGY commands, which run in AGY's sandbox.
+- Below `full`, anything outside the workspace, a sandbox escape, a mode switch and other MCP servers' tools are refused. `full` allows everything.
+
+A refused action is listed in the job's warnings. AGY ends its turn when an action is refused, so its answer may be missing; send a follow-up, or spawn it again with more access if the user's request needs it. A child never runs with more access than its parent.
 
 ### Dispatch-and-continue
 
@@ -128,7 +129,7 @@ A control tower dispatches work, keeps working or ends its turn, and continues t
 
 | Host | `continuation` | How the result arrives |
 |---|---|---|
-| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. It returns early when a worker needs a permission decision. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
+| Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
 | Codex | `queue` | AgentMux runs `codex queue --thread <id>` for the thread that dispatched the job. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
 | Claude Code with the AgentMux channel | `push` | A channel event (research preview, opt-in, below). |
 | Managed workers, `codex exec`, other MCP clients | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
@@ -168,7 +169,7 @@ The interactive host can remain the external control tower, or a managed agent c
 
 ## Current scope
 
-The MCP server exposes 13 tools:
+The MCP server exposes 12 tools:
 
 - `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
 - `send` — continue the same provider-native conversation; the reply arrives the same way
@@ -178,7 +179,6 @@ The MCP server exposes 13 tools:
 - `recover` — explicitly retry, resume or hand off an interrupted job
 - `message_send` / `inbox` — messages between workers, their parent (`"parent"`) and named hosts; `inbox` marks what it returns as read
 - `session_register` — optionally name an independently opened host for messaging
-- `permission_respond` — answer a worker's permission request; `remember: true` approves that worker's later requests of the same kind
 - `providers` — install, sign-in and cooldown state, and remaining quota with `usage=true`
 - `workspace` — status, diff, apply or clean up a worker's isolated worktree
 
@@ -497,11 +497,13 @@ This keeps parallel writers reproducible while leaving integration authority wit
 
 | agentmux | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
-| `read-only` | `read-only` sandbox | `dontAsk` with only Read, Glob, Grep and AgentMux tools (`plan` when workers load your own MCP servers) | `plan` + sandbox + read-only tool profile |
-| `workspace-write` | `workspace-write` sandbox | `acceptEdits`, AgentMux tools pre-allowed | `accept-edits` + terminal sandbox |
-| `full` | `danger-full-access` | skip permission prompts | `accept-edits` + skip permission prompts |
+| `read-only` | `read-only` sandbox, approvals off | `dontAsk` with only Read, Glob, Grep and AgentMux tools (`plan` when workers load your own MCP servers) | `default` mode + sandbox + read-only tool profile |
+| `workspace-write` | `workspace-write` sandbox, approvals off | `acceptEdits`, AgentMux tools pre-allowed | `accept-edits` + terminal sandbox |
+| `full` | `danger-full-access`, approvals off | skip permission prompts | `accept-edits` + skip permission prompts |
 
-For Antigravity, `read-only` uses the bundled `agentmux-readonly` custom agent. Its native tool allowlist includes only repository-reading tools (`view_file`, `list_dir`, `find_by_name`, and `grep_search`) and excludes `run_command` and native file-writing tools. MCP inheritance permits AgentMux delegation; explicitly allow AgentMux tools and deny unrelated write-capable MCP tools through the provider's permission policy. This avoids headless permission prompts for shell-based reads while preserving a native read-only review surface. Provider permission enforcement must be checked separately.
+Codex workers run with approval policy `never`: an action the sandbox blocks comes back to Codex as an error and the turn goes on. AgentMux's MCP tools are pre-approved for them. Claude `-p` cannot ask, so it refuses tools it was not given; at `workspace-write` it runs only the commands your own Claude settings already allow, and these are not sandboxed on Windows. Other ACP agents run in a fixed mode per level (Claude Code ACP: `plan`, `acceptEdits`, `bypassPermissions`; Codex ACP: `read-only`, `workspace-write`, `agent-full-access`); a job fails before its prompt when the agent does not offer that mode.
+
+For Antigravity, `read-only` uses the bundled `agentmux-readonly` custom agent in AGY's `default` mode (its `plan` mode writes a plan file and waits for approval). Its native tool allowlist is `read_file` only and excludes `run_command` and native file-writing tools. The current AGY CLI has no separate listing or search tool (it lists and searches through `run_command`), so a read-only AGY worker reads the paths it is given and the files that name others. It inherits AGY's MCP servers so it can call AgentMux; a call to another server is refused.
 
 These mappings are intentionally conservative and are not identical security models.
 

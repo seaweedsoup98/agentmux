@@ -43,7 +43,7 @@ async function harness(t: TestContext, poolOptions: ConstructorParameters<typeof
     dir, log, state, pool, launch,
     turn: (overrides = {}) => ({
       agentId: 'agent-1', jobId: 'job-' + ++jobSeq, launch: launch(), launchKey: 'key-1',
-      prompt: 'hello', access: 'workspace-write', timeoutMs: 20_000, ...overrides,
+      prompt: 'hello', access: 'workspace-write', mode: 'accept-edits', timeoutMs: 20_000, ...overrides,
     }),
     calls: async (method?: string) => {
       let text = '';
@@ -277,9 +277,9 @@ test('rejects a second turn while one is active instead of restarting the agent'
 // ---------------------------------------------------------------------------
 // Configuration
 
-test('applies mode for access, model and thought level through set_config_option', TEST_TIMEOUT, async (t) => {
+test('applies the requested mode, model and thought level through set_config_option', TEST_TIMEOUT, async (t) => {
   const h = await harness(t);
-  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'read-only', model: 'claude-opus-5-5', thoughtLevel: 'xhigh' }));
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'read-only', mode: 'plan', model: 'claude-opus-5-5', thoughtLevel: 'xhigh' }));
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'model=claude-opus-5-5 thought=xhigh mode=plan');
   assert.deepEqual(result.catalog?.current, { model: 'claude-opus-5-5', thoughtLevel: 'xhigh', mode: 'plan' });
@@ -288,19 +288,27 @@ test('applies mode for access, model and thought level through set_config_option
   assert.deepEqual(sets, [['mode', 'plan'], ['model', 'claude-opus-5-5'], ['thought_level', 'xhigh']]);
 
   // A later turn only sends what changed.
-  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', model: 'claude-opus-5-5', thoughtLevel: 'low', nativeSessionId: result.nativeSessionId }));
+  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', mode: 'auto', model: 'claude-opus-5-5', thoughtLevel: 'low', nativeSessionId: result.nativeSessionId }));
   assert.equal(full.response, 'model=claude-opus-5-5 thought=low mode=auto');
   const later = (await h.calls('session/set_config_option')).slice(3).map((c) => [c.params.configId, c.params.value]);
   assert.deepEqual(later, [['mode', 'auto'], ['thought_level', 'low']]);
 });
 
-test('codex-acp: workspace-write mode and a warning for the missing thought level option', TEST_TIMEOUT, async (t) => {
+test('a mode the agent does not offer stops the turn before its prompt', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t);
+  const result = await h.pool.runTurn(h.turn({ prompt: 'never sent', access: 'read-only', mode: 'read-only' }));
+  assert.equal(result.errorKind, 'agent');
+  assert.match(result.error ?? '', /^Agent does not offer the read-only mode that AgentMux uses for read-only access \(modes: default, accept-edits, auto, plan\)/);
+  assert.equal((await h.calls('session/prompt')).length, 0);
+});
+
+test('codex-acp: fixed modes per access and a warning for the missing thought level option', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'codex' });
-  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gpt-6-luna', thoughtLevel: 'high' }));
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', mode: 'workspace-write', model: 'gpt-6-luna', thoughtLevel: 'high' }));
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'model=gpt-6-luna thought=undefined mode=workspace-write');
   assert.deepEqual(result.configWarnings, ['Agent exposes no thought level option; high was not applied']);
-  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', nativeSessionId: result.nativeSessionId }));
+  const full = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'full', mode: 'agent-full-access', nativeSessionId: result.nativeSessionId }));
   assert.equal(full.response, 'model=gpt-6-luna thought=undefined mode=agent-full-access');
   // collaboration_mode is never touched.
   assert.ok((await h.calls('session/set_config_option')).every((c) => c.params.configId !== 'collaboration_mode'));
@@ -309,7 +317,7 @@ test('codex-acp: workspace-write mode and a warning for the missing thought leve
 test('legacy agents are configured with session/set_mode and session/set_model', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'legacy' });
   const { updates, onUpdate } = collect();
-  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'read-only', model: 'gpt-6-luna[high]', onUpdate }));
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'read-only', mode: 'read-only', model: 'gpt-6-luna[high]', onUpdate }));
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'model=gpt-6-luna[high] thought=undefined mode=read-only');
   assert.deepEqual((await h.calls('session/set_mode')).map((c) => c.params), [{ sessionId: result.nativeSessionId, modeId: 'read-only' }]);
@@ -318,35 +326,42 @@ test('legacy agents are configured with session/set_mode and session/set_model',
   assert.ok(updates.some((u) => u.kind === 'mode' && u.mode === 'read-only'));
 });
 
-test('mode and thought-level failures are warnings; a model failure stops the turn', TEST_TIMEOUT, async (t) => {
+test('a refused mode or model stops the turn; a refused thought level is a warning', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_FAIL_CONFIG: 'mode,thought_level' });
-  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gemini-4-carbon', thoughtLevel: 'low' }));
+  const refused = await h.pool.runTurn(h.turn({ prompt: 'never sent' }));
+  assert.equal(refused.errorKind, 'agent');
+  assert.match(refused.error ?? '', /^Could not select agent mode accept-edits for workspace-write access: .*Refusing to change mode/);
+  assert.equal((await h.calls('session/prompt')).length, 0);
+
+  // The mode the session is already in needs no change.
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', access: 'read-only', mode: 'default', model: 'gemini-4-carbon', thoughtLevel: 'low' }));
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'model=gemini-4-carbon thought=high mode=default');
-  assert.equal(result.configWarnings.length, 2);
-  assert.match(result.configWarnings[0], /^Could not select agent mode accept-edits: .*Refusing to change mode/);
-  assert.match(result.configWarnings[1], /^Could not select thought level low: .*Refusing to change thought_level \(available: low, medium, high, xhigh\)$/);
+  assert.equal(result.configWarnings.length, 1);
+  assert.match(result.configWarnings[0], /^Could not select thought level low: .*Refusing to change thought_level \(available: low, medium, high, xhigh\)$/);
 
-  const bad = await h.pool.runTurn(h.turn({ prompt: 'never sent', model: 'gemini-9-imaginary' }));
+  const bad = await h.pool.runTurn(h.turn({ prompt: 'never sent', access: 'read-only', mode: 'default', model: 'gemini-9-imaginary' }));
   assert.equal(bad.errorKind, 'model');
   assert.match(bad.error ?? '', /^Could not select model gemini-9-imaginary: .*Invalid value .*\(available: gemini-4-neon, /);
   assert.equal((await h.calls('session/prompt')).length, 1);
 });
 
-test('legacy set_mode and set_model failures', TEST_TIMEOUT, async (t) => {
+test('legacy set_mode and set_model failures stop the turn', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'legacy', FAKE_ACP_FAIL_CONFIG: 'set_mode,set_model' });
-  const result = await h.pool.runTurn(h.turn({ access: 'read-only', model: 'gpt-6-luna[high]' }));
-  assert.equal(result.errorKind, 'model');
-  assert.match(result.error ?? '', /Could not select model gpt-6-luna\[high\]: session\/set_model: Refusing to change model/);
-  assert.match(result.configWarnings[0] ?? '', /Could not select agent mode read-only: session\/set_mode: Refusing/);
+  const mode = await h.pool.runTurn(h.turn({ access: 'read-only', mode: 'read-only', model: 'gpt-6-luna[high]' }));
+  assert.equal(mode.errorKind, 'agent');
+  assert.match(mode.error ?? '', /Could not select agent mode read-only for read-only access: session\/set_mode: Refusing/);
+  const model = await h.pool.runTurn(h.turn({ access: 'read-only', mode: undefined, model: 'gpt-6-luna[high]' }));
+  assert.equal(model.errorKind, 'model');
+  assert.match(model.error ?? '', /Could not select model gpt-6-luna\[high\]: session\/set_model: Refusing to change model/);
 });
 
 test('an agent without model selection rejects an explicit model', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'bare' });
-  const plain = await h.pool.runTurn(h.turn());
+  const plain = await h.pool.runTurn(h.turn({ mode: undefined }));
   assert.equal(plain.error, undefined, plain.error);
   assert.deepEqual(plain.configWarnings, []);
-  const result = await h.pool.runTurn(h.turn({ model: 'anything', thoughtLevel: 'high' }));
+  const result = await h.pool.runTurn(h.turn({ mode: undefined, model: 'anything', thoughtLevel: 'high' }));
   assert.equal(result.errorKind, 'model');
   assert.match(result.error ?? '', /agent exposes no model selection/);
 });
@@ -373,7 +388,7 @@ const permissionTurn = (h: Harness, onPermission?: AcpTurnRequest['onPermission'
 test('permission requests are routed to onPermission', TEST_TIMEOUT, async (t) => {
   const h = await harness(t);
   const seen: PermissionRequest[] = [];
-  const result = await h.pool.runTurn(permissionTurn(h, async (request) => { seen.push(request); return { outcome: 'selected', optionId: 'allow-once' }; }));
+  const result = await h.pool.runTurn(permissionTurn(h, (request) => { seen.push(request); return { outcome: 'selected', optionId: 'allow-once' }; }));
   assert.equal(result.error, undefined, result.error);
   assert.equal(result.response, 'permission: selected allow-once');
   assert.deepEqual(seen, [{
@@ -390,32 +405,15 @@ test('permission requests are routed to onPermission', TEST_TIMEOUT, async (t) =
 
 test('invalid, failing or missing permission decisions answer cancelled', TEST_TIMEOUT, async (t) => {
   const h = await harness(t);
-  const invalid = await h.pool.runTurn(permissionTurn(h, async () => ({ outcome: 'selected', optionId: 'bogus' })));
+  const invalid = await h.pool.runTurn(permissionTurn(h, () => ({ outcome: 'selected', optionId: 'bogus' })));
   assert.equal(invalid.response, 'permission: cancelled');
-  const thrown = await h.pool.runTurn(permissionTurn(h, async () => { throw new Error('parent unavailable'); }));
+  const thrown = await h.pool.runTurn(permissionTurn(h, () => { throw new Error('rule failed'); }));
   assert.equal(thrown.response, 'permission: cancelled');
   const missing = await h.pool.runTurn(permissionTurn(h));
   assert.equal(missing.response, 'permission: cancelled');
-  const rejected = await h.pool.runTurn(permissionTurn(h, async () => ({ outcome: 'selected', optionId: 'reject-once' })));
+  const rejected = await h.pool.runTurn(permissionTurn(h, () => ({ outcome: 'selected', optionId: 'reject-once' })));
   assert.equal(rejected.response, 'permission: selected reject-once');
   for (const result of [invalid, thrown, missing, rejected]) assert.equal(result.stopReason, 'end_turn');
-});
-
-test('cancelling a turn answers a pending permission request as cancelled', TEST_TIMEOUT, async (t) => {
-  const h = await harness(t);
-  const request = permissionTurn(h, () => {
-    setImmediate(() => h.pool.cancel(request.jobId));
-    return new Promise(() => undefined); // The parent never answers.
-  });
-  const result = await h.pool.runTurn(request);
-  assert.equal(result.canceled, true);
-  assert.equal(result.stopReason, 'cancelled');
-  assert.equal(result.error, undefined, result.error);
-  assert.equal(result.response, 'permission: cancelled');
-  // The agent ended the turn itself, so it was not killed and is reused.
-  const next = await h.pool.runTurn(h.turn());
-  assert.equal(next.error, undefined, next.error);
-  assert.equal((await h.calls('initialize')).length, 1);
 });
 
 // ---------------------------------------------------------------------------

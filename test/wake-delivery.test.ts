@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendEvent } from '../src/events.js';
-import { createPermission } from '../src/permissions.js';
+import { brief } from '../src/server.js';
 import type { AgentmuxState } from '../src/types.js';
 
 const at = '2026-12-07T00:00:00.000Z';
 
 function baseState(): AgentmuxState {
-  return { version: 1, agents: {}, jobs: {}, messages: {}, permissions: {}, events: [], nextEventSeq: 1 } as unknown as AgentmuxState;
+  return { version: 1, agents: {}, jobs: {}, messages: {}, events: [], nextEventSeq: 1 } as unknown as AgentmuxState;
 }
 
 test('a message whose wake turn never reached the provider goes back to the inbox', () => {
@@ -30,30 +30,14 @@ test('a message whose wake turn never reached the provider goes back to the inbo
   assert.equal(state.messages.msg_2.readAt, at);
 });
 
-function withWorker(parentStatus: 'idle' | 'running') {
+test('a finished job reports what AgentMux refused, in wait replies and in its receipt', () => {
   const state = baseState();
-  state.agents.a_parent = { id: 'a_parent', provider: 'claude', status: parentStatus, access: 'workspace-write', nativeSessionId: 's_p',
-    ...(parentStatus === 'running' ? { activeJobId: 'j_parent' } : {}), createdAt: at, updatedAt: at } as never;
-  state.agents.a_child = { id: 'a_child', provider: 'codex', status: 'running', access: 'workspace-write', parentAgentId: 'a_parent', activeJobId: 'j_child', createdAt: at, updatedAt: at } as never;
-  if (parentStatus === 'running') state.jobs.j_parent = { id: 'j_parent', agentId: 'a_parent', status: 'running', createdAt: at, startedAt: at } as never;
-  state.jobs.j_child = { id: 'j_child', agentId: 'a_child', status: 'running', createdAt: at, startedAt: at } as never;
-  const permission = createPermission(state, {
-    agentId: 'a_child', jobId: 'j_child', ownerMode: 'local', ownerPid: 1, ownerInstanceId: 'i',
-    request: { toolCall: { title: 'npm test', kind: 'execute' }, options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] } as never,
-  });
-  return { state, permission: permission! };
-}
-
-test('an idle managed parent is woken at once for a child permission request', () => {
-  const { state, permission } = withWorker('idle');
-  const wake = state.messages['msg_perm_' + permission.id].wakeJobId!;
-  assert.equal(state.jobs[wake].status, 'queued');
-  assert.equal(state.agents.a_parent.activeJobId, wake);
-});
-
-test('a busy managed parent gets the permission turn after its current one', () => {
-  const { state, permission } = withWorker('running');
-  const wake = state.messages['msg_perm_' + permission.id].wakeJobId!;
-  assert.equal(state.jobs[wake].status, 'queued');
-  assert.equal(state.agents.a_parent.activeJobId, 'j_parent', 'the running turn keeps its reservation');
+  const warning = 'AgentMux denied what read-only access does not cover: Edit README.md (read-only access does not cover edit).';
+  state.agents.a_w = { id: 'a_w', provider: 'antigravity', status: 'idle', access: 'read-only', createdAt: at, updatedAt: at } as never;
+  state.jobs.j_w = { id: 'j_w', agentId: 'a_w', status: 'succeeded', createdAt: at, finishedAt: at, replyToId: 'h_1', response: 'done', warnings: [warning] } as never;
+  state.hostSessions = { h_1: { id: 'h_1' } } as never;
+  appendEvent(state, { type: 'job.succeeded', createdAt: at, agentId: 'a_w', jobId: 'j_w' });
+  assert.match(state.messages.msg_done_j_w.body, /\nWarnings: AgentMux denied what read-only access does not cover: Edit README\.md/);
+  assert.deepEqual(brief(state.jobs.j_w).warnings, [warning]);
+  assert.equal(brief({ ...state.jobs.j_w, warnings: [] }).warnings, undefined);
 });

@@ -25,25 +25,9 @@ const MAX_FAILURES = 20;
 
 type Loose = Record<string, any>;
 
-function obj(value: unknown): Loose | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Loose : undefined;
-}
-
-/** Pending permission requests, if the state store carries them (v0.3 permission router). */
-function pendingPermissions(state: AgentmuxState): Loose[] {
-  const raw = (state as Loose).permissions;
-  const list = Array.isArray(raw) ? raw : obj(raw) ? Object.values(raw) : [];
-  return list.map(obj).filter((p): p is Loose => Boolean(p) && (p!.status === undefined || p!.status === 'pending'));
-}
-function permissionAgent(p: Loose): string | undefined {
-  const value = p.agentId ?? p.workerAgentId ?? p.workerId ?? p.worker;
-  return typeof value === 'string' ? value : undefined;
-}
-
-function sessionState(agent: AgentSession, latest: AgentJob | undefined, awaiting: boolean): string {
+function sessionState(agent: AgentSession, latest: AgentJob | undefined): string {
   const explicit = (agent as Loose).sessionState ?? (agent as Loose).state;
   if (typeof explicit === 'string') return explicit;
-  if (awaiting) return 'awaiting_permission';
   if (agent.status === 'running') return 'running';
   if (agent.status === 'error') return 'failed';
   if (agent.status === 'stopped') return 'closed';
@@ -58,7 +42,6 @@ function sessionsView(state: AgentmuxState, now: number) {
     list.push(job);
     jobsByAgent.set(job.agentId, list);
   }
-  const permissions = pendingPermissions(state);
   const sessions = [];
   for (const agent of Object.values(state.agents)) {
     const jobs = (jobsByAgent.get(agent.id) ?? []).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -67,10 +50,9 @@ function sessionsView(state: AgentmuxState, now: number) {
     const recent = now - Date.parse(agent.updatedAt) < RECENT_MS;
     if (!active && (agent.status === 'stopped' || !recent)) continue;
     const latest = (agent.activeJobId ? state.jobs[agent.activeJobId] : undefined) ?? (agent.latestJobId ? state.jobs[agent.latestJobId] : undefined) ?? jobs[0];
-    const awaiting = permissions.filter((p) => permissionAgent(p) === agent.id).length;
     sessions.push({
       id: agent.id, name: agent.name ?? null, provider: agent.provider,
-      status: agent.status, state: sessionState(agent, latest, awaiting > 0), active,
+      status: agent.status, state: sessionState(agent, latest), active,
       activity: latest?.activity ?? null,
       startedAt: latest?.startedAt ?? latest?.createdAt ?? agent.updatedAt,
       updatedAt: agent.updatedAt,
@@ -153,7 +135,6 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
   const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p)).map(providerView);
   const sessions = sessionsView(state, now);
   const failures = failuresView(state, now);
-  const permissions = pendingPermissions(state);
 
   const agents = registeredAgents(registry).map((agent) => {
     const provider = providers.find((p) => p.provider === agent.kind);
@@ -178,7 +159,6 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
       activeSessions: sessions.filter((s) => s.active).length,
       running: jobs.filter((j) => j.status === 'running').length,
       queued: jobs.filter((j) => j.status === 'queued').length,
-      awaitingPermission: permissions.length,
       failedRecent: failures.length,
       loginRequired: providers.filter((p) => p.loginRequired && p.installed).map((p) => p.provider),
     },
@@ -197,7 +177,7 @@ export async function runTraySnapshot(argv: string[], out: CliOutput): Promise<n
   else {
     const s = snapshot.summary;
     out.write('agents ' + s.enabledAgents + '/' + s.registeredAgents + ' enabled, ' + s.running + ' running, ' + s.queued + ' queued, ' +
-      s.awaitingPermission + ' awaiting permission, ' + s.failedRecent + ' failed (24h)' +
+      s.failedRecent + ' failed (24h)' +
       (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n');
   }
   return EXIT_OK;
