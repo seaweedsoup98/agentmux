@@ -55,25 +55,42 @@ namespace AgentMux.Tray
             Description = description;
         }
 
-        public static AgentMuxCli Locate(out string problem)
+        public static AgentMuxCli Locate(out string problem) => Locate(out problem, out _);
+
+        public static AgentMuxCli Locate(out string problem, out string configWarning)
         {
             problem = null;
+            configWarning = null;
             var dir = AppDomain.CurrentDomain.BaseDirectory;
             var configPath = Path.Combine(dir, ConfigName);
             if (File.Exists(configPath))
             {
-                var config = J.Parse(File.ReadAllText(configPath, Encoding.UTF8));
-                var command = J.Str(config, "command");
-                if (!string.IsNullOrEmpty(command))
+                try
                 {
-                    var env = new Dictionary<string, string>();
-                    var envObj = J.Obj(config, "env");
-                    if (envObj != null) foreach (var pair in envObj) if (pair.Value is string s) env[pair.Key] = s;
-                    var cwd = J.Str(config, "cwd");
-                    if (string.IsNullOrEmpty(cwd) || !Directory.Exists(cwd)) cwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                    return new AgentMuxCli(command, J.Strings(config, "args"), env, cwd, "config " + configPath);
+                    var raw = File.ReadAllText(configPath, Encoding.UTF8);
+                    if (!J.TryParse(raw, out var config, out var parseError))
+                    {
+                        configWarning = configPath + " is invalid JSON (" + parseError + "). Run `agentmux tray install` to repair it.";
+                    }
+                    else
+                    {
+                        var command = J.Str(config, "command");
+                        if (!string.IsNullOrEmpty(command))
+                        {
+                            var env = new Dictionary<string, string>();
+                            var envObj = J.Obj(config, "env");
+                            if (envObj != null) foreach (var pair in envObj) if (pair.Value is string s) env[pair.Key] = s;
+                            var cwd = J.Str(config, "cwd");
+                            if (string.IsNullOrEmpty(cwd) || !Directory.Exists(cwd)) cwd = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                            return new AgentMuxCli(command, J.Strings(config, "args"), env, cwd, "config " + configPath);
+                        }
+                        configWarning = configPath + " has no command. Run `agentmux tray install` to repair it.";
+                    }
                 }
-                problem = configPath + " has no command";
+                catch (Exception error)
+                {
+                    configWarning = "Could not read " + configPath + ": " + error.Message + ". Run `agentmux tray install` to repair it.";
+                }
             }
 
             // npm global install: <prefix>\agentmux.cmd next to <prefix>\node_modules\@jiho.ko\agentmux\dist\index.js
@@ -88,7 +105,8 @@ namespace AgentMux.Tray
                 if (File.Exists(script) && node != null) return new AgentMuxCli(node, new[] { script }, null, home, "npm global " + script);
                 return new AgentMuxCli(Path.Combine(Environment.SystemDirectory, "cmd.exe"), new[] { "/d", "/c", "agentmux" }, null, home, "PATH agentmux.cmd");
             }
-            problem = (problem != null ? problem + "; " : "") + "AgentMux was not found. Run `agentmux tray install`.";
+            var notFound = "AgentMux was not found. Run `agentmux tray install`.";
+            problem = configWarning != null ? configWarning + Environment.NewLine + notFound : notFound;
             return null;
         }
 

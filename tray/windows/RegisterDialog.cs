@@ -57,31 +57,30 @@ namespace AgentMux.Tray
 
     /// <summary>Register an agent: probe its live catalog through `agentmux agents probe`, require a default
     /// model (and thought level when offered), then save with `agentmux agents register`.</summary>
-    internal sealed class RegisterDialog : Form
+    internal sealed class RegisterDialog : TrayDialog
     {
         private readonly TrayContext _tray;
+        private readonly List<TrayKindItem> _installedKinds;
         private readonly ComboBox _kind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
         private readonly ComboBox _transport = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
         private readonly ListBox _models = new ListBox { Height = 170, Dock = DockStyle.Fill, IntegralHeight = false };
         private readonly ComboBox _thought = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
-        private readonly Label _status = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(3, 7, 3, 3), MaximumSize = new Size(400, 0) };
+        private readonly Label _status = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(3, 7, 3, 3) };
         private readonly Button _probe = new Button { Text = "Probe again", AutoSize = true };
         private readonly Button _save = new Button { Text = "Register", AutoSize = true, Enabled = false };
         private int _probeVersion;
         private bool _loading;
+        private bool _thoughtLevelsAvailable;
         private object _catalog;
 
         public RegisterDialog(TrayContext tray)
         {
             _tray = tray;
             Text = "Register agent — AgentMux";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleMode = AutoScaleMode.Font;
-            Font = SystemFonts.MessageBoxFont;
-            ClientSize = new Size(560, 460);
-            ShowInTaskbar = true;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = false;
+            ClientSize = new Size(580, 480);
+            MinimumSize = new Size(500, 420);
 
             var grid = Ui.Grid(2);
             grid.Controls.Add(Ui.Label("Agent"), 0, 0); grid.Controls.Add(_kind, 1, 0);
@@ -91,89 +90,153 @@ namespace AgentMux.Tray
             grid.Controls.Add(_status, 1, 4);
             grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 180));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            SetContent(grid);
+
             var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
-            Controls.Add(grid);
-            Controls.Add(Ui.Buttons(cancel, _save, _probe));
+            SetFooterButtons(cancel, _save, _probe);
             CancelButton = cancel;
             AcceptButton = _save;
 
-            foreach (var k in J.List(tray.Snapshot, "kinds"))
+            _installedKinds = _tray.Model?.Kinds?.Where(k => k.Installed).ToList() ?? new List<TrayKindItem>();
+            _loading = true;
+            if (_installedKinds.Count == 0)
             {
-                var label = J.Str(k, "label") + (J.Bool(k, "registered") ? "  (registered — re-register)" : "");
-                _kind.Items.Add(new Choice(J.Str(k, "kind"), label, true));
+                _status.ForeColor = SystemColors.GrayText;
+                _status.Text = _tray.Model?.ConnectionState == TrayConnectionState.Checking
+                    ? "Still checking installed agent CLIs. Close this window and try again in a moment."
+                    : "No installed agent CLIs were detected. Install Antigravity, Codex, or Claude Code, refresh the tray, and try again.";
             }
-            if (_kind.Items.Count == 0)
+            else
             {
-                foreach (var kind in new[] { "antigravity", "codex", "claude" }) _kind.Items.Add(new Choice(kind, TrayContext.KindLabel(kind), true));
+                _kind.Items.Add(new Choice(null, "(choose an installed agent…)", true));
+                foreach (var k in _installedKinds)
+                {
+                    var label = k.Label + (k.Registered ? "  (registered — re-register)" : "");
+                    _kind.Items.Add(new Choice(k.Kind, label, true));
+                }
+                _kind.SelectedIndex = 0;
+                _status.ForeColor = SystemColors.GrayText;
+                _status.Text = "Choose an installed agent above to probe its models.";
             }
-            _kind.SelectedIndexChanged += (s, e) => { FillTransports(); _ = Probe(); };
-            _transport.SelectedIndexChanged += (s, e) => { if (!_loading) _ = Probe(); };
-            _models.SelectedIndexChanged += (s, e) => { if (!_loading) FillLevels(_thought.SelectedItem is Choice c ? c.Value : null); UpdateSave(); };
-            _thought.SelectedIndexChanged += (s, e) => UpdateSave();
-            _probe.Click += async (s, e) => await Probe();
-            _save.Click += async (s, e) => await Save();
-            var firstUnregistered = J.List(tray.Snapshot, "kinds").FindIndex(k => !J.Bool(k, "registered"));
-            Shown += (s, e) => _kind.SelectedIndex = Math.Max(0, firstUnregistered);
+            _loading = false;
+
+            _kind.SelectedIndexChanged += async (s, e) =>
+            {
+                if (_loading) return;
+                if (Kind == null)
+                {
+                    ClearCatalog();
+                    _loading = true;
+                    _transport.Items.Clear();
+                    _loading = false;
+                    _status.ForeColor = SystemColors.GrayText;
+                    _status.Text = "Choose an installed agent above to probe its models.";
+                    UpdateControlStates();
+                    return;
+                }
+                FillTransports();
+                await ProbeAsync();
+            };
+            _transport.SelectedIndexChanged += async (s, e) =>
+            {
+                if (!_loading && Kind != null) await ProbeAsync();
+            };
+            _models.SelectedIndexChanged += (s, e) =>
+            {
+                if (_loading) return;
+                FillLevels(_thought.SelectedItem is Choice c ? c.Value : null);
+                UpdateControlStates();
+            };
+            _thought.SelectedIndexChanged += (s, e) => { if (!_loading) UpdateControlStates(); };
+            _probe.Click += async (s, e) => await ProbeAsync();
+            _save.Click += async (s, e) => await SaveAsync();
+
+            UpdateControlStates();
         }
 
         private string Kind => (_kind.SelectedItem as Choice)?.Value;
         private string Transport => (_transport.SelectedItem as Choice)?.Value;
 
-        private void FillTransports()
+        protected override void UpdateControlStates()
         {
-            _loading = true;
-            _transport.Items.Clear();
-            var kind = J.List(_tray.Snapshot, "kinds").FirstOrDefault(k => J.Str(k, "kind") == Kind);
-            var transports = kind != null ? J.Strings(kind, "transports") : new List<string>();
-            var preferred = kind != null ? J.Str(kind, "defaultTransport") : null;
-            if (transports.Count == 0) transports.Add(preferred ?? "default");
-            foreach (var t in transports) _transport.Items.Add(new Choice(t, t + (t == preferred ? " (recommended)" : ""), true));
-            Ui.Select(_transport, preferred);
-            _loading = false;
+            var hasKind = Kind != null;
+            _kind.Enabled = !IsBusy && _installedKinds.Count > 0;
+            _transport.Enabled = !IsBusy && hasKind && _transport.Items.Count > 0;
+            _models.Enabled = !IsBusy && _models.Items.Count > 0;
+            _thought.Enabled = !IsBusy && _thoughtLevelsAvailable;
+            _probe.Enabled = !IsBusy && hasKind;
+            _save.Enabled = !IsBusy && hasKind && _models.SelectedItem is Choice &&
+                (!_thoughtLevelsAvailable || (_thought.SelectedItem is Choice c && c.Value != null));
         }
 
-        private async System.Threading.Tasks.Task Probe()
+        private void ClearCatalog()
         {
-            var kind = Kind;
-            if (kind == null) return;
-            var version = ++_probeVersion;
             _loading = true;
             _catalog = null;
             _models.Items.Clear();
             _thought.Items.Clear();
+            _thoughtLevelsAvailable = false;
             _loading = false;
-            _save.Enabled = false;
-            _probe.Enabled = false;
-            _status.ForeColor = SystemColors.GrayText;
-            _status.Text = "Reading the live catalog from " + TrayContext.KindLabel(kind) + " (no prompt is sent)…";
-            var args = new List<string> { "agents", "probe", kind, "--json" };
-            if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
-            var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
-            if (IsDisposed || version != _probeVersion) return;
-            _probe.Enabled = true;
-            if (!result.Ok)
-            {
-                _status.ForeColor = Color.Firebrick;
-                _status.Text = "Probe failed: " + result.ErrorMessage;
-                return;
-            }
-            var catalog = J.Obj(result.Json, "catalog");
-            _catalog = catalog;
+        }
+
+        private void FillTransports()
+        {
             _loading = true;
-            foreach (var model in Choice.FromCatalog(catalog, "models")) _models.Items.Add(model);
-            var levels = Choice.FromCatalog(catalog, "thoughtLevels");
-            var current = J.Str(catalog, "current", "model");
-            for (var i = 0; i < _models.Items.Count; i++) if (((Choice)_models.Items[i]).Value == current) _models.SelectedIndex = i;
+            _transport.Items.Clear();
+            var kind = _installedKinds.FirstOrDefault(k => k.Kind == Kind);
+            var transports = kind != null ? new List<string>(kind.Transports) : new List<string>();
+            var preferred = kind?.DefaultTransport;
+            if (transports.Count == 0) transports.Add(preferred ?? "default");
+            foreach (var t in transports)
+                _transport.Items.Add(new Choice(t, t + (t == preferred ? " (recommended)" : ""), true));
+            Ui.Select(_transport, preferred);
             _loading = false;
-            FillLevels(J.Str(catalog, "current", "thoughtLevel"));
-            var info = J.Obj(result.Json, "agentInfo");
+        }
+
+        private async System.Threading.Tasks.Task ProbeAsync()
+        {
+            var kind = Kind;
+            if (kind == null) return;
+            var version = ++_probeVersion;
+            ClearCatalog();
             _status.ForeColor = SystemColors.GrayText;
-            _status.Text = _models.Items.Count + " models from " + J.Str(result.Json, "source") +
-                (info != null ? " · " + J.Str(info, "name") + " " + J.Str(info, "version") : "") +
-                (J.Str(result.Json, "note") != null ? "\n" + J.Str(result.Json, "note") : "") +
-                "\nChoose the default model" + (levels.Count > 0 ? " and thought level" : "") + " for new sessions.";
-            UpdateSave();
+            _status.Text = "Reading the live catalog from " + TrayModel.KindLabel(kind) + " (no prompt is sent)…";
+
+            await RunBusyAsync("Probing " + TrayModel.KindLabel(kind) + "…", async () =>
+            {
+                var args = new List<string> { "agents", "probe", kind, "--json" };
+                if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
+                var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
+                if (IsDisposed || version != _probeVersion) return;
+                if (!result.Ok)
+                {
+                    _status.ForeColor = Color.Firebrick;
+                    _status.Text = "Probe failed: " + J.Clip(result.ErrorMessage, 200);
+                    ShowError(DialogHost.FormatCliError(result), "AgentMux — Probe failed", "Could not probe " + TrayModel.KindLabel(kind));
+                    return;
+                }
+                var catalog = J.Obj(result.Json, "catalog");
+                _catalog = catalog;
+                _loading = true;
+                foreach (var model in Choice.FromCatalog(catalog, "models")) _models.Items.Add(model);
+                var levels = Choice.FromCatalog(catalog, "thoughtLevels");
+                var current = J.Str(catalog, "current", "model");
+                for (var i = 0; i < _models.Items.Count; i++)
+                {
+                    if (((Choice)_models.Items[i]).Value == current) _models.SelectedIndex = i;
+                }
+                _loading = false;
+                FillLevels(J.Str(catalog, "current", "thoughtLevel"));
+                var info = J.Obj(result.Json, "agentInfo");
+                _status.ForeColor = SystemColors.GrayText;
+                _status.Text = _models.Items.Count + " models from " + J.Str(result.Json, "source") +
+                    (info != null ? " · " + J.Str(info, "name") + " " + J.Str(info, "version") : "") +
+                    (J.Str(result.Json, "note") != null ? Environment.NewLine + J.Str(result.Json, "note") : "") +
+                    Environment.NewLine + "Choose the default model" + (levels.Count > 0 ? " and thought level" : "") + " for new sessions.";
+            });
         }
 
         /// <summary>Show only the levels of the chosen model, keeping the previous pick when it is offered.</summary>
@@ -187,38 +250,42 @@ namespace AgentMux.Tray
                 var any = Choice.FromCatalog(_catalog, "thoughtLevels").Count > 0;
                 _thought.Items.Add(new Choice(null, any ? "(this model has no thought level)" : "(not offered by this agent)"));
                 _thought.SelectedIndex = 0;
-                _thought.Enabled = false;
+                _thoughtLevelsAvailable = false;
                 return;
             }
-            _thought.Enabled = true;
+            _thoughtLevelsAvailable = true;
             foreach (var level in levels) _thought.Items.Add(level);
             Ui.Select(_thought, levels.Any(l => l.Value == keep) ? keep : null);
         }
 
-        private void UpdateSave()
+        private async System.Threading.Tasks.Task SaveAsync()
         {
-            _save.Enabled = _models.SelectedItem is Choice && (!_thought.Enabled || _thought.SelectedItem is Choice c && c.Value != null);
-        }
-
-        private async System.Threading.Tasks.Task Save()
-        {
-            if (!(_models.SelectedItem is Choice model)) return;
-            var args = new List<string> { "agents", "register", Kind, "--model", model.Value, "--json" };
+            var kind = Kind;
+            if (kind == null || !(_models.SelectedItem is Choice model)) return;
+            var args = new List<string> { "agents", "register", kind, "--model", model.Value, "--json" };
             if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
-            if (_thought.Enabled && _thought.SelectedItem is Choice level && level.Value != null) { args.Add("--thought"); args.Add(level.Value); }
-            _save.Enabled = _probe.Enabled = false;
+            if (_thoughtLevelsAvailable && _thought.SelectedItem is Choice level && level.Value != null)
+            {
+                args.Add("--thought");
+                args.Add(level.Value);
+            }
             _status.ForeColor = SystemColors.GrayText;
             _status.Text = "Registering…";
-            var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
-            if (IsDisposed) return;
-            if (result.Ok) { DialogResult = DialogResult.OK; Close(); return; }
-            _probe.Enabled = true;
-            UpdateSave();
-            var message = result.ErrorMessage;
-            var candidates = J.List(result.Json, "candidates").Select(c => J.Str(c, "value")).Take(8).ToList();
-            if (candidates.Count > 0) message += "\nCandidates: " + string.Join(", ", candidates);
-            _status.ForeColor = Color.Firebrick;
-            _status.Text = message;
+
+            await RunBusyAsync("Registering " + TrayModel.KindLabel(kind) + "…", async () =>
+            {
+                var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
+                if (IsDisposed) return;
+                if (result.Ok)
+                {
+                    DialogResult = DialogResult.OK;
+                    Close();
+                    return;
+                }
+                _status.ForeColor = Color.Firebrick;
+                _status.Text = "Registration failed.";
+                ShowError(DialogHost.FormatCliError(result), "AgentMux — Registration failed", "Could not register " + TrayModel.KindLabel(kind));
+            });
         }
     }
 }
