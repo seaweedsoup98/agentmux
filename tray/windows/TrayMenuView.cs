@@ -36,8 +36,10 @@ namespace AgentMux.Tray
 
         private TrayModel _pendingModel;
         private bool _isOpen;
+        private bool _flushQueued;
 
         public ContextMenuStrip Menu => _menu;
+        public bool IsOpen => _isOpen;
 
         public Action<TrayWarningItem> OnWarningClick;
         public Action<string, bool> OnAgentSetEnabled;
@@ -90,6 +92,7 @@ namespace AgentMux.Tray
 
             _menu.Opening += (s, e) =>
             {
+                _flushQueued = false;
                 if (_pendingModel != null)
                 {
                     var pending = _pendingModel;
@@ -104,24 +107,53 @@ namespace AgentMux.Tray
             {
                 _isOpen = false;
                 OnClosed?.Invoke();
-                if (_pendingModel != null)
-                {
-                    var pending = _pendingModel;
-                    _pendingModel = null;
-                    ApplyInPlace(pending);
-                }
+                QueueFlushPending();
             };
         }
 
         public void Update(TrayModel model)
         {
-            if (model == null) return;
+            if (model == null || _menu.IsDisposed) return;
             if (_isOpen)
+            {
+                _pendingModel = model;
+                ApplyTextOnlyWhileOpen(model);
+                return;
+            }
+            if (_flushQueued)
             {
                 _pendingModel = model;
                 return;
             }
             ApplyInPlace(model);
+        }
+
+        private void QueueFlushPending()
+        {
+            if (_flushQueued || _menu.IsDisposed) return;
+            if (_menu.IsHandleCreated)
+            {
+                _flushQueued = true;
+                try
+                {
+                    _menu.BeginInvoke((Action)FlushPendingModel);
+                    return;
+                }
+                catch (InvalidOperationException)
+                {
+                    _flushQueued = false;
+                }
+            }
+            FlushPendingModel();
+        }
+
+        private void FlushPendingModel()
+        {
+            _flushQueued = false;
+            if (_menu.IsDisposed || _isOpen || _pendingModel == null) return;
+            var pending = _pendingModel;
+            _pendingModel = null;
+            ApplyInPlace(pending);
         }
 
         public void SyncAutostart(bool isChecked, bool isEnabled)
@@ -198,13 +230,122 @@ namespace AgentMux.Tray
             }
         }
 
+        private void ApplyTextOnlyWhileOpen(TrayModel model)
+        {
+            _menu.SuspendLayout();
+            try
+            {
+                SetText(_headerItem, EscapeMenuText(model.HeaderText));
+                UpdateTextPoolInPlace(_usageItems, model.UsageLines, ExtractUsageKey, ExtractProviderPrefix);
+                UpdateTextPoolInPlace(_sessionItems, model.SessionLines, ExtractSessionKey, ExtractSessionKey);
+
+                if (_agentItems.Count > 0)
+                {
+                    _agents.DropDown.SuspendLayout();
+                    try
+                    {
+                        foreach (var item in _agentItems)
+                        {
+                            if (!(item.Tag is TrayAgentItem bound)) continue;
+                            for (var i = 0; i < model.Agents.Count; i++)
+                            {
+                                var updated = model.Agents[i];
+                                if (string.Equals(updated.Kind, bound.Kind, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    SetText(item, EscapeMenuText(updated.DisplayText));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _agents.DropDown.ResumeLayout(true);
+                    }
+                }
+            }
+            finally
+            {
+                _menu.ResumeLayout(true);
+            }
+        }
+
+        private static void UpdateTextPoolInPlace(
+            List<ToolStripMenuItem> items,
+            IReadOnlyList<string> lines,
+            Func<string, string> primaryKey,
+            Func<string, string> secondaryKey)
+        {
+            if (items.Count == 0 || lines.Count == 0) return;
+            var used = new bool[lines.Count];
+
+            for (var i = 0; i < items.Count; i++)
+            {
+                var currentText = UnescapeMenuText(items[i].Text);
+                var key = primaryKey(currentText);
+                var matchedIndex = -1;
+
+                for (var j = 0; j < lines.Count; j++)
+                {
+                    if (!used[j] && string.Equals(primaryKey(lines[j]), key, StringComparison.Ordinal))
+                    {
+                        matchedIndex = j;
+                        break;
+                    }
+                }
+
+                if (matchedIndex < 0)
+                {
+                    var fallbackKey = secondaryKey(currentText);
+                    for (var j = 0; j < lines.Count; j++)
+                    {
+                        if (!used[j] && string.Equals(secondaryKey(lines[j]), fallbackKey, StringComparison.Ordinal))
+                        {
+                            matchedIndex = j;
+                            break;
+                        }
+                    }
+                }
+
+                if (matchedIndex >= 0)
+                {
+                    used[matchedIndex] = true;
+                    SetText(items[i], EscapeMenuText(lines[matchedIndex]));
+                }
+            }
+        }
+
+        private static string ExtractUsageKey(string line)
+        {
+            var idx = line.IndexOf(" — ", StringComparison.Ordinal);
+            return idx >= 0 ? line.Substring(0, idx) : line;
+        }
+
+        private static string ExtractProviderPrefix(string line)
+        {
+            var key = ExtractUsageKey(line);
+            var idx = key.IndexOf(" · ", StringComparison.Ordinal);
+            return idx >= 0 ? key.Substring(0, idx) : key;
+        }
+
+        private static string ExtractSessionKey(string line)
+        {
+            var first = line.IndexOf(" · ", StringComparison.Ordinal);
+            if (first < 0) return line;
+            var second = line.IndexOf(" · ", first + 3, StringComparison.Ordinal);
+            return second >= 0 ? line.Substring(0, second) : line;
+        }
+
         private ToolStripMenuItem CreateWarningItem()
         {
             var item = new ToolStripMenuItem { ToolTipText = "Click for details" };
             item.Click += (s, e) =>
             {
                 if (s is ToolStripMenuItem mi && mi.Tag is TrayWarningItem warning)
-                    OnWarningClick?.Invoke(warning);
+                {
+                    var captured = warning;
+                    OnWarningClick?.Invoke(captured);
+                }
             };
             return item;
         }
@@ -224,7 +365,11 @@ namespace AgentMux.Tray
             toggleItem.Click += (s, e) =>
             {
                 if (s is ToolStripMenuItem mi && mi.Tag is TrayAgentItem agent)
-                    OnAgentSetEnabled?.Invoke(agent.Kind, !agent.Enabled);
+                {
+                    var kind = agent.Kind;
+                    var enable = !agent.Enabled;
+                    OnAgentSetEnabled?.Invoke(kind, enable);
+                }
             };
 
             var item = new ToolStripMenuItem();
@@ -282,6 +427,8 @@ namespace AgentMux.Tray
         }
 
         private static string EscapeMenuText(string text) => string.IsNullOrEmpty(text) ? "" : text.Replace("&", "&&");
+
+        private static string UnescapeMenuText(string text) => string.IsNullOrEmpty(text) ? "" : text.Replace("&&", "&");
 
         private static void SetText(ToolStripItem item, string value)
         {

@@ -44,7 +44,10 @@ namespace AgentMux.Tray
         private readonly List<string> _baseArgs;
         private readonly Dictionary<string, string> _env;
         private readonly string _cwd;
+        private volatile bool _stopped;
         public string Description { get; }
+
+        public void Stop() => _stopped = true;
 
         private AgentMuxCli(string command, IEnumerable<string> baseArgs, Dictionary<string, string> env, string cwd, string description)
         {
@@ -126,6 +129,7 @@ namespace AgentMux.Tray
 
         public Task<CliResult> RunAsync(TimeSpan timeout, params string[] args)
         {
+            if (_stopped) return Task.FromResult(new CliResult { ExitCode = -1, Stderr = "AgentMux tray is exiting." });
             var all = _baseArgs.Concat(args.Where(a => a != null)).ToList();
             return Task.Run(() => Run(all, timeout));
         }
@@ -133,6 +137,12 @@ namespace AgentMux.Tray
         private CliResult Run(List<string> args, TimeSpan timeout)
         {
             var result = new CliResult();
+            if (_stopped)
+            {
+                result.ExitCode = -1;
+                result.Stderr = "AgentMux tray is exiting.";
+                return result;
+            }
             var psi = new ProcessStartInfo(_command, string.Join(" ", args.Select(Quote)))
             {
                 UseShellExecute = false,

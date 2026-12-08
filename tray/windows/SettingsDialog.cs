@@ -176,8 +176,9 @@ namespace AgentMux.Tray
 
         private async Task ReloadCoreAsync(string select)
         {
+            if (_tray.IsExiting || IsDisposed) return;
             var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(30), "agents", "list", "--json");
-            if (IsDisposed) return;
+            if (_tray.IsExiting || IsDisposed) return;
             if (!result.Ok)
             {
                 _info.Text = "Could not read the registry: " + result.ErrorMessage;
@@ -250,14 +251,15 @@ namespace AgentMux.Tray
             CliResult result = null;
             var ran = await RunBusyAsync(statusText, async () =>
             {
+                if (_tray.IsExiting || IsDisposed) return;
                 result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args);
-                if (IsDisposed) return;
+                if (_tray.IsExiting || IsDisposed) return;
                 if (!result.Ok)
                 {
                     ShowError(DialogHost.FormatCliError(result), "AgentMux", "Command failed");
                 }
                 await ReloadCoreAsync(selectAfter);
-                _ = _tray.RefreshAsync();
+                if (!_tray.IsExiting && !IsDisposed) _ = _tray.RefreshAsync();
             });
             return ran ? result : null;
         }

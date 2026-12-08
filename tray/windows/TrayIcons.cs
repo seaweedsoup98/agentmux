@@ -11,10 +11,11 @@ namespace AgentMux.Tray
     /// sharing the same rounded-square A-mux artwork.</summary>
     internal static class TrayIcons
     {
-        private static readonly Color NormalColor = Color.FromArgb(31, 111, 235);
+        private static readonly Color AppFallbackColor = Color.FromArgb(31, 111, 235);
+        private static readonly Color CheckingColor = Color.FromArgb(13, 148, 136);
 
         public static readonly Icon App = LoadAppIcon();
-        public static readonly Icon Normal = Make(NormalColor);
+        public static readonly Icon Normal = Make(CheckingColor);
         public static readonly Icon Ok = Make(Color.FromArgb(46, 160, 67));
         public static readonly Icon Busy = Make(Color.FromArgb(31, 111, 235));
         public static readonly Icon Attention = Make(Color.FromArgb(210, 153, 34));
@@ -42,7 +43,7 @@ namespace AgentMux.Tray
             }
             catch { /* fall back to procedural fallback */ }
 
-            return Make(NormalColor, 32);
+            return Make(AppFallbackColor, 32);
         }
 
         private static Icon Make(Color fill, int? explicitSize = null)

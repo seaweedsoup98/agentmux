@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -16,9 +17,10 @@ namespace AgentMux.Tray
         private const int SlowMs = 60000;
         private static readonly TimeSpan PeriodicUsageInterval = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan MenuUsageInterval = TimeSpan.FromMinutes(2);
-        private static readonly MethodInfo ShowContextMenuMethod = typeof(NotifyIcon).GetMethod(
-            "ShowContextMenu",
-            BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly MethodInfo ShowContextMenuMethod = FindShowContextMenuMethod();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         private readonly NotifyIcon _icon;
         private readonly TrayMenuView _menuView;
@@ -31,8 +33,13 @@ namespace AgentMux.Tray
         private readonly HashSet<string> _seenFailures = new HashSet<string>();
         private HashSet<string> _seenLogin = new HashSet<string>();
         private bool _firstSnapshotPending = true;
-        private bool _firstNotifyBaseline = true;
-        private bool _refreshing, _pendingRefresh, _pendingUsage, _refreshAllRunning;
+        private bool _exiting;
+        private bool _refreshAllRunning;
+        private Task _activeRefresh;
+        private bool _activeRefreshHasUsage;
+        private bool _queuedRefresh;
+        private bool _queuedUsage;
+        private TaskCompletionSource<bool> _queuedWaiter;
         private int _unacknowledgedFailures;
         private DateTime _lastUsageProbe = DateTime.MinValue;
 
@@ -40,7 +47,22 @@ namespace AgentMux.Tray
         public Dictionary<string, object> Snapshot { get; private set; }
         public string LastError { get; private set; }
         public AgentMuxCli Cli => _cli;
+        public bool IsExiting => _exiting;
         public int ExitCode { get; private set; }
+
+        private static MethodInfo FindShowContextMenuMethod()
+        {
+            try
+            {
+                return typeof(NotifyIcon).GetMethod(
+                    "ShowContextMenu",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         public TrayContext(string smokeLog)
         {
@@ -61,10 +83,12 @@ namespace AgentMux.Tray
                 OnQuitClick = () => ExitThread(),
                 OnOpening = () =>
                 {
+                    if (_exiting) return;
                     _unacknowledgedFailures = 0;
                     SyncAutostartInMenu();
                     SyncView();
-                    _ = RefreshAsync(DateTime.UtcNow - _lastUsageProbe >= MenuUsageInterval);
+                    UpdateTimer();
+                    _ = RefreshAsync(DateTime.UtcNow - _lastUsageProbe >= MenuUsageInterval, coalesceWithInFlight: true);
                 },
                 OnClosed = () => UpdateTimer(),
             };
@@ -82,7 +106,10 @@ namespace AgentMux.Tray
             };
 
             _timer = new Timer { Interval = SlowMs };
-            _timer.Tick += async (s, e) => await RefreshAsync();
+            _timer.Tick += async (s, e) =>
+            {
+                if (!_exiting) await RefreshAsync(forceUsage: false, coalesceWithInFlight: true);
+            };
             _timer.Start();
 
             SyncAutostartInMenu();
@@ -92,21 +119,29 @@ namespace AgentMux.Tray
 
         private void ShowTrayMenu()
         {
-            try
+            if (_exiting) return;
+            if (ShowContextMenuMethod != null)
             {
-                if (ShowContextMenuMethod != null)
+                try
                 {
                     ShowContextMenuMethod.Invoke(_icon, null);
                     return;
                 }
+                catch
+                {
+                    if (_menuView.IsOpen || _menuView.Menu.Visible) return;
+                }
             }
-            catch { /* fall back to Cursor.Position below */ }
 
+            if (_menuView.IsOpen || _menuView.Menu.Visible) return;
+            var handle = _menuView.Menu.Handle;
+            if (handle != IntPtr.Zero) SetForegroundWindow(handle);
             _menuView.Menu.Show(Cursor.Position);
         }
 
         private async Task StartAsync()
         {
+            if (_exiting) return;
             if (_cli == null)
             {
                 _firstSnapshotPending = false;
@@ -121,7 +156,7 @@ namespace AgentMux.Tray
                 await RefreshAsync(true);
             }
 
-            if (_smokeLog == null) return;
+            if (_exiting || _smokeLog == null) return;
             var report = new StringBuilder(DescribeForSmoke());
             var windowsOk = true;
             foreach (var (name, create) in new (string, Func<Form>)[] {
@@ -185,8 +220,11 @@ namespace AgentMux.Tray
 
         // ------------------------------------------------------------------ refresh
 
-        public async Task RefreshAsync(bool forceUsage = false)
+        public Task RefreshAsync(bool forceUsage = false) => RefreshAsync(forceUsage, coalesceWithInFlight: false);
+
+        private async Task RefreshAsync(bool forceUsage, bool coalesceWithInFlight)
         {
+            if (_exiting) return;
             if (_cli == null)
             {
                 _firstSnapshotPending = false;
@@ -194,34 +232,99 @@ namespace AgentMux.Tray
                 SyncView();
                 return;
             }
-            if (_refreshing) { _pendingRefresh = true; _pendingUsage |= forceUsage; return; }
-            _refreshing = true;
+
+            if (_activeRefresh != null)
+            {
+                if (coalesceWithInFlight && (!forceUsage || _activeRefreshHasUsage))
+                {
+                    await _activeRefresh;
+                    return;
+                }
+
+                _queuedRefresh = true;
+                _queuedUsage |= forceUsage;
+                if (_queuedWaiter == null) _queuedWaiter = new TaskCompletionSource<bool>();
+                var waitTask = _queuedWaiter.Task;
+                await waitTask;
+                return;
+            }
+
+            var loop = RunRefreshLoopAsync(forceUsage);
+            _activeRefresh = loop;
+            await loop;
+        }
+
+        private async Task RunRefreshLoopAsync(bool initialUsage)
+        {
+            var usage = initialUsage;
+            TaskCompletionSource<bool> currentWaiter = null;
             try
             {
-                var usage = forceUsage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
-                if (usage) _lastUsageProbe = DateTime.UtcNow;
-                var result = await _cli.RunAsync(TimeSpan.FromSeconds(usage ? 120 : 60), "tray-snapshot", "--json", usage ? "--usage" : null);
-                _firstSnapshotPending = false;
-                if (result.Ok)
+                while (true)
                 {
-                    Snapshot = result.Json;
-                    LastError = null;
-                    Notify(result.Json);
+                    if (_exiting)
+                    {
+                        currentWaiter?.TrySetResult(true);
+                        break;
+                    }
+
+                    _activeRefreshHasUsage = usage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
+                    try
+                    {
+                        await ExecuteSingleSnapshotAsync(usage);
+                    }
+                    finally
+                    {
+                        currentWaiter?.TrySetResult(true);
+                    }
+
+                    if (_exiting || !_queuedRefresh) break;
+
+                    usage = _queuedUsage;
+                    currentWaiter = _queuedWaiter;
+                    _queuedRefresh = false;
+                    _queuedUsage = false;
+                    _queuedWaiter = null;
                 }
-                else LastError = result.ErrorMessage;
-                SyncView();
             }
-            finally { _refreshing = false; }
-            if (_pendingRefresh)
+            finally
             {
-                var nextUsage = _pendingUsage;
-                _pendingRefresh = _pendingUsage = false;
-                await RefreshAsync(nextUsage);
+                _queuedRefresh = false;
+                _queuedUsage = false;
+                var leftover = _queuedWaiter;
+                _queuedWaiter = null;
+                leftover?.TrySetResult(true);
+                _activeRefresh = null;
+                _activeRefreshHasUsage = false;
             }
+        }
+
+        private async Task ExecuteSingleSnapshotAsync(bool forceUsage)
+        {
+            if (_exiting) return;
+            var usage = forceUsage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
+            if (usage) _lastUsageProbe = DateTime.UtcNow;
+            var result = await _cli.RunAsync(TimeSpan.FromSeconds(usage ? 120 : 60), "tray-snapshot", "--json", usage ? "--usage" : null);
+            if (_exiting) return;
+
+            var isFirstAttempt = _firstSnapshotPending;
+            _firstSnapshotPending = false;
+            if (result.Ok)
+            {
+                Snapshot = result.Json;
+                LastError = null;
+                Notify(result.Json, suppressBalloons: isFirstAttempt);
+            }
+            else
+            {
+                LastError = result.ErrorMessage;
+            }
+            SyncView();
         }
 
         private void SyncView()
         {
+            if (_exiting) return;
             var model = TrayModel.Build(
                 _firstSnapshotPending,
                 _cli != null,
@@ -258,18 +361,19 @@ namespace AgentMux.Tray
 
         private void UpdateTimer()
         {
-            var running = Model != null ? Model.RunningCount : 0;
-            var interval = running > 0 ? FastMs : SlowMs;
+            if (_exiting) return;
+            var interval = _menuView.IsOpen ? FastMs : SlowMs;
             if (_timer.Interval != interval) _timer.Interval = interval;
         }
 
         private void SyncAutostartInMenu()
         {
+            if (_exiting) return;
             try { _menuView.SyncAutostart(Autostart.Enabled, true); }
             catch { _menuView.SyncAutostart(false, false); }
         }
 
-        private void Notify(Dictionary<string, object> snapshot)
+        private void Notify(Dictionary<string, object> snapshot, bool suppressBalloons)
         {
             var fresh = new List<Dictionary<string, object>>();
             foreach (var failure in J.List(snapshot, "failures"))
@@ -282,9 +386,7 @@ namespace AgentMux.Tray
             var newLogin = login.Where(k => !_seenLogin.Contains(k)).ToList();
             _seenLogin = login;
 
-            var first = _firstNotifyBaseline;
-            _firstNotifyBaseline = false;
-            if (first) return;
+            if (suppressBalloons) return;
 
             if (newLogin.Count > 0)
             {
@@ -312,7 +414,7 @@ namespace AgentMux.Tray
 
         private void Balloon(string title, string text, ToolTipIcon icon)
         {
-            if (_smokeLog != null) return;
+            if (_exiting || _smokeLog != null) return;
             _icon.ShowBalloonTip(10000, title, string.IsNullOrEmpty(text) ? " " : J.Clip(text, 250), icon);
         }
 
@@ -322,7 +424,7 @@ namespace AgentMux.Tray
 
         private async Task SetAgentEnabledAsync(string kind, bool enable)
         {
-            if (_cli == null || string.IsNullOrEmpty(kind)) return;
+            if (_exiting || _cli == null || string.IsNullOrEmpty(kind)) return;
             if (!enable)
             {
                 var confirmed = _dialogs.Confirm(
@@ -332,14 +434,16 @@ namespace AgentMux.Tray
                     "New sessions will not be able to spawn " + TrayModel.KindLabel(kind) + " until it is re-enabled. Running sessions are not affected.",
                     "Disable",
                     MessageBoxIcon.Question);
-                if (!confirmed) return;
+                if (!confirmed || _exiting) return;
             }
             await RunAgentAction(enable ? "enable" : "disable", kind);
         }
 
         public async Task<CliResult> RunAgentAction(string action, string kind)
         {
+            if (_exiting || _cli == null) return new CliResult { ExitCode = -1, Stderr = "AgentMux tray is exiting." };
             var result = await _cli.RunAsync(action == "refresh" ? TimeSpan.FromSeconds(120) : TimeSpan.FromSeconds(60), "agents", action, kind, "--json");
+            if (_exiting) return result;
             if (!result.Ok)
             {
                 _dialogs.ShowMessage(
@@ -349,56 +453,95 @@ namespace AgentMux.Tray
                     DialogHost.FormatCliError(result),
                     MessageBoxIcon.Warning);
             }
-            await RefreshAsync();
+            if (!_exiting) await RefreshAsync();
             return result;
         }
 
         private async Task RefreshAllAsync()
         {
-            if (_cli == null || _refreshAllRunning) return;
+            if (_exiting || _cli == null || _refreshAllRunning) return;
             _refreshAllRunning = true;
             SyncView();
             try
             {
                 await RefreshAsync(forceUsage: true);
-                if (Snapshot != null && !_dialogs.HasOpenDialog)
+                if (_exiting) return;
+
+                if (Snapshot == null)
                 {
-                    var problems = new List<string>();
-                    var refreshedAny = false;
-                    var agents = Model != null
-                        ? Model.Agents.Where(a => a.Installed).ToList()
-                        : new List<TrayAgentItem>();
+                    if (!string.IsNullOrEmpty(LastError))
+                        Balloon("AgentMux refresh", "Refresh failed: " + LastError, ToolTipIcon.Warning);
+                    return;
+                }
 
-                    foreach (var agent in agents)
-                    {
-                        refreshedAny = true;
-                        var result = await _cli.RunAsync(TimeSpan.FromSeconds(120), "agents", "refresh", agent.Kind, "--json");
-                        if (!result.Ok)
-                            problems.Add(agent.Label + ": " + result.ErrorMessage);
-                        else if (!J.Bool(result.Json, "defaultsValid", "model") || !J.Bool(result.Json, "defaultsValid", "thoughtLevel"))
-                            problems.Add(agent.Label + ": the saved default model or thought level is no longer offered; open Agent settings.");
-                    }
+                if (_dialogs.HasOpenDialog)
+                {
+                    var dialogName = string.IsNullOrEmpty(_dialogs.ActiveDialogName) ? "open dialog" : _dialogs.ActiveDialogName;
+                    Balloon("AgentMux refresh", "Catalogs skipped: close " + dialogName + " first.", ToolTipIcon.Info);
+                    return;
+                }
 
-                    if (refreshedAny) await RefreshAsync(forceUsage: false);
-                    if (problems.Count > 0)
+                var problems = new List<string>();
+                var refreshedAny = false;
+                string skippedDialog = null;
+                var agents = Model != null
+                    ? Model.Agents.Where(a => a.Installed).ToList()
+                    : new List<TrayAgentItem>();
+
+                foreach (var agent in agents)
+                {
+                    if (_exiting) return;
+                    if (_dialogs.HasOpenDialog)
                     {
-                        _dialogs.ShowDetails(
-                            "AgentMux — Refresh",
-                            "Some agent catalogs need attention",
-                            string.Join(Environment.NewLine + Environment.NewLine, problems),
-                            MessageBoxIcon.Warning);
+                        skippedDialog = string.IsNullOrEmpty(_dialogs.ActiveDialogName) ? "open dialog" : _dialogs.ActiveDialogName;
+                        break;
                     }
+                    refreshedAny = true;
+                    var result = await _cli.RunAsync(TimeSpan.FromSeconds(120), "agents", "refresh", agent.Kind, "--json");
+                    if (_exiting) return;
+                    if (!result.Ok)
+                        problems.Add(agent.Label + ": " + result.ErrorMessage);
+                    else if (!J.Bool(result.Json, "defaultsValid", "model") || !J.Bool(result.Json, "defaultsValid", "thoughtLevel"))
+                        problems.Add(agent.Label + ": the saved default model or thought level is no longer offered; open Agent settings.");
+                }
+
+                if (refreshedAny) await RefreshAsync(forceUsage: false);
+                if (_exiting) return;
+
+                if (problems.Count > 0)
+                {
+                    _dialogs.ShowDetails(
+                        "AgentMux — Refresh",
+                        "Some agent catalogs need attention",
+                        string.Join(Environment.NewLine + Environment.NewLine, problems),
+                        MessageBoxIcon.Warning);
+                }
+                else if (skippedDialog != null)
+                {
+                    Balloon("AgentMux refresh", "Catalogs skipped: close " + skippedDialog + " first.", ToolTipIcon.Info);
+                }
+                else if (!string.IsNullOrEmpty(LastError))
+                {
+                    Balloon("AgentMux refresh", "Refresh failed: " + LastError, ToolTipIcon.Warning);
+                }
+                else
+                {
+                    Balloon(
+                        "AgentMux refresh",
+                        refreshedAny ? "Agent catalogs are up to date." : "Status and quota are up to date.",
+                        ToolTipIcon.Info);
                 }
             }
             finally
             {
                 _refreshAllRunning = false;
-                SyncView();
+                if (!_exiting) SyncView();
             }
         }
 
         private void ToggleAutostart()
         {
+            if (_exiting) return;
             try
             {
                 Autostart.Set(!Autostart.Enabled);
@@ -417,12 +560,14 @@ namespace AgentMux.Tray
 
         private void OpenTrayDialog(string kind, string displayName, Func<Form> create)
         {
-            if (_cli == null) return;
-            _dialogs.OpenDialog(kind, displayName, create, () => RefreshAsync());
+            if (_exiting || _cli == null) return;
+            _dialogs.OpenDialog(kind, displayName, create, () => _exiting ? Task.CompletedTask : RefreshAsync());
         }
 
         protected override void ExitThreadCore()
         {
+            _exiting = true;
+            _cli?.Stop();
             _timer.Stop();
             _icon.Visible = false;
             _dialogs.CloseActive();

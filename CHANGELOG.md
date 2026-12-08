@@ -23,7 +23,7 @@
 - Failures are classified from the error lines kept while streaming, with the same results as before.
 
 ### The Windows tray menu stays put and the dialogs are safer
-- The menu is built once and updated in place. It no longer flickers or closes an open submenu every 15 seconds, and changes that arrive while it is open apply when it closes. It refreshes every 15 seconds while a job runs, every 60 seconds otherwise, and whenever you open the menu.
+- The menu is built once and updated in place. It no longer flickers or closes an open submenu every 15 seconds. While it is open, numbers and status text update in place; rows that appear or disappear update when it closes.
 - Left click opens the menu too. An agent row no longer turns the agent on or off when clicked: use Enable or Disable in its submenu, and disabling asks first.
 - At startup the tray shows "Checking…" instead of a gray "AgentMux unavailable", and the sign-in balloon appears only when sign-in state changes, not on every start.
 - Warning rows open a window with the full text and a Copy button. Every usage pool is listed with its name, and the two refresh items are now one Refresh.

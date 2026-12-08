@@ -60,7 +60,7 @@ namespace AgentMux.Tray
     internal sealed class RegisterDialog : TrayDialog
     {
         private readonly TrayContext _tray;
-        private readonly List<TrayKindItem> _installedKinds;
+        private readonly List<TrayKindItem> _availableKinds;
         private readonly ComboBox _kind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
         private readonly ComboBox _transport = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
         private readonly ListBox _models = new ListBox { Height = 170, Dock = DockStyle.Fill, IntegralHeight = false };
@@ -100,26 +100,30 @@ namespace AgentMux.Tray
             CancelButton = cancel;
             AcceptButton = _save;
 
-            _installedKinds = _tray.Model?.Kinds?.Where(k => k.Installed).ToList() ?? new List<TrayKindItem>();
+            _availableKinds = _tray.Model?.Kinds?.Where(k => k.Installed != false).ToList() ?? new List<TrayKindItem>();
             _loading = true;
-            if (_installedKinds.Count == 0)
+            if (_availableKinds.Count == 0)
             {
                 _status.ForeColor = SystemColors.GrayText;
-                _status.Text = _tray.Model?.ConnectionState == TrayConnectionState.Checking
-                    ? "Still checking installed agent CLIs. Close this window and try again in a moment."
-                    : "No installed agent CLIs were detected. Install Antigravity, Codex, or Claude Code, refresh the tray, and try again.";
+                _status.Text = "No installed agent CLIs were detected. Install Antigravity, Codex, or Claude Code, refresh the tray, and try again.";
             }
             else
             {
-                _kind.Items.Add(new Choice(null, "(choose an installed agent…)", true));
-                foreach (var k in _installedKinds)
+                var allUnknown = _availableKinds.All(k => !k.Installed.HasValue);
+                var allKnownInstalled = _availableKinds.All(k => k.Installed == true);
+                _kind.Items.Add(new Choice(null, allKnownInstalled ? "(choose an installed agent…)" : "(choose an agent…)", true));
+                foreach (var k in _availableKinds)
                 {
-                    var label = k.Label + (k.Registered ? "  (registered — re-register)" : "");
+                    var label = k.Label;
+                    if (k.Registered) label += "  (registered — re-register)";
+                    if (!k.Installed.HasValue) label += "  (install status unknown)";
                     _kind.Items.Add(new Choice(k.Kind, label, true));
                 }
                 _kind.SelectedIndex = 0;
                 _status.ForeColor = SystemColors.GrayText;
-                _status.Text = "Choose an installed agent above to probe its models.";
+                _status.Text = allUnknown
+                    ? "Status snapshot unavailable (install status unknown). Choose an agent above to probe its models."
+                    : "Choose an agent above to probe its models.";
             }
             _loading = false;
 
@@ -133,7 +137,7 @@ namespace AgentMux.Tray
                     _transport.Items.Clear();
                     _loading = false;
                     _status.ForeColor = SystemColors.GrayText;
-                    _status.Text = "Choose an installed agent above to probe its models.";
+                    _status.Text = "Choose an agent above to probe its models.";
                     UpdateControlStates();
                     return;
                 }
@@ -163,7 +167,7 @@ namespace AgentMux.Tray
         protected override void UpdateControlStates()
         {
             var hasKind = Kind != null;
-            _kind.Enabled = !IsBusy && _installedKinds.Count > 0;
+            _kind.Enabled = !IsBusy && _availableKinds.Count > 0;
             _transport.Enabled = !IsBusy && hasKind && _transport.Items.Count > 0;
             _models.Enabled = !IsBusy && _models.Items.Count > 0;
             _thought.Enabled = !IsBusy && _thoughtLevelsAvailable;
@@ -186,7 +190,7 @@ namespace AgentMux.Tray
         {
             _loading = true;
             _transport.Items.Clear();
-            var kind = _installedKinds.FirstOrDefault(k => k.Kind == Kind);
+            var kind = _availableKinds.FirstOrDefault(k => k.Kind == Kind);
             var transports = kind != null ? new List<string>(kind.Transports) : new List<string>();
             var preferred = kind?.DefaultTransport;
             if (transports.Count == 0) transports.Add(preferred ?? "default");
@@ -199,7 +203,7 @@ namespace AgentMux.Tray
         private async System.Threading.Tasks.Task ProbeAsync()
         {
             var kind = Kind;
-            if (kind == null) return;
+            if (kind == null || _tray.IsExiting || IsDisposed) return;
             var version = ++_probeVersion;
             ClearCatalog();
             _status.ForeColor = SystemColors.GrayText;
@@ -207,10 +211,11 @@ namespace AgentMux.Tray
 
             await RunBusyAsync("Probing " + TrayModel.KindLabel(kind) + "…", async () =>
             {
+                if (_tray.IsExiting || IsDisposed) return;
                 var args = new List<string> { "agents", "probe", kind, "--json" };
                 if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
                 var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
-                if (IsDisposed || version != _probeVersion) return;
+                if (_tray.IsExiting || IsDisposed || version != _probeVersion) return;
                 if (!result.Ok)
                 {
                     _status.ForeColor = Color.Firebrick;
@@ -261,7 +266,7 @@ namespace AgentMux.Tray
         private async System.Threading.Tasks.Task SaveAsync()
         {
             var kind = Kind;
-            if (kind == null || !(_models.SelectedItem is Choice model)) return;
+            if (kind == null || _tray.IsExiting || IsDisposed || !(_models.SelectedItem is Choice model)) return;
             var args = new List<string> { "agents", "register", kind, "--model", model.Value, "--json" };
             if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
             if (_thoughtLevelsAvailable && _thought.SelectedItem is Choice level && level.Value != null)
@@ -274,8 +279,9 @@ namespace AgentMux.Tray
 
             await RunBusyAsync("Registering " + TrayModel.KindLabel(kind) + "…", async () =>
             {
+                if (_tray.IsExiting || IsDisposed) return;
                 var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
-                if (IsDisposed) return;
+                if (_tray.IsExiting || IsDisposed) return;
                 if (result.Ok)
                 {
                     DialogResult = DialogResult.OK;

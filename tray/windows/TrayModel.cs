@@ -64,7 +64,7 @@ namespace AgentMux.Tray
         public string Label { get; }
         public bool Registered { get; }
         public bool Enabled { get; }
-        public bool Installed { get; }
+        public bool? Installed { get; }
         public string DefaultTransport { get; }
         public IReadOnlyList<string> Transports { get; }
 
@@ -73,7 +73,7 @@ namespace AgentMux.Tray
             string label,
             bool registered,
             bool enabled,
-            bool installed,
+            bool? installed,
             string defaultTransport,
             IReadOnlyList<string> transports)
         {
@@ -91,6 +91,7 @@ namespace AgentMux.Tray
     internal sealed class TrayModel
     {
         private static readonly TimeSpan StaleAge = TimeSpan.FromMinutes(10);
+        private static readonly string[] KnownKinds = { "antigravity", "codex", "claude" };
 
         public TrayConnectionState ConnectionState { get; }
         public TrayIconState IconState { get; }
@@ -214,7 +215,7 @@ namespace AgentMux.Tray
             var usageLines = snapshot != null ? BuildUsageLines(snapshot) : new List<string>();
             var sessionLines = snapshot != null ? BuildSessionLines(snapshot) : new List<string>();
             var agents = snapshot != null ? BuildAgentItems(snapshot) : new List<TrayAgentItem>();
-            var kinds = snapshot != null ? BuildKindItems(snapshot) : new List<TrayKindItem>();
+            var kinds = BuildKindItems(snapshot);
 
             BuildDialogMenuState(
                 cliAvailable,
@@ -391,27 +392,54 @@ namespace AgentMux.Tray
 
         private static List<TrayKindItem> BuildKindItems(Dictionary<string, object> snapshot)
         {
-            var providerInstalled = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in J.List(snapshot, "providers"))
+            var providerInstalled = new Dictionary<string, bool?>(StringComparer.OrdinalIgnoreCase);
+            if (snapshot != null)
             {
-                var kind = J.Str(p, "provider");
-                if (!string.IsNullOrEmpty(kind))
-                    providerInstalled[kind] = J.Bool(p, "installed");
+                foreach (var p in J.List(snapshot, "providers"))
+                {
+                    var kind = J.Str(p, "provider");
+                    if (!string.IsNullOrEmpty(kind))
+                        providerInstalled[kind] = J.TryBool(p, "installed");
+                }
             }
 
             var items = new List<TrayKindItem>();
-            foreach (var k in J.List(snapshot, "kinds"))
+            if (snapshot != null)
             {
-                var kind = J.Str(k, "kind");
-                if (string.IsNullOrEmpty(kind)) continue;
-                var label = J.Str(k, "label") ?? KindLabel(kind);
-                var registered = J.Bool(k, "registered");
-                var enabled = J.Bool(k, "enabled");
-                var installed = J.TryBool(k, "installed") ?? (providerInstalled.TryGetValue(kind, out var inst) && inst);
-                var defaultTransport = J.Str(k, "defaultTransport");
-                var transports = J.Strings(k, "transports");
-                items.Add(new TrayKindItem(kind, label, registered, enabled, installed, defaultTransport, transports));
+                foreach (var k in J.List(snapshot, "kinds"))
+                {
+                    var kind = J.Str(k, "kind");
+                    if (string.IsNullOrEmpty(kind)) continue;
+                    var label = J.Str(k, "label") ?? KindLabel(kind);
+                    var registered = J.Bool(k, "registered");
+                    var enabled = J.Bool(k, "enabled");
+                    var installed = J.TryBool(k, "installed");
+                    if (!installed.HasValue && providerInstalled.TryGetValue(kind, out var provInst))
+                        installed = provInst;
+                    var defaultTransport = J.Str(k, "defaultTransport");
+                    var transports = J.Strings(k, "transports");
+                    items.Add(new TrayKindItem(kind, label, registered, enabled, installed, defaultTransport, transports));
+                }
             }
+
+            if (items.Count == 0)
+            {
+                foreach (var kind in KnownKinds)
+                {
+                    bool? installed = null;
+                    if (providerInstalled.TryGetValue(kind, out var provInst))
+                        installed = provInst;
+                    items.Add(new TrayKindItem(
+                        kind,
+                        KindLabel(kind),
+                        false,
+                        false,
+                        installed,
+                        null,
+                        new List<string>()));
+                }
+            }
+
             return items;
         }
 
