@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { appendEvent } from './events.js';
@@ -802,11 +802,12 @@ export async function sweepOrphanWorktrees(
 
   const addRepoToPrune = async (repo: string | undefined) => {
     if (!repo) return;
-    const key = normalizePathKey(repo);
-    if (reposToPrune.has(key)) return;
-    if (await exists(repo)) {
-      reposToPrune.set(key, repo);
-    }
+    // The real path: git reports long paths while a recorded root may be a Windows 8.3 short path
+    // (C:\Users\RUNNER~1\...), and the same repo must be pruned once.
+    const real = await realpath(repo).catch(() => undefined);
+    if (!real) return;
+    const key = normalizePathKey(real);
+    if (!reposToPrune.has(key)) reposToPrune.set(key, real);
   };
 
   for (const repo of options.gitRoots ?? []) {
