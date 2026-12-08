@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ProcessRunner } from '../src/process.js';
+import { MAX_STREAM_LINE_CHARS, MAX_STREAM_STDERR_CHARS, ProcessRunner } from '../src/process.js';
 import { runCommand } from '../src/command.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -103,4 +103,101 @@ test('Windows AGY probes and workers disable only their own updater', {
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('streaming mode delivers > 4 MiB of lines without accumulating stdout', async () => {
+  const runner = new ProcessRunner();
+  const lines: string[] = [];
+  const script = [
+    "const chunk = JSON.stringify({ payload: 'x'.repeat(65500) }) + '\\n';",
+    "async function run() {",
+    "  for (let i = 0; i < 100; i += 1) {",
+    "    if (!process.stdout.write(chunk)) await new Promise((r) => process.stdout.once('drain', r));",
+    "  }",
+    "  const utf8 = Buffer.from('하한 검토\\n');",
+    "  process.stdout.write(utf8.subarray(0, 1));",
+    "  await new Promise((r) => setTimeout(r, 20));",
+    "  process.stdout.write(utf8.subarray(1));",
+    "}",
+    "run();",
+  ].join('\n');
+  const result = await runner.run('stream-6mib', {
+    command: process.execPath, args: ['-e', script], cwd: process.cwd(),
+  }, (line) => { lines.push(line); }, { stream: true, timeoutMs: 15_000 });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.failure, undefined);
+  assert.equal(result.stdout, '');
+  assert.equal(result.droppedLines, 0);
+  assert.equal(lines.length, 101);
+  assert.equal(lines.at(-1), '하한 검토');
+  assert.equal(runner.activeCount(), 0);
+});
+
+test('streaming mode keeps only the last 64 KiB of stderr', async () => {
+  const runner = new ProcessRunner();
+  const script = [
+    "const head = 'HEAD_MARKER\\n';",
+    "const mid = 'e'.repeat(100 * 1024);",
+    "const tail = '\\nTAIL_MARKER\\n';",
+    "process.stderr.write(head + mid + tail);",
+  ].join('\n');
+  const result = await runner.run('stderr-tail', {
+    command: process.execPath, args: ['-e', script], cwd: process.cwd(),
+  }, undefined, { stream: true, timeoutMs: 10_000 });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stderr.length, MAX_STREAM_STDERR_CHARS);
+  assert.equal(result.stderr.includes('HEAD_MARKER'), false);
+  assert.equal(result.stderr.endsWith('\nTAIL_MARKER\n'), true);
+});
+
+test('streaming mode drops overlong lines > 16 MiB and counts them without failing', async () => {
+  const runner = new ProcessRunner();
+  const lines: string[] = [];
+  const over = MAX_STREAM_LINE_CHARS + 32;
+  const script = [
+    "async function run() {",
+    "  const write = (s) => process.stdout.write(s) ? Promise.resolve() : new Promise((r) => process.stdout.once('drain', r));",
+    "  await write('{\"before\":1}\\n');",
+    `  await write('a'.repeat(${over}) + '\\n');`,
+    "  await write('{\"after\":2}\\n');",
+    "}",
+    "run();",
+  ].join('\n');
+  const result = await runner.run('overlong-16mib', {
+    command: process.execPath, args: ['-e', script], cwd: process.cwd(),
+  }, (line) => { lines.push(line); }, { stream: true, timeoutMs: 20_000 });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.failure, undefined);
+  assert.equal(result.stdout, '');
+  assert.equal(result.droppedLines, 1);
+  assert.deepEqual(lines, ['{"before":1}', '{"after":2}']);
+});
+
+test('streaming mode enforces exact line limit across CRLF, chunks, and EOF', async () => {
+  const runner = new ProcessRunner();
+  const lines: string[] = [];
+  const script = [
+    "process.stdout.write('1234567890123456\\r');",
+    "setTimeout(() => {",
+    "  process.stdout.write('\\n12345678901234567\\nok\\n12345678901234567');",
+    "}, 20);",
+  ].join('\n');
+  const result = await runner.run('overlong-boundary', {
+    command: process.execPath, args: ['-e', script], cwd: process.cwd(),
+  }, (line) => { lines.push(line); }, { stream: true, maxLineChars: 16, timeoutMs: 5000 });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.failure, undefined);
+  assert.equal(result.droppedLines, 2);
+  assert.deepEqual(lines, ['1234567890123456', 'ok']);
+});
+
+test('buffered mode still enforces output cap for non-turn commands', async () => {
+  const runner = new ProcessRunner();
+  const result = await runner.run('buffered-cap', {
+    command: process.execPath,
+    args: ['-e', "process.stdout.write('x'.repeat(8192)); setInterval(() => {}, 1000);"],
+    cwd: process.cwd(),
+  }, undefined, { maxOutputChars: 1024, timeoutMs: 5000 });
+  assert.match(result.failure ?? '', /exceeded/);
+  assert.equal(runner.activeCount(), 0);
 });

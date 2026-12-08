@@ -312,10 +312,12 @@ export class JobRuntime {
         return;
       }
 
+      const parser = provider.parser();
       const recentProgress = new Map<string, number>();
       let lastCheckpointWrite = 0;
       let sessionMismatch = false;
-      const processResult = await this.runner.run(jobId,command,async line => {
+      const processResult = await this.runner.run(jobId,command,line => {
+        parser.push(line);
         const observed = observeProviderLine(selected.provider,line);
         const previous = checkpoint;
         checkpoint = mergeCheckpoint(checkpoint,observed);
@@ -324,6 +326,11 @@ export class JobRuntime {
           this.runner.cancel(jobId);
         }
         const nowMs = Date.now();
+        if (recentProgress.size > 256) {
+          for (const [key, seenAt] of recentProgress) {
+            if (nowMs - seenAt >= 1000) recentProgress.delete(key);
+          }
+        }
         const checkpointChanged = previous.nativeSessionId !== checkpoint.nativeSessionId ||
           previous.toolActivity !== checkpoint.toolActivity ||
           (observed.response !== undefined && nowMs - lastCheckpointWrite >= 750);
@@ -334,7 +341,7 @@ export class JobRuntime {
           return true;
         });
         if (!checkpointChanged && !observed.usage && updates.length === 0) return;
-        await this.store.transaction(state => {
+        return this.store.transaction(state => {
           const liveAgent = state.agents[agentId], liveJob = state.jobs[jobId];
           if (!liveAgent || !liveJob || liveJob.status !== 'running' || liveJob.ownerInstanceId !== this.owner.instanceId) return;
           liveJob.checkpoint = checkpoint;
@@ -356,15 +363,15 @@ export class JobRuntime {
             });
           }
         });
-      },selected.timeoutMs);
-      const parsed = provider.parse(processResult.stdout);
+      },{ timeoutMs: selected.timeoutMs, stream: true });
+      const parsed = parser.result();
       if (!firstRun && parsed.nativeSessionId && selected.nativeSessionId && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;
       if (parsed.nativeSessionId) checkpoint = { ...checkpoint, nativeSessionId:parsed.nativeSessionId };
       const ok = !sessionMismatch && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success &&
         (!firstRun || Boolean(checkpoint.nativeSessionId));
       const failure = ok ? undefined : sessionMismatch
         ? makeFailure('PROTOCOL_MISMATCH','execution','runtime','Provider returned a different native session ID during resume')
-        : classifyFailure({ provider:selected.provider, stdout:processResult.stdout, stderr:processResult.stderr,
+        : classifyFailure({ provider:selected.provider, diagnostics:parser.diagnostics(), stderr:processResult.stderr,
             parsedError:parsed.error ?? (processResult.exitCode === 0 ? 'Provider exited without a successful terminal result or native session ID' : undefined),
             processFailure:processResult.failure, timedOut:processResult.timedOut,exitCode:processResult.exitCode });
       if (failure) this.invalidateAfterFailure(selected.provider,failure);

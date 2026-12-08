@@ -55,3 +55,59 @@ test('Claude native nested-session restriction is actionable rather than bypasse
   assert.equal(failure.code,'MCP_UNAVAILABLE');
   assert.equal(failure.safeToRetry,false);
 });
+
+test('classifyFailure gives identical results using parser.diagnostics() instead of full stdout', () => {
+  const cases: Array<{
+    provider: 'codex' | 'claude' | 'antigravity';
+    stdout: string;
+    stderr?: string;
+    parsedError?: string;
+  }> = [
+    {
+      provider: 'codex',
+      stdout: JSON.stringify({ type: 'turn.failed', error: { message: 'You hit your usage limit' } }),
+    },
+    {
+      provider: 'claude',
+      stdout: JSON.stringify({ type: 'assistant', error: 'authentication_failed' }),
+    },
+    {
+      provider: 'claude',
+      stdout: [
+        JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }),
+        JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 's1', result: 'Prompt is too long' }),
+      ].join('\n'),
+    },
+    {
+      provider: 'antigravity',
+      stdout: JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'HTTP 429 resource_exhausted', retryAfterSeconds: 30 } }),
+    },
+    {
+      provider: 'codex',
+      stdout: JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'authentication required; quota exhausted' } }),
+      parsedError: 'no JSON result',
+    },
+  ];
+
+  for (const item of cases) {
+    const parser = getProvider(item.provider).parser();
+    for (const line of item.stdout.split(/\r?\n/)) parser.push(line);
+    const fromStdout = classifyFailure({
+      provider: item.provider,
+      stdout: item.stdout,
+      stderr: item.stderr,
+      parsedError: item.parsedError,
+    });
+    const fromDiagnostics = classifyFailure({
+      provider: item.provider,
+      diagnostics: parser.diagnostics(),
+      stderr: item.stderr,
+      parsedError: item.parsedError,
+    });
+    assert.deepEqual(
+      { ...fromDiagnostics, retryAt: undefined },
+      { ...fromStdout, retryAt: undefined },
+    );
+    assert.equal(Boolean(fromDiagnostics.retryAt), Boolean(fromStdout.retryAt));
+  }
+});

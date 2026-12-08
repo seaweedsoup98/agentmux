@@ -1,13 +1,18 @@
+import { isDiagnosticEvent } from './compatibility.js';
 import type {
   AccessMode,
   AgentEventDetailValue,
   CommandSpec,
+  OutputParser,
   ProviderAdapter,
   ProviderName,
   ProviderOutput,
   ProviderProgress,
   RunRequest,
 } from './types.js';
+
+const MAX_DIAGNOSTIC_LINES = 32;
+const MAX_DIAGNOSTIC_LINE_CHARS = 64 * 1024;
 
 function parseJsonLine(line: string): Record<string, unknown> | undefined {
   const trimmed = line.trim();
@@ -23,29 +28,51 @@ function parseJsonLine(line: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function parseJsonLines(stdout: string): Record<string, unknown>[] {
-  return stdout
-    .split(/\r?\n/)
-    .map(parseJsonLine)
-    .filter((value): value is Record<string, unknown> => Boolean(value));
-}
-
-function parseJsonObject(stdout: string): Record<string, unknown> | undefined {
-  const direct = parseJsonLine(stdout);
-  if (direct) return direct;
-  const lines = parseJsonLines(stdout);
-  return lines.at(-1);
-}
-
-function lastMatching(
-  values: Record<string, unknown>[],
-  predicate: (value: Record<string, unknown>) => boolean,
-): Record<string, unknown> | undefined {
-  for (let index = values.length - 1; index >= 0; index -= 1) {
-    const value = values[index];
-    if (value && predicate(value)) return value;
+function compactDiagnosticValue(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'string') return value.length > 4096 ? value.slice(0, 4096) : value;
+  if (depth >= 3) return undefined;
+  if (Array.isArray(value)) return value.slice(0, 10).map((entry) => compactDiagnosticValue(entry, depth + 1));
+  const obj = objectValue(value);
+  if (!obj) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(obj)) {
+    if (key === 'content') continue;
+    if (key === 'message' && objectValue(entry)) continue;
+    const compacted = compactDiagnosticValue(entry, depth + 1);
+    if (compacted !== undefined) out[key] = compacted;
   }
-  return undefined;
+  return out;
+}
+
+function compactDiagnosticLine(line: string, event: Record<string, unknown>): string {
+  const trimmed = line.trim();
+  if (trimmed.length <= MAX_DIAGNOSTIC_LINE_CHARS) return trimmed;
+  return JSON.stringify(compactDiagnosticValue(event) ?? {});
+}
+
+function createDiagnosticBuffer(max = MAX_DIAGNOSTIC_LINES): {
+  push(line: string): void;
+  values(): string[];
+} {
+  const lines: string[] = [];
+  return {
+    push(line: string): void {
+      if (lines.length >= max) lines.shift();
+      lines.push(line);
+    },
+    values(): string[] {
+      return [...lines];
+    },
+  };
+}
+
+function parseWith(create: () => OutputParser, stdout: string): ProviderOutput {
+  const parser = create();
+  for (const line of stdout.split(/\r?\n/)) {
+    parser.push(line);
+  }
+  return parser.result();
 }
 
 function extractText(item: Record<string, unknown>): string | undefined {
@@ -107,38 +134,51 @@ const codex: ProviderAdapter = {
     args.push('resume', nativeSessionId, '-');
     return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
-  parse(stdout): ProviderOutput {
+  parser(): OutputParser {
     let nativeSessionId: string | undefined;
     let response: string | undefined;
     let error: string | undefined;
     let completed = false;
+    const diag = createDiagnosticBuffer();
 
-    for (const event of parseJsonLines(stdout)) {
-      if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
-        nativeSessionId = event.thread_id;
-      }
-      if (event.type === 'item.completed' && event.item && typeof event.item === 'object') {
-        const item = event.item as Record<string, unknown>;
-        if (item.type === 'assistant_message' || item.type === 'agent_message') {
-          response = extractText(item) ?? response;
+    return {
+      push(line: string): void {
+        const event = parseJsonLine(line);
+        if (!event) return;
+        if (isDiagnosticEvent('codex', event)) diag.push(compactDiagnosticLine(line, event));
+        if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
+          nativeSessionId = event.thread_id;
         }
-        if (item.type === 'error') error = extractText(item) ?? 'Codex item failed';
-      }
-      if (event.type === 'turn.completed') {
-        completed = true;
-        error = undefined; // Native reconnect/retry may have recovered.
-      }
-      if (event.type === 'turn.failed') {
-        completed = false;
-        const detail = event.error && typeof event.error === 'object'
-          ? event.error as Record<string, unknown> : event;
-        error = typeof detail.message === 'string' ? detail.message : 'Codex turn failed';
-      } else if (event.type === 'error' && !completed) {
-        error = typeof event.message === 'string' ? event.message : 'Codex turn failed';
-      }
-    }
-
-    return { nativeSessionId, response, error, success: completed && !error };
+        if (event.type === 'item.completed' && event.item && typeof event.item === 'object') {
+          const item = event.item as Record<string, unknown>;
+          if (item.type === 'assistant_message' || item.type === 'agent_message') {
+            response = extractText(item) ?? response;
+          }
+          if (item.type === 'error') error = extractText(item) ?? 'Codex item failed';
+        }
+        if (event.type === 'turn.completed') {
+          completed = true;
+          error = undefined; // Native reconnect/retry may have recovered.
+        }
+        if (event.type === 'turn.failed') {
+          completed = false;
+          const detail = event.error && typeof event.error === 'object'
+            ? event.error as Record<string, unknown> : event;
+          error = typeof detail.message === 'string' ? detail.message : 'Codex turn failed';
+        } else if (event.type === 'error' && !completed) {
+          error = typeof event.message === 'string' ? event.message : 'Codex turn failed';
+        }
+      },
+      result(): ProviderOutput {
+        return { nativeSessionId, response, error, success: completed && !error };
+      },
+      diagnostics(): string[] {
+        return diag.values();
+      },
+    };
+  },
+  parse(stdout): ProviderOutput {
+    return parseWith(() => codex.parser(), stdout);
   },
   parseProgressLine(line): ProviderProgress[] {
     const event = parseJsonLine(line);
@@ -184,13 +224,6 @@ function claudePermissionArgs(access: AccessMode, strictMcp: boolean): string[] 
   return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__agentmux'];
 }
 
-function claudeTerminal(values: Record<string, unknown>[]): Record<string, unknown> | undefined {
-  return lastMatching(values, (value) => value.type === 'result') ??
-    lastMatching(values, (value) => value.type === undefined &&
-      (typeof value.result === 'string' || value.is_error === true) &&
-      (typeof value.session_id === 'string' || value.is_error === true));
-}
-
 function objectValue(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -199,22 +232,24 @@ function usageField(usage: ProviderOutput['usage']): Pick<ProviderOutput, 'usage
   return usage ? { usage } : {};
 }
 
+interface ClaudeAssistantUsage {
+  model?: string;
+  usage: Record<string, unknown>;
+}
+
 const CONTEXT_TOKEN_FIELDS = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
 
 /** Context fill after the last model call, the model's context window, and the run's cost.
  * `usage` and `modelUsage` on the result add up every call of the run, so the fill comes from
  * the last iteration (or the last assistant message), not from the totals. */
-function claudeUsage(values: Record<string, unknown>[], terminal: Record<string, unknown>): ProviderOutput['usage'] {
+function claudeUsage(assistant: ClaudeAssistantUsage | undefined, terminal: Record<string, unknown>): ProviderOutput['usage'] {
   const totals = objectValue(terminal.usage);
   const iterations = Array.isArray(totals?.iterations) ? totals.iterations : [];
-  // Messages of Claude's own subagents (Task tool) carry parent_tool_use_id and another model's window.
-  const assistant = objectValue(lastMatching(values, (value) => value.type === 'assistant' && !value.parent_tool_use_id &&
-    Boolean(objectValue(objectValue(value.message)?.usage)))?.message);
-  const last = objectValue(iterations.at(-1)) ?? objectValue(assistant?.usage) ?? totals;
+  const last = objectValue(iterations.at(-1)) ?? assistant?.usage ?? totals;
   const used = last ? CONTEXT_TOKEN_FIELDS.reduce((sum, key) => sum + (typeof last[key] === 'number' ? last[key] as number : 0), 0) : 0;
 
   const models = objectValue(terminal.modelUsage) ?? {};
-  const model = typeof assistant?.model === 'string' ? assistant.model : undefined;
+  const model = assistant?.model;
   const windows = Object.values(models).map((entry) => objectValue(entry)?.contextWindow).filter((size): size is number => typeof size === 'number' && size > 0);
   const named = model ? objectValue(models[model])?.contextWindow : undefined;
   const size = typeof named === 'number' && named > 0 ? named : windows.length ? Math.max(...windows) : undefined;
@@ -254,27 +289,70 @@ const claude: ProviderAdapter = {
     if (request.effort) args.push('--effort', request.effort);
     return { command: 'claude', args, cwd: request.cwd, stdin: request.prompt };
   },
-  parse(stdout): ProviderOutput {
-    const values = parseJsonLines(stdout);
-    const value = claudeTerminal(values);
-    if (!value) {
-      return { success: false, error: 'Claude Code returned no JSON result' };
-    }
-    const isError =
-      value.is_error === true ||
-      (typeof value.subtype === 'string' && value.subtype !== 'success');
-    const terminalSuccess = !isError && typeof value.result === 'string';
+  parser(): OutputParser {
+    let sessionId: string | undefined;
+    let lastAssistantUsage: ClaudeAssistantUsage | undefined;
+    let typedTerminal: Record<string, unknown> | undefined;
+    let untypedTerminal: Record<string, unknown> | undefined;
+    const diag = createDiagnosticBuffer();
+
     return {
-      nativeSessionId:
-        typeof value.session_id === 'string' ? value.session_id : undefined,
-      response: typeof value.result === 'string' ? value.result : undefined,
-      error: isError
-        ? typeof value.result === 'string' ? value.result :
-          Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
-        : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
-      success: terminalSuccess,
-      ...usageField(claudeUsage(values, value)),
+      push(line: string): void {
+        const value = parseJsonLine(line);
+        if (!value) return;
+        if (isDiagnosticEvent('claude', value)) diag.push(compactDiagnosticLine(line, value));
+        if (!value.parent_tool_use_id && typeof value.session_id === 'string') {
+          sessionId = value.session_id;
+        }
+        // Messages of Claude's own subagents (Task tool) carry parent_tool_use_id and another model's window.
+        if (value.type === 'assistant' && !value.parent_tool_use_id) {
+          const message = objectValue(value.message);
+          const usage = objectValue(message?.usage);
+          if (usage) {
+            lastAssistantUsage = {
+              model: typeof message?.model === 'string' ? message.model : undefined,
+              usage,
+            };
+          }
+        }
+        if (value.type === 'result') {
+          typedTerminal = value;
+        } else if (
+          value.type === undefined &&
+          (typeof value.result === 'string' || value.is_error === true) &&
+          (typeof value.session_id === 'string' || value.is_error === true)
+        ) {
+          untypedTerminal = value;
+        }
+      },
+      result(): ProviderOutput {
+        const value = typedTerminal ?? untypedTerminal;
+        if (!value) {
+          return { success: false, error: 'Claude Code returned no JSON result' };
+        }
+        const isError =
+          value.is_error === true ||
+          (typeof value.subtype === 'string' && value.subtype !== 'success');
+        const terminalSuccess = !isError && typeof value.result === 'string';
+        return {
+          nativeSessionId:
+            typeof value.session_id === 'string' ? value.session_id : sessionId,
+          response: typeof value.result === 'string' ? value.result : undefined,
+          error: isError
+            ? typeof value.result === 'string' ? value.result :
+              Array.isArray(value.errors) ? value.errors.filter((entry) => typeof entry === 'string').join('; ') : 'Claude Code run failed'
+            : terminalSuccess ? undefined : 'Claude Code returned no successful terminal result',
+          success: terminalSuccess,
+          ...usageField(claudeUsage(lastAssistantUsage, value)),
+        };
+      },
+      diagnostics(): string[] {
+        return diag.values();
+      },
     };
+  },
+  parse(stdout): ProviderOutput {
+    return parseWith(() => claude.parser(), stdout);
   },
   parseProgressLine(line): ProviderProgress[] {
     const value = parseJsonLine(line);
@@ -317,17 +395,6 @@ function antigravityPermissionArgs(access: AccessMode): string[] {
   return ['--mode=accept-edits', '--sandbox'];
 }
 
-function antigravityTerminal(stdout: string): Record<string, unknown> | undefined {
-  const values = parseJsonLines(stdout);
-  const terminal = lastMatching(values, (value) => value.event === 'result');
-  if (terminal?.result && typeof terminal.result === 'object') {
-    return terminal.result as Record<string, unknown>;
-  }
-  return lastMatching(values, (value) => value.event === undefined &&
-    typeof value.status === 'string' &&
-    (typeof value.conversation_id === 'string' || typeof value.error === 'string'));
-}
-
 const antigravity: ProviderAdapter = {
   name: 'antigravity',
   start(request): CommandSpec {
@@ -362,22 +429,52 @@ const antigravity: ProviderAdapter = {
       stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
     };
   },
-  parse(stdout): ProviderOutput {
-    const value = antigravityTerminal(stdout);
-    if (!value) {
-      return { success: false, error: 'Antigravity returned no JSON result' };
-    }
-    const status = typeof value.status === 'string' ? value.status : undefined;
-    const error = typeof value.error === 'string' ? value.error : undefined;
+  parser(): OutputParser {
+    let eventTerminal: Record<string, unknown> | undefined;
+    let untypedTerminal: Record<string, unknown> | undefined;
+    const diag = createDiagnosticBuffer();
+
     return {
-      nativeSessionId:
-        typeof value.conversation_id === 'string'
-          ? value.conversation_id
-          : undefined,
-      response: typeof value.response === 'string' ? value.response : undefined,
-      error,
-      success: status === 'SUCCESS' && !error && typeof value.response === 'string',
+      push(line: string): void {
+        const value = parseJsonLine(line);
+        if (!value) return;
+        if (isDiagnosticEvent('antigravity', value)) diag.push(compactDiagnosticLine(line, value));
+        if (value.event === 'result') {
+          eventTerminal = value.result && typeof value.result === 'object'
+            ? value.result as Record<string, unknown>
+            : undefined;
+        } else if (
+          value.event === undefined &&
+          typeof value.status === 'string' &&
+          (typeof value.conversation_id === 'string' || typeof value.error === 'string')
+        ) {
+          untypedTerminal = value;
+        }
+      },
+      result(): ProviderOutput {
+        const value = eventTerminal ?? untypedTerminal;
+        if (!value) {
+          return { success: false, error: 'Antigravity returned no JSON result' };
+        }
+        const status = typeof value.status === 'string' ? value.status : undefined;
+        const error = typeof value.error === 'string' ? value.error : undefined;
+        return {
+          nativeSessionId:
+            typeof value.conversation_id === 'string'
+              ? value.conversation_id
+              : undefined,
+          response: typeof value.response === 'string' ? value.response : undefined,
+          error,
+          success: status === 'SUCCESS' && !error && typeof value.response === 'string',
+        };
+      },
+      diagnostics(): string[] {
+        return diag.values();
+      },
     };
+  },
+  parse(stdout): ProviderOutput {
+    return parseWith(() => antigravity.parser(), stdout);
   },
   parseProgressLine(line): ProviderProgress[] {
     const value = parseJsonLine(line);

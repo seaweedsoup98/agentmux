@@ -21,8 +21,19 @@ function iso(value: unknown): string | undefined {
   return Number.isFinite(t) && Math.abs(t) <= 8.64e15 ? new Date(t).toISOString() : undefined;
 }
 
+export function isDiagnosticEvent(provider: ProviderName, e: Obj): boolean {
+  if (provider === 'codex') return e.type === 'turn.failed' || e.type === 'error';
+  if (provider === 'claude') {
+    if (e.type === 'result') return e.is_error === true || (typeof e.subtype === 'string' && e.subtype !== 'success');
+    if (e.type === 'assistant') return Boolean(e.error);
+    return e.type === undefined && e.is_error === true;
+  }
+  const result = e.event === 'result' ? object(e.result) : e.event === undefined ? e : undefined;
+  return Boolean(result && (result.status === 'ERROR' || result.status === 'FAILED' || result.error));
+}
+
 /** Never classify a model's answer or tool output as an account failure. */
-function diagnostic(provider: ProviderName, stdout: string, stderr: string): { structured: string[]; details: Obj[] } {
+function diagnostic(provider: ProviderName, lines: string[], stderr: string): { structured: string[]; details: Obj[] } {
   const structured: string[] = [];
   const details: Obj[] = [];
   function add(v: unknown, depth = 0): void {
@@ -36,7 +47,7 @@ function diagnostic(provider: ProviderName, stdout: string, stderr: string): { s
       if (o[k] !== undefined) add(o[k], depth + 1);
     }
   }
-  for (const line of stdout.split(/\r?\n/)) {
+  for (const line of lines) {
     const e = jsonObject(line);
     if (!e) continue;
     if (provider === 'codex' && (e.type === 'turn.failed' || e.type === 'error')) add(e);
@@ -125,13 +136,14 @@ export function makeFailure(
 }
 
 export function classifyFailure(input: {
-  provider: ProviderName; stdout?: string; stderr?: string; parsedError?: string;
+  provider: ProviderName; diagnostics?: string[]; stdout?: string; stderr?: string; parsedError?: string;
   exception?: string; timedOut?: boolean; processFailure?: string;
   phase?: ProviderFailure['phase']; exitCode?: number | null;
 }): ProviderFailure {
   const phase = input.phase ?? 'execution';
   if (input.timedOut) return makeFailure('EXECUTION_TIMEOUT', phase, 'runtime', 'Provider execution deadline exceeded');
-  const { structured, details } = diagnostic(input.provider, input.stdout ?? '', input.stderr ?? '');
+  const lines = input.diagnostics ?? (input.stdout ? input.stdout.split(/\r?\n/) : []);
+  const { structured, details } = diagnostic(input.provider, lines, input.stderr ?? '');
   // Canonical provider error codes take priority. A generic 429 is not evidence of quota exhaustion.
   const structuredText = structured.join('\n');
   const fallback = [input.exception, input.processFailure, input.stderr, input.parsedError].filter(Boolean).join('\n');
