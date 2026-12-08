@@ -4,6 +4,7 @@ import { parseCommandArgs } from './cli/parser.js';
 import { UsageError } from './cli/types.js';
 import { waitCommand } from './host-push.js';
 import { describeJob } from './progress.js';
+import { reconcileExecutionState } from './reconciliation.js';
 import { brief } from './server.js';
 import { StateStore } from './state.js';
 import { isPendingJob, type AgentmuxState } from './types.js';
@@ -16,6 +17,8 @@ import { isPendingJob, type AgentmuxState } from './types.js';
  * With --any it returns as each job ends and prints the command that waits for the rest. */
 
 const POLL_MS = 500;
+/** How often a waiting reader checks that the jobs' owner is still alive. */
+const RECONCILE_MS = 10_000;
 const DEFAULT_TIMEOUT_MS = 2 * 60 * 60_000;
 const MAX_RESPONSE_CHARS = 20_000;
 
@@ -103,8 +106,14 @@ export async function executeWait(
   const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
   const pollMs = options.pollMs ?? POLL_MS;
   const any = args.any;
+  let reconciledAt = 0;
 
   while (true) {
+    // A job whose broker died (a crash, a reboot) ends as unknown instead of running forever.
+    if (Date.now() - reconciledAt >= RECONCILE_MS) {
+      reconciledAt = Date.now();
+      await reconcileExecutionState(store).catch(() => undefined);
+    }
     const state = await store.load();
     const unknown = jobIds.filter(id => !state.jobs[id]);
     if (unknown.length) {

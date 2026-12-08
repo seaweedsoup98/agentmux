@@ -46,8 +46,8 @@ test('a host replaces an idle broker of the old protocol; observers and busy bro
     // The tray and doctor only report the mismatch, naming the old broker.
     await assert.rejects(existingBroker(statePath), /protocol 5, pid 4242.*this is AgentMux/);
     assert.ok(!busy.seen.includes('stop-idle'));
-    // A host does not stop a broker with pending work.
-    await assert.rejects(BrokerExecutionController.create(statePath), /pending work, so it was not stopped/);
+    // A host does not stop a broker with pending work: it says so and starts nothing.
+    await assert.rejects(BrokerExecutionController.create(statePath), /older AgentMux broker \(an AgentMux broker with protocol 5, pid 4242\) is busy.*left it running/);
   } finally {
     await busy.close();
   }
@@ -56,7 +56,7 @@ test('a host replaces an idle broker of the old protocol; observers and busy bro
   try {
     const execution = await BrokerExecutionController.create(statePath);
     assert.ok(idle.seen.includes('stop-idle'));
-    assert.notEqual(execution.owner.pid, 4242);
+    assert.notEqual(execution.owner!.pid, 4242);
     assert.equal(BROKER_PROTOCOL, 7);
   } finally {
     await stopIdleBroker(statePath).catch(() => undefined);

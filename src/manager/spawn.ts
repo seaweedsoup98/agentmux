@@ -20,6 +20,7 @@ import {
   assertCallerCanAccessTeam,
   assertPendingCapacity,
   newId,
+  prepareExecution,
   publicJob,
   requireAgent,
   requireTeam,
@@ -132,6 +133,7 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
     throw new Error('Auto fallback requires an explicit provider allowlist and no provider-specific model or effort');
   }
   const selection = await selectModel(ctx, options);
+  await prepareExecution(ctx);
   const spawned = await ctx.store.transaction(async (state) => {
     const now = new Date().toISOString();
     const agentId = newId('a');
@@ -308,6 +310,8 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
     }
   }
   if (unresolved.length) throw new NeedsInputError(unresolved);
+  // Before the batch's team is recorded: a broker that cannot be used stops the whole batch.
+  await prepareExecution(ctx);
   const state = await ctx.store.load();
   const caller = resolveCaller(ctx, state);
   const effective = options.map((option) => {

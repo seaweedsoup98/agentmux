@@ -21,19 +21,9 @@ try {
 
 async function runMcp(): Promise<void> {
   const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
-  let execution;
-
-  if (process.env.AGENTMUX_EXECUTION !== 'local') {
-    try {
-      execution = await BrokerExecutionController.create(store.path);
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('Incompatible agentmux broker protocol')) throw error;
-      console.error(
-        'agentmux broker unavailable; falling back to MCP-owned execution:',
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-  }
+  // The broker starts with the first dispatched job, not with the host. A broker that cannot be used
+  // fails that job before it is recorded; AGENTMUX_EXECUTION=local runs jobs in this process instead.
+  const execution = process.env.AGENTMUX_EXECUTION === 'local' ? undefined : BrokerExecutionController.lazy(store.path);
 
   const manager = await AgentManager.create(
     store,

@@ -16,6 +16,7 @@ import {
   assertCallerCanAccessAgent,
   ensureExternalMailbox,
   newId,
+  prepareExecution,
   publicJob,
   requireAgent,
   resolveActor,
@@ -92,6 +93,7 @@ export async function messageSend(
   body: string,
   wake = false,
 ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
+  if (wake) await prepareExecution(ctx);
   const result: {message:AgentMessage;wakeJob?:AgentJob;wakeError?:string} = await ctx.store.transaction((state) => {
     // "parent" is a worker's parent agent, or the host that started it.
     if(toAgentId==='parent'){
@@ -119,7 +121,12 @@ export async function messageSend(
     return storeMessage(ctx, state, target, body, wake, new Date().toISOString());
   });
   if (result.wakeJob) {
-    await notifyJob(ctx, result.wakeJob);
+    // The message is stored either way; a wake turn that was not started is reported, not thrown.
+    const notStarted = await notifyJob(ctx, result.wakeJob).then(() => undefined, (error: unknown) => error instanceof Error ? error.message : String(error));
+    if (notStarted) {
+      result.wakeError = notStarted;
+      result.wakeJob = (await ctx.store.load()).jobs[result.wakeJob.id] ?? result.wakeJob;
+    }
     result.wakeJob = publicJob(result.wakeJob);
   }
   return result;

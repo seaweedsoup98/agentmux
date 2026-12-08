@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existingBroker, stopIdleBroker } from '../broker-client.js';
+import { existingBroker, stopBroker } from '../broker-client.js';
 import {
   claudeStatuslineState,
   installClaudeStatusline,
@@ -113,12 +113,11 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
 }
 
 export async function runBrokerStopHandler(io: CliIo): Promise<number> {
-  const result = await stopIdleBroker(new StateStore(process.env.AGENTMUX_STATE_PATH).path);
-  io.stdout(
-    result === 'stopped'
-      ? 'Idle broker stopping. Reopen a fresh native host after exit.\n'
-      : 'No running broker found.\n',
-  );
+  const r = await stopBroker(new StateStore(process.env.AGENTMUX_STATE_PATH).path);
+  io.stdout(!r.stopped ? 'No running broker found.\n' : (r.exited ? 'Stopped' : 'Stopping') + ' the broker (pid ' + (r.pid ?? 'unknown') +
+    ', AgentMux ' + (r.version ?? 'unknown') + ')' +
+    (r.closedWorkers ? ' and its ' + r.closedWorkers + ' idle worker process' + (r.closedWorkers === 1 ? '' : 'es') : '') +
+    '. The next job starts a new one.\n');
   return EXIT_OK;
 }
 

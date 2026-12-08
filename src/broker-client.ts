@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { closeSync } from 'node:fs';
 import { access, mkdir, readFile, realpath } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,10 +11,16 @@ import {
   agentmuxVersion,
   brokerEndpoint,
   brokerTokenPath,
+  compareVersions,
   ensureBrokerToken,
   type BrokerRequest,
   type BrokerResponse,
 } from './broker-protocol.js';
+import { withoutHostSession } from './broker-env.js';
+import { brokerLogPath, logTail, openLogForChild, writeLog } from './broker-log.js';
+import { JobRuntime } from './runtime.js';
+import { StateStore } from './state.js';
+import { isPendingJob } from './types.js';
 import type {
   ExecutionController,
   ExecutionOwner,
@@ -30,55 +37,95 @@ const STOPPING_RETRY_MS = 15_000;
 const STOPPING_POLL_MS = 200;
 const STOPPING = /^Broker is stopping/;
 type BrokerPayload = BrokerRequest extends infer T ? T extends {id:string;token:string} ? Omit<T,'id'|'token'> : never : never;
+interface Target { statePath: string; endpoint: string; token: string }
+
+/** The broker cannot be used; nothing was started. The message says why and where the log is. */
+export class BrokerUnavailableError extends Error {}
+class BrokerNotRunning extends Error {}
 
 export class BrokerExecutionController implements ExecutionController {
-  private constructor(
-    private readonly statePath: string,
-    private readonly endpoint: string,
-    private readonly token: string,
-    private currentOwner: ExecutionOwner,
-  ) {}
+  private target?: Target;
+  private currentOwner?: ExecutionOwner;
+  private preparing?: Promise<ExecutionOwner>;
+  private probes?: JobRuntime;
 
-  get owner():ExecutionOwner { return this.currentOwner; }
+  private constructor(private readonly requestedPath: string, target?: Target, owner?: ExecutionOwner) {
+    this.target = target;
+    this.currentOwner = owner;
+  }
 
+  /** The broker this host last used; none before the first job. */
+  get owner(): ExecutionOwner | undefined { return this.currentOwner; }
+
+  /** A controller that does nothing until the first job: then it uses or starts the broker. */
+  static lazy(statePath: string): BrokerExecutionController {
+    return new BrokerExecutionController(statePath);
+  }
+
+  /** Use or start the broker now. */
   static async create(statePath: string): Promise<BrokerExecutionController> {
-    const token = await ensureBrokerToken(brokerTokenPath(statePath));
-    const canonicalPath = await canonicalBrokerStatePath(statePath);
-    const endpoint = brokerEndpoint(canonicalPath);
-    const owner = await ensureBroker(canonicalPath, endpoint, token);
-    return new BrokerExecutionController(canonicalPath, endpoint, token, owner);
+    const controller = new BrokerExecutionController(statePath);
+    await controller.prepare();
+    return controller;
   }
 
   static fromExisting(statePath:string,endpoint:string,token:string,owner:ExecutionOwner):BrokerExecutionController {
-    return new BrokerExecutionController(statePath,endpoint,token,owner);
+    return new BrokerExecutionController(statePath,{statePath,endpoint,token},owner);
+  }
+
+  /** Use the running broker or start one, before a job is recorded. */
+  prepare(): Promise<ExecutionOwner> {
+    this.preparing ??= (async () => {
+      try {
+        const target = await this.resolve();
+        this.currentOwner = await ensureBroker(target.statePath, target.endpoint, target.token);
+        return this.currentOwner;
+      } catch (error) {
+        throw unavailable(error);
+      } finally {
+        this.preparing = undefined;
+      }
+    })();
+    return this.preparing;
   }
 
   async submit(request: ExecutionRequest): Promise<void> {
-    await this.call({ type: 'run', request });
+    await this.call({ type: 'run', request }, true);
   }
 
+  /** Nothing to cancel when no broker runs: a job without a live owner is reconciled from the state. */
   async cancel(jobId: string): Promise<void> {
-    await this.call({ type: 'cancel', jobId });
+    await this.call({ type: 'cancel', jobId }, false).catch((error) => {
+      if (notRunning(error) || (error instanceof BrokerRejected && STOPPING.test(error.message))) return;
+      throw error;
+    });
   }
 
   async status(): Promise<ExecutionStatus> {
-    const response = await this.call({ type: 'status' });
+    const response = await this.call({ type: 'status' }, false).catch((error) => {
+      if (notRunning(error)) return undefined;
+      throw error;
+    });
     return {
       mode: 'broker',
-      owner: response.owner ?? this.owner,
-      activeJobs: response.activeJobs ?? 0,
-      endpoint: this.endpoint,
+      owner: response?.owner,
+      activeJobs: response?.activeJobs ?? 0,
+      ...(response?.openWorkers !== undefined ? { openWorkers: response.openWorkers } : {}),
+      ...(this.target ? { endpoint: this.target.endpoint } : {}),
     };
   }
 
+  /** The running broker's view (its environment is the workers'); without one, this process probes. */
   async providers(options:ProviderHealthOptions={}) {
-    const r=await this.call({type:'providers',options});
+    const r=await this.call({type:'providers',options},false).catch(error=>{if(notRunning(error))return undefined;throw error;});
+    if(!r)return this.localProbes().providers(options);
     if(!r.providers)throw new Error('Broker did not return provider health');
     return r.providers;
   }
 
   async models(provider:ProviderName,query?:string) {
-    const r=await this.call({type:'models',provider,query});
+    const r=await this.call({type:'models',provider,query},false).catch(error=>{if(notRunning(error))return undefined;throw error;});
+    if(!r)return this.localProbes().models(provider,query);
     if(!r.models)throw new Error('Broker did not return a model catalog');
     return r.models;
   }
@@ -87,21 +134,50 @@ export class BrokerExecutionController implements ExecutionController {
     // The broker intentionally outlives the MCP stdio client.
   }
 
-  private async call(payload:BrokerPayload):Promise<BrokerResponse> {
+  private localProbes(): JobRuntime {
+    return this.probes ??= new JobRuntime(new StateStore(this.requestedPath), { mode: 'local', persistent: false, pid: process.pid, instanceId: 'probe' });
+  }
+
+  /** Endpoint and token, creating the token: only for starting a broker. */
+  private async resolve(): Promise<Target> {
+    if (!this.target) {
+      const token = await ensureBrokerToken(brokerTokenPath(this.requestedPath));
+      const statePath = await canonicalBrokerStatePath(this.requestedPath);
+      this.target = { statePath, endpoint: brokerEndpoint(statePath), token };
+    }
+    return this.target;
+  }
+
+  /** Endpoint and token of a broker that may be running, without creating anything. */
+  private async running(): Promise<Target | undefined> {
+    if (this.target) return this.target;
+    let token: string;
+    try { token = (await readFile(brokerTokenPath(this.requestedPath), 'utf8')).trim(); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+    const statePath = await canonicalBrokerStatePath(this.requestedPath);
+    this.target = { statePath, endpoint: brokerEndpoint(statePath), token };
+    return this.target;
+  }
+
+  /** With start, a broker that cannot be reached is started (or found) once; otherwise none is started. */
+  private async call(payload:BrokerPayload,start:boolean):Promise<BrokerResponse> {
+    const target=start?await this.resolve():await this.running();
+    if(!target)throw new BrokerNotRunning('No broker is running');
     let response:BrokerResponse;
     const deadline=Date.now()+STOPPING_RETRY_MS;
     let reconnected=false;
     while(true){
       try {
-        response=await requestBroker(this.endpoint,this.token,payload);
+        response=await requestBroker(target.endpoint,target.token,payload);
         break;
       } catch(error) {
+        if(!start)throw error;
         // A broker that is shutting down for idleness rejects new work: once it is gone a new
         // broker starts and takes the request. Otherwise a job stored just before the shutdown
         // would stay queued until some later call happened to start a broker.
         if(error instanceof BrokerRejected&&STOPPING.test(error.message)&&Date.now()<deadline){
           await new Promise(resolve=>setTimeout(resolve,STOPPING_POLL_MS));
-          this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token).catch(()=>this.currentOwner);
+          this.currentOwner=await ensureBroker(target.statePath,target.endpoint,target.token).catch(()=>this.currentOwner);
           continue;
         }
         // Application-level rejection is not a disconnected broker.
@@ -109,7 +185,8 @@ export class BrokerExecutionController implements ExecutionController {
         // A broker that cannot be reached is started (or found) once; a second failure is real.
         if(reconnected)throw error;
         reconnected=true;
-        this.currentOwner=await ensureBroker(this.statePath,this.endpoint,this.token);
+        try{this.currentOwner=await ensureBroker(target.statePath,target.endpoint,target.token);}
+        catch(failure){throw unavailable(failure);}
       }
     }
     if(response.owner)this.currentOwner=response.owner;
@@ -117,16 +194,31 @@ export class BrokerExecutionController implements ExecutionController {
   }
 }
 
+function notRunning(error: unknown): boolean {
+  if (error instanceof BrokerNotRunning) return true;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ECONNREFUSED';
+}
+
+function unavailable(error: unknown): BrokerUnavailableError {
+  if (error instanceof BrokerUnavailableError) return error;
+  const cause = (error instanceof Error ? error.message : String(error)).replace(/\.?\s*$/, '.');
+  return new BrokerUnavailableError('AgentMux could not use its broker, so nothing was started: ' + cause + ' Broker log: ' + brokerLogPath());
+}
+
+/** The broker to use: a running one of this version or newer (same protocol) as it is, whatever its
+ * install path. An older one is replaced when idle and kept, with an error, when busy. One that
+ * cannot be used is never stopped or started over. */
 async function ensureBroker(
   statePath: string,
   endpoint: string,
   token: string,
 ): Promise<ExecutionOwner> {
   const existing = await hello(endpoint, token).catch(() => undefined);
-  if (existing?.owner && existing.protocol === BROKER_PROTOCOL) return compatibleOwner(existing);
-  if (existing?.owner) await retireOldBroker(endpoint, token, existing);
+  if (existing?.owner && usable(existing)) return existing.owner;
 
   await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  // The same lock as AgentMux 0.6, so hosts of either version start one broker at a time.
   const release = await lockfile.lock(statePath, {
     realpath: false,
     lockfilePath: statePath + '.broker-start.lock',
@@ -142,33 +234,93 @@ async function ensureBroker(
 
   try {
     const second = await hello(endpoint, token).catch(() => undefined);
-    if (second?.owner && second.protocol === BROKER_PROTOCOL) return compatibleOwner(second);
-    if (second?.owner) await retireOldBroker(endpoint, token, second);
-
-    const launch = await brokerLaunchSpec();
-    const child = spawn(process.execPath, [...launch.nodeArgs, launch.script], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: {
-        ...process.env,
-        AGENTMUX_STATE_PATH: statePath,
-        AGENTMUX_BROKER_ENDPOINT: endpoint,
-        AGENTMUX_BROKER_TOKEN: token,
-      },
-    });
-    child.unref();
-
-    const deadline = Date.now() + START_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      const response = await hello(endpoint, token).catch(() => undefined);
-      if (response?.owner) return compatibleOwner(response);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    if (second?.owner) {
+      if (usable(second)) return second.owner;
+      await retireOlder(statePath, endpoint, token, second);
     }
-    throw new Error('Timed out starting detached agentmux broker');
+    return await startBroker(statePath, endpoint, token);
   } finally {
     await release();
   }
+}
+
+function usable(response: BrokerResponse): boolean {
+  return response.protocol === BROKER_PROTOCOL && compareVersions(response.version, agentmuxVersion()) >= 0;
+}
+
+/** Stop an older idle broker so this version's can start. A busy one keeps running and the error lists
+ * its work; a newer one that speaks another protocol is not touched. */
+async function retireOlder(statePath: string, endpoint: string, token: string, response: BrokerResponse): Promise<void> {
+  if (compareVersions(response.version, agentmuxVersion()) >= 0) {
+    throw new BrokerUnavailableError('The running broker is ' + who(response) + ', newer than this AgentMux ' + agentmuxVersion() +
+      ', and speaks broker protocol ' + (response.protocol ?? 'unknown') + ' (this host: ' + BROKER_PROTOCOL + '). It was left running and nothing was started. ' +
+      'Run "agentmux setup" from the newer version, then restart this host. Broker log: ' + brokerLogPath());
+  }
+  const reply = await requestBroker(endpoint, token, { type: 'stop-idle' }).catch(() => undefined);
+  if (reply?.stopped || !(await hello(endpoint, token).catch(() => undefined))?.owner) {
+    writeLog(brokerLogPath(), 'host pid ' + process.pid + ' (AgentMux ' + agentmuxVersion() + ') stopped the idle older broker ' + who(response));
+    await untilGone(endpoint, token, response);
+    return;
+  }
+  const work = await pendingWork(statePath, response.owner?.instanceId);
+  throw new BrokerUnavailableError(
+    'An older AgentMux broker (' + who(response) + ') is ' + (work.length ? 'finishing ' + count(work.length, 'job') : 'busy') +
+    ', so this AgentMux ' + agentmuxVersion() + ' host started nothing and left it running.' +
+    (work.length ? '\n' + work.join('\n') + '\n' : ' ') +
+    'Retry after that work ends' + (work.length ? ', or stop it with the kill tool (agent_id) from any AgentMux host' : '') +
+    '. Broker log: ' + brokerLogPath());
+}
+
+async function untilGone(endpoint: string, token: string, response?: BrokerResponse): Promise<void> {
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (!(await hello(endpoint, token).catch(() => undefined))?.owner) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('The broker' + (response ? ' ' + who(response) : '') + ' did not exit after an idle stop.');
+}
+
+async function startBroker(statePath: string, endpoint: string, token: string): Promise<ExecutionOwner> {
+  const launch = await brokerLaunchSpec();
+  const logPath = brokerLogPath();
+  writeLog(logPath, 'host pid ' + process.pid + ' (AgentMux ' + agentmuxVersion() + ') starts a broker for ' + statePath);
+  const log = openLogForChild(logPath);
+  let exited: string | undefined;
+  try {
+    const child = spawn(process.execPath, [...launch.nodeArgs, launch.script], {
+      detached: true,
+      stdio: log ? ['ignore', log.fd, log.fd] : 'ignore',
+      windowsHide: true,
+      env: brokerEnvironment(process.env, { statePath, endpoint, token }),
+    });
+    child.once('error', (error) => { exited = error.message; });
+    child.once('exit', (code, signal) => { exited = signal ? 'signal ' + signal : 'exit code ' + code; });
+    child.unref();
+  } finally {
+    if (log) closeSync(log.fd);
+  }
+
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const response = await hello(endpoint, token).catch(() => undefined);
+    if (response?.owner) return response.owner;
+    if (exited) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const tail = log ? logTail(logPath, log.offset) : '';
+  throw new Error((exited ? 'the broker process ended (' + exited + ') before it answered' : 'the broker did not answer within ' + START_TIMEOUT_MS / 1000 + ' seconds') +
+    (tail ? '; its log ends with: ' + tail : ''));
+}
+
+/** The broker's environment: the user's, without what only means something inside the host session
+ * that happened to start it, plus its own state path and credentials. */
+export function brokerEnvironment(env: NodeJS.ProcessEnv, broker: { statePath: string; endpoint: string; token: string }): NodeJS.ProcessEnv {
+  return {
+    ...withoutHostSession(env),
+    AGENTMUX_STATE_PATH: broker.statePath,
+    AGENTMUX_BROKER_ENDPOINT: broker.endpoint,
+    AGENTMUX_BROKER_TOKEN: broker.token,
+  };
 }
 
 function compatibleOwner(response: BrokerResponse): ExecutionOwner {
@@ -178,8 +330,12 @@ function compatibleOwner(response: BrokerResponse): ExecutionOwner {
 
 /** Who the running broker is, for messages: AgentMux 0.2 brokers report only their protocol. */
 export function describeBroker(response: BrokerResponse): string {
+  return who(response) + (response.entry ? ' (' + response.entry + ')' : '');
+}
+
+function who(response: BrokerResponse): string {
   const version = response.version ? 'AgentMux ' + response.version : 'an AgentMux broker with protocol ' + (response.protocol ?? 'unknown');
-  return version + (response.entry ? ' (' + response.entry + ')' : '') + (response.owner?.pid ? ', pid ' + response.owner.pid : '');
+  return version + (response.owner?.pid ? ', pid ' + response.owner.pid : '');
 }
 
 function mismatchMessage(response: BrokerResponse): string {
@@ -188,17 +344,25 @@ function mismatchMessage(response: BrokerResponse): string {
     agentmuxVersion() + ', restart Claude Code, Codex and Antigravity, then retry.';
 }
 
-/** A broker of another protocol is stopped when it is idle, so a host of this version can start
- * its own. One with pending work is left alone and the error says who is running it. */
-async function retireOldBroker(endpoint: string, token: string, response: BrokerResponse): Promise<void> {
-  const reply = await requestBroker(endpoint, token, { type: 'stop-idle' }).catch(() => undefined);
-  if (!reply?.stopped) throw new Error(mismatchMessage(response) + ' It still has pending work, so it was not stopped.');
-  const deadline = Date.now() + START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (!(await hello(endpoint, token).catch(() => undefined))?.owner) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(mismatchMessage(response) + ' It did not exit after an idle stop.');
+function count(n: number, noun: string): string { return n + ' ' + noun + (n === 1 ? '' : 's'); }
+
+/** One line per pending broker job (of one broker instance when given; queued jobs belong to any): id,
+ * status, worker and the host or worker it reports to. */
+async function pendingWork(statePath: string, instanceId?: string): Promise<string[]> {
+  const state = await new StateStore(statePath).load().catch(() => undefined);
+  if (!state) return [];
+  return Object.values(state.jobs)
+    .filter((job) => isPendingJob(job) && job.ownerMode === 'broker' && (job.status === 'queued' || !instanceId || job.ownerInstanceId === instanceId))
+    .map((job) => {
+      const agent = state.agents[job.agentId];
+      const worker = (agent?.provider ?? 'unknown') + ' worker ' + job.agentId + (agent?.name ? ' "' + agent.name + '"' : '');
+      const to = job.replyToId ?? agent?.supervisorSessionId ?? agent?.parentAgentId;
+      const host = to ? state.hostSessions?.[to] : undefined;
+      const owner = !to ? 'started outside an MCP host'
+        : host ? 'for host ' + (host.name ? '"' + host.name + '" (' + host.id + ')' : host.id) + (host.client ? ', ' + host.client : '')
+        : 'for worker ' + to;
+      return '  ' + job.id + '  ' + job.status + '  ' + worker + '  ' + owner;
+    });
 }
 
 async function brokerLaunchSpec(): Promise<{
@@ -307,20 +471,49 @@ export async function existingBroker(statePath:string):Promise<BrokerExecutionCo
   return BrokerExecutionController.fromExisting(canonicalPath,endpoint,token,compatibleOwner(response));
 }
 
-export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-running'>{
+/** Who answers on a state's broker endpoint, without starting anything: 'none' when nothing listens
+ * there (or no broker was ever started for it), undefined when that cannot be told. */
+export async function brokerOwnerAt(statePath: string): Promise<ExecutionOwner | 'none' | undefined> {
+  let token: string;
+  try { token = (await readFile(brokerTokenPath(statePath), 'utf8')).trim(); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'none' : undefined; }
+  try {
+    const response = await hello(brokerEndpoint(await canonicalBrokerStatePath(statePath)), token);
+    return response.owner;
+  } catch (error) {
+    return notRunning(error) ? 'none' : undefined;
+  }
+}
+
+export type BrokerStop =
+  | { stopped: false }
+  | { stopped: true; pid?: number; version?: string; closedWorkers?: number; exited: boolean };
+
+/** Stop the broker of any version if it is idle; its idle worker processes close with it. A busy one
+ * is left running and the error lists its pending work. */
+export async function stopBroker(statePath: string): Promise<BrokerStop> {
   if(process.env.AGENTMUX_AGENT_ID)throw new Error('Only the external user may stop the broker');
   let token:string;
   try{token=(await readFile(brokerTokenPath(statePath),'utf8')).trim();}
-  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 'not-running';throw error;}
-  const endpoint=brokerEndpoint(await canonicalBrokerStatePath(statePath));
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return {stopped:false};throw error;}
+  const canonicalPath=await canonicalBrokerStatePath(statePath);
+  const endpoint=brokerEndpoint(canonicalPath);
   let greeting:BrokerResponse;
   try{greeting=await hello(endpoint,token);}
-  catch(error){
-    const code=(error as NodeJS.ErrnoException).code;
-    if(code==='ENOENT'||code==='ECONNREFUSED')return 'not-running';throw error;
-  }
+  catch(error){if(notRunning(error))return {stopped:false};throw error;}
   // Any protocol: this is how an old broker is cleared out after an upgrade.
   const r=await requestBroker(endpoint,token,{type:'stop-idle'});
-  if(!r.stopped)throw new Error('Broker still has pending work; wait or explicitly cancel the tasks first');
-  return 'stopped';
+  if(!r.stopped){
+    const work=await pendingWork(canonicalPath,greeting.owner?.instanceId);
+    throw new Error('The broker ('+who(greeting)+') was not stopped: it has pending work'+
+      (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with the kill tool (agent_id) from any AgentMux host; then run agentmux broker stop again.'
+        :', such as a provider check. Retry in a minute.'));
+  }
+  writeLog(brokerLogPath(),'agentmux broker stop (pid '+process.pid+') stopped the idle broker '+who(greeting));
+  const exited=await untilGone(endpoint,token).then(()=>true,()=>false);
+  return {stopped:true,pid:greeting.owner?.pid,version:greeting.version,closedWorkers:r.closedWorkers,exited};
+}
+
+export async function stopIdleBroker(statePath:string):Promise<'stopped'|'not-running'>{
+  return (await stopBroker(statePath)).stopped?'stopped':'not-running';
 }

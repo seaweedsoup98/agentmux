@@ -23,6 +23,8 @@ export interface ManagerContext {
   readonly connectionId: string;
   hostSessionId: string;
   registering: boolean;
+  /** The MCP client of this connection, once known. */
+  readonly client?: { name: string; version?: string };
   attachMcp(): void;
 }
 
@@ -30,7 +32,13 @@ export function resolveActor(ctx:ManagerContext,state:AgentmuxState):string|unde
   if(ctx.callerAgentId)return ctx.callerAgentId;
   if(!ctx.mcpConnection)return undefined;
   if(ctx.registering)throw new Error('Session registration in progress; retry after it completes');
-  return ensureHost(state,ctx.hostSessionId,ctx.connectionId).id;
+  return ensureHost(state,ctx.hostSessionId,ctx.connectionId,ctx.client).id;
+}
+
+/** Use or start the execution owner before a job is recorded: if the broker cannot be used, the
+ * caller gets the error and nothing is stored. */
+export async function prepareExecution(ctx: ManagerContext): Promise<void> {
+  await ctx.execution.prepare?.();
 }
 
 export async function ensureExternalMailbox(ctx:ManagerContext):Promise<void>{

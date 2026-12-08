@@ -63,6 +63,10 @@ export class AcpSessionPool implements TurnTransport {
     return n;
   }
 
+  openCount(): number {
+    return this.entries.size;
+  }
+
   cancel(jobId: string): boolean {
     const starting = this.starting.get(jobId);
     if (starting) { starting.canceled = true; return true; }

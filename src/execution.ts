@@ -20,6 +20,7 @@ export class LocalExecutionController implements ExecutionController {
       instanceId: 'm_' + randomUUID().replaceAll('-', '').slice(0, 12),
       persistent: false,
       mode: 'local',
+      startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
     };
     this.runtime = new JobRuntime(store, this.owner);
   }

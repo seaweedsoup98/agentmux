@@ -2,6 +2,7 @@
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import { appendEvent } from '../events.js';
+import { makeFailure, recoveryPrompt } from '../compatibility.js';
 import { isPendingJob } from '../types.js';
 import type { AgentJob, AgentSession, AgentmuxState, ProviderName } from '../types.js';
 import {
@@ -11,6 +12,7 @@ import {
   assertCallerCanControlAgent,
   assertPendingCapacity,
   newId,
+  prepareExecution,
   publicJob,
   requireAgent,
   resolveActor,
@@ -31,6 +33,7 @@ export interface RecoverOptions {
 }
 
 export async function send(ctx: ManagerContext, agentId: string, prompt: string): Promise<AgentJob> {
+  await prepareExecution(ctx);
   const job = await ctx.store.transaction((state) => {
     const agent = requireAgent(state, agentId);
     const caller = resolveCaller(ctx, state);
@@ -56,6 +59,7 @@ export async function recover(ctx: ManagerContext, options: RecoverOptions): Pro
   const handoff = options.mode==='handoff' && options.provider
     ? await selectModel(ctx, { provider: options.provider, model: options.model } as SpawnOptions)
     : undefined;
+  await prepareExecution(ctx);
   const created = await ctx.store.transaction(async state => {
     const old=state.jobs[options.jobId];
     if (!old) throw new Error('Unknown job: '+options.jobId);
@@ -234,6 +238,9 @@ export async function notifyJob(ctx: ManagerContext, job: AgentJob): Promise<voi
   await dispatch(ctx, { agentId: job.agentId, jobId: job.id, ...job.request });
 }
 
+/** Hand a recorded job to its execution owner. If that fails before the owner took the job, the job
+ * fails as not started (safe to retry) and the caller gets the error; a job the owner already took
+ * (a lost reply) goes on. */
 export async function dispatch(ctx: ManagerContext, request: {
   agentId: string;
   jobId: string;
@@ -243,25 +250,51 @@ export async function dispatch(ctx: ManagerContext, request: {
   try {
     await ctx.execution.submit(request);
   } catch (error) {
-    // A lost IPC reply does not mean a durable request was not accepted.
-    // Keep its original job ID; the scheduler will reconcile unstarted work.
-    await ctx.store.transaction((state) => {
-      const job = state.jobs[request.jobId];
-      if (job?.status === 'queued') {
-        job.error = 'Broker notification failed; queued for reconciliation: ' +
-          (error instanceof Error ? error.message : String(error));
-      }
-    });
+    const cause = error instanceof Error ? error.message : String(error);
+    const notStarted = await ctx.store.transaction((state) => failNotStarted(state, request.jobId, cause));
+    if (notStarted) {
+      throw new Error('Job ' + request.jobId + ' was recorded but not started: ' + cause.replace(/\.?\s*$/, '.') +
+        ' It is marked failed and is safe to retry (recover with mode "retry").');
+    }
   }
 }
 
+/** A job that was never handed over: failed before launch, retryable, its agent free for the next turn. */
+function failNotStarted(state: AgentmuxState, jobId: string, cause: string): boolean {
+  const job = state.jobs[jobId];
+  if (job?.status !== 'queued' || job.startedAt) return false;
+  const now = new Date().toISOString();
+  job.failure = makeFailure('PROVIDER_FAILED', 'preflight', 'runtime', 'Not started: AgentMux could not hand the job to its broker (' + cause + ')');
+  job.status = 'failed';
+  job.error = job.failure.message;
+  job.finishedAt = now;
+  job.checkpoint = { launchAttempted: false, updatedAt: now };
+  if (job.request) job.recoveryPrompt = recoveryPrompt(job.request.prompt);
+  job.request = undefined;
+  const agent = state.agents[job.agentId];
+  if (agent?.activeJobId === job.id) {
+    agent.activeJobId = undefined;
+    if (agent.status !== 'stopped') agent.status = agent.nativeSessionId ? 'idle' : 'error';
+    agent.error = job.error;
+    agent.updatedAt = now;
+  }
+  appendEvent(state, {
+    type: 'job.failed', createdAt: now, teamId: agent?.teamId, agentId: job.agentId, jobId: job.id,
+    detail: { code: job.failure.code, error: job.failure.message.slice(0, 2048) },
+  });
+  return true;
+}
+
 export function newJob(ctx:ManagerContext,state:AgentmuxState,agentId: string, now: string, prompt: string, firstRun: boolean): AgentJob {
+  const owner = ctx.execution.owner;
+  if (!owner) throw new Error('No execution owner was prepared for this job');
   return {
     id: newId('j'), agentId, status: 'queued', createdAt: now,
     request: { prompt, firstRun },
     replyToId:ctx.mcpConnection?resolveActor(ctx,state):undefined,
-    ownerPid: ctx.execution.owner.pid,
-    ownerInstanceId: ctx.execution.owner.instanceId,
-    ownerMode: ctx.execution.owner.mode,
+    ownerPid: owner.pid,
+    ownerInstanceId: owner.instanceId,
+    ownerMode: owner.mode,
+    ...(owner.startedAt ? { ownerStartedAt: owner.startedAt } : {}),
   };
 }
