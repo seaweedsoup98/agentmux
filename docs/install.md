@@ -1,0 +1,157 @@
+# Installing AgentMux
+
+[README](../README.md) · **Install** · [Reference](reference.md) · [Access and safety](access.md) · [Operations](operations.md)
+
+## Requirements
+
+- Node.js 20+
+- Provider CLIs are optional. Install only the workers you plan to use: `codex`, `claude` and/or `agy`.
+- Git is needed only for worktree isolation and integration.
+
+A valid installation can be Codex + Antigravity only, Claude Code only, or AgentMux with no provider installed yet.
+
+## Recommended: global install and direct MCP
+
+```bash
+npm install -g '@jiho.ko/agentmux@latest'
+agentmux setup
+agentmux doctor
+```
+
+The quotes around the scoped package are intentional: the commands paste unchanged into PowerShell as well as POSIX shells.
+
+Interactive setup detects installed Codex, Claude Code and Antigravity hosts and asks which ones to configure. Non-interactive examples:
+
+```bash
+agentmux setup --hosts codex,claude,antigravity
+agentmux setup --hosts codex,antigravity
+agentmux setup --hosts claude
+agentmux setup --yes
+agentmux setup --hosts codex,antigravity --dry-run
+```
+
+`--hosts` accepts `codex`, `claude` (or `claude-code`) and `antigravity` (or `agy`). `--dry-run` shows the changes without modifying host configuration; `--yes` configures every detected host without prompting.
+
+Setup registers AgentMux through each host's native configuration path:
+
+- Codex: `codex mcp add`
+- Claude Code: user-scoped `claude mcp add` (an existing Claude Code user entry is updated in place and keeps its env)
+- Antigravity: merges only `mcpServers.agentmux` into `~/.gemini/config/mcp_config.json`; existing MCP entries and unrelated JSON keys are preserved
+
+The direct MCP path also installs the personal orchestration skills and the AGY read-only agent.
+
+A provider can be configured without login; inference still requires valid authentication and usage. **Setup does not install provider CLIs, log in, change billing, grant tool approvals or store credentials.**
+
+### Existing plugins
+
+If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. To switch, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows and for local candidate builds.
+
+### After setup
+
+1. Fully restart the native hosts (quit the process, not only the window).
+2. Use the host's own approval UI to allow only the AgentMux tools you need.
+3. Ask a normal question, such as "Create an AGY subagent to review this code."
+
+AgentMux's MCP server starts when the host launches, and the broker starts as needed. No startup service or manual broker launch is required, also after a reboot. Interrupted execution is not replayed automatically.
+
+Check the machine at any time:
+
+```bash
+agentmux doctor
+agentmux doctor --json
+```
+
+## Without a global install (npx)
+
+If you prefer not to install globally, run setup through npx:
+
+```bash
+npx -y '@jiho.ko/agentmux@latest' setup
+```
+
+When setup runs from an npx cache, it pins the exact package version using a stable npm launcher rather than an ephemeral cache directory. A local checkout or global installation uses the absolute Node and built entry paths. Update deliberately: close old hosts and stop the idle old broker before switching runtimes (see [Upgrading](operations.md#upgrading)).
+
+## Native plugins (optional)
+
+The repository ships optional native plugin bundles for Codex/OpenAI, Claude Code and Antigravity. To use a native plugin instead of direct setup:
+
+```bash
+npx -y '@jiho.ko/agentmux@latest' plugins install
+```
+
+`agentmux plugins` shows the installation paths and `agentmux plugins status` shows native-plugin and direct-MCP status.
+
+### Codex / OpenAI
+
+Manual equivalent:
+
+```bash
+codex plugin marketplace add seaweedsoup98/agentmux --ref main
+codex plugin add agentmux@agentmux
+```
+
+The repository marketplace is `.agents/plugins/marketplace.json`; the plugin bundle is `plugins/codex`.
+
+### Claude Code
+
+Manual equivalent:
+
+```bash
+claude plugin marketplace add seaweedsoup98/agentmux@main --scope user
+claude plugin install agentmux@agentmux --scope user
+claude plugin enable agentmux@agentmux --scope user
+```
+
+The Claude marketplace is `.claude-plugin/marketplace.json`; the plugin bundle is `plugins/claude`.
+
+### Antigravity
+
+The universal installer stages the npm-bundled plugin automatically. From a repository checkout, the manual equivalent is:
+
+```bash
+agy plugin install ./plugins/antigravity
+```
+
+The plugin bundle is `plugins/antigravity`.
+
+All three native plugins bundle the orchestration skill and pin their matching published MCP runtime version. Direct MCP registration and native plugin installation are alternative integration methods; use `--replace-mcp` when migrating to avoid duplicate tool surfaces:
+
+```bash
+agentmux plugins install --hosts codex antigravity --replace-mcp
+```
+
+## Claude Code channel (optional)
+
+By default Claude Code receives results through a background `agentmux wait` command (see [How results arrive](reference.md#how-results-arrive)). To receive them as channel events instead (research preview, opt-in):
+
+```bash
+agentmux setup --hosts claude --claude-channel
+claude --dangerously-load-development-channels server:agentmux
+```
+
+## Windows tray (optional)
+
+```bash
+agentmux tray install            # add --autostart to start with Windows
+```
+
+`agentmux tray uninstall` removes it and `agentmux tray start` starts it. See [Windows tray](operations.md#windows-tray) for what the menu shows.
+
+## Local checkout for development
+
+```bash
+git clone https://github.com/seaweedsoup98/agentmux.git
+cd agentmux
+npm install
+npm run build
+npm link
+agentmux setup
+```
+
+Run the MCP server over stdio from the checkout:
+
+```bash
+npm run dev
+```
+
+See [DEVELOPMENT.md](DEVELOPMENT.md) for branch, test and release rules.
