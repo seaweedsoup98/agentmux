@@ -1,0 +1,593 @@
+import { readFile } from 'node:fs/promises';
+import {
+  agentsCheck,
+  agentsList,
+  agentsProbe,
+  agentsRefresh,
+  agentsRegister,
+  agentsRoleDefault,
+  agentsSetDefault,
+  agentsToggleOrRemove,
+  agentsWorkerMcp,
+  reportCliError,
+  type CliOutput,
+} from '../agents-cli.js';
+import {
+  TRAY_INSTALL_OPTIONS,
+  TRAY_JSON_OPTIONS,
+  TRAY_SNAPSHOT_OPTIONS,
+  trayInstallAction,
+  traySnapshotAction,
+  trayStartAction,
+  trayUninstallAction,
+} from '../tray-cli.js';
+import { EXIT_OK } from './exit-codes.js';
+import {
+  runBrokerStopHandler,
+  runDoctorHandler,
+  runPluginsInstallHandler,
+  runPluginsShowHandler,
+  runPluginsStatusHandler,
+  runSetupHandler,
+  runUsageCaptureClaudeHandler,
+  runUsageStatuslineInstallHandler,
+  runUsageStatuslineRemoveHandler,
+  runUsageStatuslineStatusHandler,
+} from './handlers.js';
+import { formatCommandHelp, formatRootHelp } from './help.js';
+import { matchCommandPath } from './parser.js';
+import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
+
+const JSON_OPTION: OptionSpec = {
+  name: 'json',
+  type: 'boolean',
+  description: 'Output machine-readable JSON',
+};
+
+const HOSTS_OPTION: OptionSpec = {
+  name: 'hosts',
+  type: 'string',
+  multiple: true,
+  arg: '<list>',
+  description: 'Comma-separated hosts: codex, claude, antigravity (agy)',
+};
+
+const DRY_RUN_OPTION: OptionSpec = {
+  name: 'dry-run',
+  type: 'boolean',
+  description: 'Show changes without modifying configuration',
+};
+
+const KIND_POSITIONAL: PositionalSpec = {
+  name: 'kind',
+  description: 'Agent kind: antigravity (agy), codex, or claude',
+};
+
+const TRANSPORT_OPTION: OptionSpec = {
+  name: 'transport',
+  type: 'string',
+  arg: '<name>',
+  description: 'Transport override (acp, app-server, cli)',
+};
+
+const MODEL_OPTION: OptionSpec = {
+  name: 'model',
+  type: 'string',
+  arg: '<name>',
+  description: 'Model ID or informal name',
+};
+
+const EFFORT_OPTION: OptionSpec = {
+  name: 'effort',
+  type: 'string',
+  arg: '<level>',
+  aliases: ['thought'],
+  description: 'Reasoning effort level (low, medium, high, xhigh, max)',
+};
+
+const USAGE_PROBE_OPTION: OptionSpec = {
+  name: 'usage',
+  type: 'boolean',
+  negatable: true,
+  description: 'Probe provider quota usage (default: on)',
+};
+
+async function runWithCliError(
+  json: boolean,
+  io: CliIo,
+  fn: (out: CliOutput) => Promise<number>,
+): Promise<number> {
+  const out: CliOutput = { json, write: (text) => io.stdout(text) };
+  try {
+    return await fn(out);
+  } catch (error) {
+    if (error instanceof UsageError) throw error;
+    return reportCliError(error, out, (text) => io.stderr(text));
+  }
+}
+
+export async function readPackageVersion(): Promise<string> {
+  const pkg = JSON.parse(
+    await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
+  ) as { version?: string };
+  return pkg.version ?? 'unknown';
+}
+
+export const WAIT_COMMAND: CommandSpec = {
+  path: ['wait'],
+  summary: 'Block until jobs finish and print results',
+  description:
+    'Used by hosts as a background shell command so they are woken when worker jobs finish.',
+  positionals: [
+    { name: 'job_id', description: 'Job ID(s) to wait for', required: true, variadic: true },
+  ],
+  options: [
+    { name: 'any', type: 'boolean', description: 'Return as soon as any job finishes' },
+    {
+      name: 'timeout',
+      type: 'string',
+      arg: '<duration>',
+      aliases: ['timeout-s'],
+      description: 'Max wait time (e.g. 30, 30s, 30m, 2h; default 2h)',
+    },
+    { name: 'state', type: 'string', arg: '<path>', description: 'Path to state.json' },
+  ],
+  examples: ['agentmux wait j_123 --timeout 30m', 'agentmux wait j_1 j_2 --any'],
+  run: async (ctx) => {
+    const { parseDurationMs, executeWait } = await import('../wait-cli.js');
+    const timeoutRaw = ctx.options.timeout as string | undefined;
+    const timeoutMs = timeoutRaw !== undefined ? parseDurationMs(timeoutRaw) : undefined;
+    return executeWait(
+      {
+        jobIds: ctx.positionals,
+        any: ctx.options.any === true,
+        timeoutMs,
+        statePath: ctx.options.state as string | undefined,
+      },
+      (line) => ctx.io.stdout(line + '\n'),
+    );
+  },
+};
+
+export const CLI_TABLE: CommandTable = {
+  name: 'agentmux',
+  summary: 'Use any coding agent as a subagent of another',
+  notes: [
+    'Agent kinds: antigravity (agy), codex, claude.',
+    'Model names may be informal (e.g. "opus 5.5", "3.8 flash high").',
+  ],
+  examples: [
+    'agentmux setup --hosts codex,antigravity',
+    'agentmux setup --yes',
+    'agentmux doctor --usage',
+  ],
+  commands: [
+    {
+      path: ['setup'],
+      summary: 'Configure hosts, skills, and registered agents',
+      description:
+        'Registers MCP and skills for installed hosts, registers worker agents, and optionally sets up the Claude quota feed, channel push, and Windows tray.',
+      options: [
+        HOSTS_OPTION,
+        DRY_RUN_OPTION,
+        {
+          name: 'yes',
+          type: 'boolean',
+          short: 'y',
+          description: 'Configure all detected installed hosts without prompting',
+        },
+        {
+          name: 'agents',
+          type: 'boolean',
+          negatable: true,
+          description: 'Register installed agents (default: on)',
+        },
+        {
+          name: 'claude-channel',
+          type: 'boolean',
+          negatable: true,
+          description: 'Enable or disable Claude Code channel push',
+        },
+        {
+          name: 'claude-statusline',
+          type: 'boolean',
+          negatable: true,
+          description: 'Set up Claude Code statusline quota feed',
+        },
+        {
+          name: 'tray',
+          type: 'boolean',
+          negatable: true,
+          description: 'Install or skip the Windows tray app',
+        },
+        {
+          name: 'autostart',
+          type: 'boolean',
+          negatable: true,
+          aliases: ['tray-autostart'],
+          description: 'Start the Windows tray on sign-in',
+        },
+      ],
+      examples: [
+        'agentmux setup --hosts codex,antigravity',
+        'agentmux setup --yes',
+        'agentmux setup --hosts claude --dry-run',
+      ],
+      run: (ctx) =>
+        runSetupHandler(
+          {
+            hosts: ctx.options.hosts as string[] | undefined,
+            dryRun: ctx.options['dry-run'] === true,
+            yes: ctx.options.yes === true,
+            claudeChannel: ctx.options['claude-channel'] as boolean | undefined,
+            claudeStatusline: ctx.options['claude-statusline'] as boolean | undefined,
+            tray: ctx.options.tray as boolean | undefined,
+            autostart: ctx.options.autostart as boolean | undefined,
+            agents: ctx.options.agents as boolean | undefined,
+          },
+          ctx.io,
+        ),
+    },
+    {
+      path: ['doctor'],
+      summary: 'Check native CLIs, hosts, and broker state',
+      options: [
+        JSON_OPTION,
+        { name: 'usage', type: 'boolean', description: 'Probe provider quota usage' },
+      ],
+      run: (ctx) =>
+        runDoctorHandler(
+          { json: ctx.options.json === true, usage: ctx.options.usage === true },
+          ctx.io,
+        ),
+    },
+    {
+      path: ['agents'],
+      summary: 'Manage registered worker agents and defaults',
+      defaultSubcommand: 'list',
+    },
+    {
+      path: ['agents', 'list'],
+      summary: 'Show registered agents, defaults, and catalogs',
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => agentsList(out)),
+    },
+    {
+      path: ['agents', 'probe'],
+      summary: 'Read a live model catalog without sending a prompt',
+      positionals: [KIND_POSITIONAL],
+      options: [TRANSPORT_OPTION, JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsProbe(
+            {
+              kind: ctx.positionals[0],
+              transport: ctx.options.transport as string | undefined,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['agents', 'register'],
+      summary: 'Register a worker agent with a default model and effort',
+      positionals: [KIND_POSITIONAL],
+      options: [MODEL_OPTION, EFFORT_OPTION, TRANSPORT_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
+      examples: [
+        'agentmux agents register codex --model gpt-5.5-codex --effort high',
+        'agentmux agents register claude --model claude-opus-4-7',
+      ],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsRegister(
+            {
+              kind: ctx.positionals[0],
+              model: ctx.options.model as string | undefined,
+              effort: ctx.options.effort as string | undefined,
+              transport: ctx.options.transport as string | undefined,
+              probeUsage: ctx.options.usage !== false,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['agents', 'set-default'],
+      summary: 'Update the default model or effort for a registered agent',
+      positionals: [
+        KIND_POSITIONAL,
+        { name: 'model', description: 'Optional positional model name', required: false },
+      ],
+      options: [
+        MODEL_OPTION,
+        EFFORT_OPTION,
+        {
+          name: 'clear-effort',
+          type: 'boolean',
+          aliases: ['clear-thought'],
+          description: 'Clear the stored default effort level',
+        },
+        JSON_OPTION,
+      ],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsSetDefault(
+            {
+              kind: ctx.positionals[0],
+              model: ctx.options.model as string | undefined,
+              modelPositional: ctx.positionals[1],
+              effort: ctx.options.effort as string | undefined,
+              clearEffort: ctx.options['clear-effort'] === true,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['agents', 'enable'],
+      summary: 'Enable a registered agent',
+      positionals: [KIND_POSITIONAL],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsToggleOrRemove('enable', { kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'disable'],
+      summary: 'Disable a registered agent',
+      positionals: [KIND_POSITIONAL],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsToggleOrRemove('disable', { kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'remove'],
+      summary: 'Remove an agent from the registry',
+      positionals: [KIND_POSITIONAL],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsToggleOrRemove('remove', { kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'refresh'],
+      summary: 'Re-probe a registered agent catalog',
+      positionals: [KIND_POSITIONAL],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsRefresh({ kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'check'],
+      summary: 'Check registration, defaults, login, and quota tracking',
+      positionals: [
+        { name: 'kind', description: 'Agent kind(s) to check', required: false, variadic: true },
+      ],
+      options: [USAGE_PROBE_OPTION, JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsCheck(
+            {
+              kinds: ctx.positionals.length ? ctx.positionals : undefined,
+              probeUsage: ctx.options.usage !== false,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['agents', 'worker-mcp'],
+      summary: 'Control which MCP servers managed workers load',
+      positionals: [
+        { name: 'kind', description: 'claude or codex' },
+        { name: 'mode', description: 'agentmux (default) or user' },
+      ],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsWorkerMcp({ kind: ctx.positionals[0], mode: ctx.positionals[1] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'role-default'],
+      summary: 'Set or clear the default effort level for a worker role',
+      positionals: [{ name: 'role', description: 'Role name' }],
+      options: [
+        EFFORT_OPTION,
+        { name: 'clear', type: 'boolean', description: 'Clear the role default' },
+        JSON_OPTION,
+      ],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsRoleDefault(
+            {
+              role: ctx.positionals[0],
+              effort: ctx.options.effort as string | undefined,
+              clear: ctx.options.clear === true,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['plugins'],
+      summary: 'Show or install native host plugin bundles',
+      defaultSubcommand: 'show',
+    },
+    {
+      path: ['plugins', 'show'],
+      summary: 'Show native plugin installation paths and commands',
+      run: (ctx) => runPluginsShowHandler(ctx.io),
+    },
+    {
+      path: ['plugins', 'install'],
+      summary: 'Install native plugins for detected or selected hosts',
+      options: [
+        HOSTS_OPTION,
+        DRY_RUN_OPTION,
+        {
+          name: 'replace-mcp',
+          type: 'boolean',
+          description: 'Remove direct MCP registration when installing plugin',
+        },
+      ],
+      examples: [
+        'agentmux plugins install',
+        'agentmux plugins install --hosts codex,antigravity --replace-mcp',
+      ],
+      run: (ctx) =>
+        runPluginsInstallHandler(
+          {
+            hosts: ctx.options.hosts as string[] | undefined,
+            dryRun: ctx.options['dry-run'] === true,
+            replaceMcp: ctx.options['replace-mcp'] === true,
+          },
+          ctx.io,
+        ),
+    },
+    {
+      path: ['plugins', 'status'],
+      summary: 'Show native-plugin vs direct-MCP status per host',
+      run: (ctx) => runPluginsStatusHandler(ctx.io),
+    },
+    {
+      path: ['broker'],
+      summary: 'Manage the background worker broker',
+    },
+    {
+      path: ['broker', 'stop'],
+      summary: 'Stop an idle background broker',
+      run: (ctx) => runBrokerStopHandler(ctx.io),
+    },
+    WAIT_COMMAND,
+    {
+      path: ['usage'],
+      summary: 'Manage Claude Code quota statusline capture',
+    },
+    {
+      path: ['usage', 'capture-claude'],
+      summary: 'Read Claude statusline JSON from stdin and record quota',
+      options: [
+        { name: 'quiet', type: 'boolean', description: 'Suppress statusline text on stdout' },
+      ],
+      run: (ctx) =>
+        runUsageCaptureClaudeHandler({ quiet: ctx.options.quiet === true }, ctx.io),
+    },
+    {
+      path: ['usage', 'claude-statusline'],
+      summary: 'Inspect, install, or remove the Claude statusline hook',
+      defaultSubcommand: 'status',
+    },
+    {
+      path: ['usage', 'claude-statusline', 'status'],
+      summary: 'Show current Claude Code statusline configuration',
+      run: (ctx) => runUsageStatuslineStatusHandler(ctx.io),
+    },
+    {
+      path: ['usage', 'claude-statusline', 'install'],
+      summary: 'Install the AgentMux statusline if none is configured',
+      options: [DRY_RUN_OPTION],
+      run: (ctx) =>
+        runUsageStatuslineInstallHandler({ dryRun: ctx.options['dry-run'] === true }, ctx.io),
+    },
+    {
+      path: ['usage', 'claude-statusline', 'remove'],
+      summary: 'Remove the AgentMux statusline if set by AgentMux',
+      run: (ctx) => runUsageStatuslineRemoveHandler(ctx.io),
+    },
+    {
+      path: ['tray'],
+      summary: 'Manage the Windows system tray and status snapshot',
+    },
+    {
+      path: ['tray', 'install'],
+      summary: 'Install the Windows tray application',
+      options: TRAY_INSTALL_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          trayInstallAction(
+            {
+              from: ctx.options.from as string | undefined,
+              npx: ctx.options.npx === true,
+              shortcut: ctx.options.shortcut !== false,
+              autostart: ctx.options.autostart as boolean | undefined,
+              start: ctx.options.start === true,
+            },
+            out,
+          ),
+        ),
+    },
+    {
+      path: ['tray', 'uninstall'],
+      summary: 'Stop and remove the Windows tray application',
+      options: TRAY_JSON_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => trayUninstallAction(out)),
+    },
+    {
+      path: ['tray', 'start'],
+      summary: 'Launch the installed Windows tray application',
+      options: TRAY_JSON_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => trayStartAction(out)),
+    },
+    {
+      path: ['tray', 'snapshot'],
+      aliases: [['tray-snapshot']],
+      summary: 'Print tray status snapshot (agents, health, usage, sessions)',
+      options: TRAY_SNAPSHOT_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          traySnapshotAction({ usage: ctx.options.usage === true }, out),
+        ),
+    },
+    {
+      path: ['version'],
+      summary: 'Show the AgentMux version',
+      run: async (ctx) => {
+        ctx.io.stdout(ctx.table.name + ' ' + (await ctx.version()) + '\n');
+        return EXIT_OK;
+      },
+    },
+    {
+      path: ['help'],
+      summary: 'Show help for AgentMux or a specific command',
+      positionals: [
+        {
+          name: 'command',
+          description: 'Command path to show help for',
+          required: false,
+          variadic: true,
+        },
+      ],
+      run: (ctx) => {
+        if (ctx.positionals.length === 0) {
+          ctx.io.stdout(formatRootHelp(ctx.table));
+          return EXIT_OK;
+        }
+        const matched = matchCommandPath(ctx.table, ctx.positionals);
+        if (matched.command && matched.matchedLength === ctx.positionals.length) {
+          ctx.io.stdout(formatCommandHelp(ctx.table, matched.command));
+          return EXIT_OK;
+        }
+        if (matched.command) {
+          throw new UsageError(
+            'Unknown ' +
+              matched.command.path.join(' ') +
+              ' subcommand: ' +
+              ctx.positionals[matched.matchedLength],
+            matched.command,
+          );
+        }
+        throw new UsageError('Unknown command: ' + ctx.positionals[0]);
+      },
+    },
+  ],
+};

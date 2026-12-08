@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { runCommand, type CommandResult } from './command.js';
+import { formatCommand } from './cli/shell-quote.js';
 import { configureHost, resolveRuntimeSpec, removeAntigravityMcpEntry, type RuntimeSpec } from './setup.js';
 import type { ProviderName } from './types.js';
 
@@ -432,7 +433,5 @@ function hostLabel(host: ProviderName): string {
 }
 
 function renderCommand(parts: string[]): string {
-  return parts
-    .map((part) => (/\s|"/.test(part) ? JSON.stringify(part) : part))
-    .join(' ');
+  return formatCommand(parts);
 }

@@ -98,7 +98,7 @@ Claude Code can receive results as channel events instead (opt-in). Managed work
 **Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each agent with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
 
 ```bash
-agentmux agents set-default codex --model "6 luna" --thought medium
+agentmux agents set-default codex --model "6 luna" --effort medium
 ```
 
 An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code, and agents you do not register, run through their headless CLIs and resume the native session each turn. `agentmux agents check` shows whether every agent is ready. See [docs/reference.md](docs/reference.md#agents-and-models).

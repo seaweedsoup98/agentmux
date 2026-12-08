@@ -11,6 +11,7 @@ import { ensureCodexForwarding,updateExistingCodexLaunch } from './setup-codex.j
 import { discoverExecutable } from './discovery.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 import { askClaudeChannel, makePrompter, setupAgents, setupClaudeStatusline, setupReadiness, setupTray, type ExtraAction } from './setup-agents.js';
+import { formatCommand } from './cli/shell-quote.js';
 import type { AgentReadiness } from './readiness.js';
 
 export interface RuntimeSpec {
@@ -162,7 +163,7 @@ export async function resolveRuntimeSpec(): Promise<RuntimeSpec> {
         try{await access(candidate);return {command:process.execPath,args:[candidate,'-y',publishedSpec],source:'npx'};}
         catch{/* try the next native npm installation path */}
       }
-      throw new Error('Cannot resolve a stable Windows npx entry. Install AgentMux globally with npm install -g '+publishedSpec+' and run agentmux setup');
+      throw new Error('Cannot resolve a stable Windows npx entry. Install AgentMux globally with '+formatCommand(['npm','install','-g',publishedSpec])+' and run agentmux setup');
     }
     return {command:'npx',args:['-y',publishedSpec],source:'npx'};
   }
@@ -499,7 +500,7 @@ async function upsertCliMcp(
   const expectedArgs=expected.slice(1);
   const scopeLine=lines.find(l=>/^\s*Scope:\s*/i.test(l));
   const userScope=/^\s*Scope:\s*User(?:\s|$)/i.test(scopeLine??'');
-  const sameArgs=argsLine===JSON.stringify(expectedArgs)||argsLine===renderCommand(expectedArgs)||
+  const sameArgs=argsLine===JSON.stringify(expectedArgs)||argsLine===expectedArgs.map(part=>(/\s|"/.test(part)?JSON.stringify(part):part)).join(' ')||
     (expectedArgs.length===1&&argsLine===expectedArgs[0])||
     (expectedArgs.every(a=>!/\s|"/.test(a))&&argsLine===expectedArgs.join(' '));
   if(current.exitCode===0&&userScope&&sameCommand&&sameArgs)return;
@@ -532,7 +533,5 @@ function hostLabel(host: ProviderName): string {
 }
 
 function renderCommand(parts: string[]): string {
-  return parts
-    .map((part) => (/\s|"/.test(part) ? JSON.stringify(part) : part))
-    .join(' ');
+  return formatCommand(parts);
 }

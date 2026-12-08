@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### The command line is stricter and easier to read
+- `--help` (or `-h`) on any command now only prints that command's help. Before, `agentmux setup --help` ran setup and `agentmux broker stop --help` stopped the broker.
+- An unknown command, an unknown or misspelled option (such as `--dryrun`), a missing value or an extra argument now prints a one-line error and the command's usage, and exits with code 2. Exit codes: 0 success, 1 failure, 2 usage error, 3 a choice is needed from you.
+- `--hosts=codex,claude`, `--hosts codex --hosts claude` and comma lists all work.
+- Typing `agentmux` alone in a terminal shows a short getting-started note instead of waiting silently. Hosts start AgentMux over pipes, so they are not affected. `agentmux version` prints the version.
+- New option names, with the old ones still accepted:
+  - `--effort` replaces `--thought`, and `--clear-effort` replaces `--clear-thought`.
+  - `setup --autostart` and `--no-autostart` replace `--tray-autostart`; `tray install` also accepts `--no-autostart`.
+  - `wait --timeout 30s|5m|2h` replaces `wait --timeout-s`.
+  - `tray snapshot` replaces `tray-snapshot`.
+- Commands that AgentMux prints for you to paste are quoted for your shell: PowerShell rules on Windows, POSIX sh elsewhere. For example, a package name starting with `@` is now quoted for PowerShell.
+- `agents role-default` no longer creates an empty agent list when no agent is registered.
+- `agents register` and `agents set-default` accept full Claude model IDs that are not in the built-in list, as `spawn` already did.
+- Model errors no longer point to the nonexistent `agentmux agents models`.
+- `usage claude-statusline install` prints to stderr and exits 1 when another statusline is already set.
+
 ### Long worker runs no longer stop at 4 MiB of output
 - AgentMux read a CLI worker's whole output and killed the run once it passed 4 MiB. A Claude worker that read many files hit that limit and stopped with its edits half done. Output is now handled line by line as it arrives: there is no total size limit, a single line over 16 MiB is skipped and counted, and only the last 64 KiB of error output is kept.
 - Failures are classified from the error lines kept while streaming, with the same results as before.

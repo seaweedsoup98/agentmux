@@ -59,7 +59,9 @@ process.exit(2);
     assert.equal(claude?.state, 'missing');
     assert.equal(
       claude?.installHint,
-      'npm install -g @anthropic-ai/claude-code',
+      process.platform === 'win32'
+        ? 'npm install -g "@anthropic-ai/claude-code"'
+        : 'npm install -g @anthropic-ai/claude-code',
     );
     assert.equal(agy?.state, 'installed');
     assert.equal(agy?.auth, 'unknown');
