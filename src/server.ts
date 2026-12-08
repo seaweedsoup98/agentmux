@@ -184,7 +184,7 @@ export function buildServer(manager: AgentManager): McpServer {
     try {
       return text((await manager.listSessions()).map(s => s.kind === 'external'
         ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host' })
-        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, worktree: s.worktreePath })));
+        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
     } catch (error) { return failure(error); }
   });
 
@@ -252,14 +252,20 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('workspace', {
-    description: 'Manage a worker\'s isolated worktree: status, diff (full patch), apply (to the clean base repository) or cleanup (force removes a dirty one).',
-    inputSchema: z.object({ action: z.enum(['status', 'diff', 'apply', 'cleanup']), agent_id: z.string().min(1), force: z.boolean().default(false) }),
-  }, async ({ action, agent_id, force }) => {
+    description: 'Manage a worker\'s isolated worktree: status, diff (summary; patch <=64 KiB or named files), apply (3-way merge; removes worktree and stops worker; conflicts="markers" writes markers) or cleanup.',
+    inputSchema: z.object({
+      action: z.enum(['status', 'diff', 'apply', 'cleanup']),
+      agent_id: z.string().min(1),
+      force: z.boolean().default(false),
+      files: z.array(z.string().min(1)).optional(),
+      conflicts: z.enum(['abort', 'markers']).optional(),
+    }),
+  }, async ({ action, agent_id, force, files, conflicts }) => {
     try {
       switch (action) {
         case 'status': return text(await manager.workspaceStatus(agent_id));
-        case 'diff': return text(await manager.workspaceDiff(agent_id));
-        case 'apply': return text(await manager.workspaceApply(agent_id));
+        case 'diff': return text(await manager.workspaceDiff(agent_id, files ? { files } : undefined));
+        case 'apply': return text(await manager.workspaceApply(agent_id, conflicts ? { conflicts } : undefined));
         case 'cleanup': return text(await manager.workspaceCleanup(agent_id, force));
       }
     } catch (error) { return failure(error); }

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Worktrees start from your current files and merge cleanly
+- Isolated worktrees now start from a snapshot of your current files—including modified, staged and untracked files, while excluding ignored files—without requiring a clean repository, changing your git index, or needing an initial commit.
+- `workspace` `apply` now performs a three-way merge so both your later edits and the worker's edits are kept (including binary files, deletions and Windows CRLF line endings), without changing your git index. On a clean apply it removes the worktree and stops the worker in one step.
+- When `apply` hits a conflict, it leaves your working tree untouched and returns the conflicting files so you can either run `cleanup` to discard the worktree or re-run `apply` with `conflicts: "markers"` to write conflict markers into those files. A managed parent worker can now apply and clean up its own child's worktree.
+- `workspace` `diff` now returns the changed files with added and removed line counts, and includes patch text only when the total is at most 64 KiB or when specific `files` are requested. `list` hides a worktree path once its worktree has been cleaned up.
+- Leftover worktree folders are removed after `apply` and `cleanup`, followed by `git worktree prune`: those of workers whose result was applied, of workers stopped more than 7 days ago, folders with no worker record older than 7 days, and folders whose repository no longer exists. A stopped worker's unapplied changes stay available for 7 days.
+- Worktree isolation now requires Git 2.40 or later and says so clearly when Git is older.
+
 ### The command line is stricter and easier to read
 - `--help` (or `-h`) on any command now only prints that command's help. Before, `agentmux setup --help` ran setup and `agentmux broker stop --help` stopped the broker.
 - An unknown command, an unknown or misspelled option (such as `--dryrun`), a missing value or an extra argument now prints a one-line error and the command's usage, and exits with code 2. Exit codes: 0 success, 1 failure, 2 usage error, 3 a choice is needed from you.

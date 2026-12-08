@@ -129,3 +129,36 @@ test('a host that cannot be woken still gets the result in the spawn call', asyn
     assert.ok(waits[0] <= 45_000 && waits[0] > 44_000, 'the inline wait counts the time spawn took: ' + waits[0]);
   } finally { await client.close(); }
 });
+
+test('workspace tool forwards diff files and apply conflict mode, and list hides cleaned worktrees', async () => {
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const client = await connect({
+    async workspaceDiff(agentId: string, options?: { files?: string[] }) {
+      calls.push({ method: 'diff', args: [agentId, options] });
+      return { changed: true, files: [], totalAdded: 0, totalRemoved: 0, patchBytes: 0, patch: '' } as never;
+    },
+    async workspaceApply(agentId: string, options?: { conflicts?: 'abort' | 'markers' }) {
+      calls.push({ method: 'apply', args: [agentId, options] });
+      return { applied: true, conflicts: [], patchBytes: 0, baseCommit: 'abc' } as never;
+    },
+    async listSessions() {
+      return [
+        { id: 'a_active', provider: 'codex', status: 'idle', kind: 'managed', worktreePath: '/wt/active' },
+        { id: 'a_cleaned', provider: 'codex', status: 'stopped', kind: 'managed', worktreePath: '/wt/cleaned', worktreeCleanedAt: '2026-12-08T00:00:00.000Z' },
+      ] as never;
+    },
+  });
+  try {
+    await client.request('tools/call', { name: 'workspace', arguments: { action: 'diff', agent_id: 'a_1', files: ['src/a.ts'] } });
+    await client.request('tools/call', { name: 'workspace', arguments: { action: 'apply', agent_id: 'a_1', conflicts: 'markers' } });
+    const listed = await client.request('tools/call', { name: 'list', arguments: {} });
+    assert.deepEqual(calls, [
+      { method: 'diff', args: ['a_1', { files: ['src/a.ts'] }] },
+      { method: 'apply', args: ['a_1', { conflicts: 'markers' }] },
+    ]);
+    assert.deepEqual(JSON.parse(listed.content![0].text), [
+      { id: 'a_active', provider: 'codex', status: 'idle', worktree: '/wt/active' },
+      { id: 'a_cleaned', provider: 'codex', status: 'stopped' },
+    ]);
+  } finally { await client.close(); }
+});
