@@ -18,6 +18,16 @@
 - Model errors no longer point to the nonexistent `agentmux agents models`.
 - `usage claude-statusline install` prints to stderr and exits 1 when another statusline is already set.
 
+### The state file stays small
+- The event journal moved out of `state.json` into `events.jsonl` next to it. It is only appended to; at 4 MiB it becomes `events.1.jsonl`, replacing the previous one. Events that a host still running AgentMux 0.6 writes into `state.json` are moved there on the next change.
+- Quota is stored in `usage.json`. A Claude statusline refresh, a quota probe or a worker's rate-limit report no longer rewrites the whole state file. Quota stored by 0.6 is still read until the first update, and then moved.
+- Old records are now removed, so `list` no longer shows workers from weeks ago:
+  - Finished jobs after 7 days. The newest 200 are always kept.
+  - Workers, with their jobs, 7 days after their last activity, or 1 day after they were stopped. A worker stays while it has a job pending, an unknown outcome to recover, a worktree that was not cleaned up, a worker of its own that stays, or unread mail to, from or about it.
+  - Teams that nothing refers to.
+  - Host sessions that disconnected, or whose process is gone: after 7 days, or 30 days if named, unless something still refers to them.
+- `state.json` keeps format version 5 and an empty `events` list, so hosts still running 0.6.0 keep working during the upgrade.
+
 ### Long worker runs no longer stop at 4 MiB of output
 - AgentMux read a CLI worker's whole output and killed the run once it passed 4 MiB. A Claude worker that read many files hit that limit and stopped with its edits half done. Output is now handled line by line as it arrives: there is no total size limit, a single line over 16 MiB is skipped and counted, and only the last 64 KiB of error output is kept.
 - Failures are classified from the error lines kept while streaming, with the same results as before.

@@ -86,7 +86,7 @@ Version numbers must match. If no model is named, the default chosen at registra
 | Codex | Codex app-server (official JSON-RPC) | `thread_id` |
 | Claude Code | headless CLI (`claude -p`); `claude-agent-acp` optional | `session_id` |
 
-With the ACP and app-server transports, one agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. The CLI transport starts a process per turn and resumes the native session by ID. Tool calls, plans, context-window usage and cost are recorded on the job and in the state's event journal; `wait` shows the current activity.
+With the ACP and app-server transports, one agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. The CLI transport starts a process per turn and resumes the native session by ID. Tool calls, plans, context-window usage and cost are recorded on the job and in the event journal; `wait` shows the current activity.
 
 Without a registry, providers run through their headless CLIs:
 
@@ -169,7 +169,7 @@ An independent host can wait in its MCP inbox for up to 60 seconds per call; a u
 
 ### Event journal
 
-Lifecycle transitions (spawns, jobs, messages, workspace integration, provider progress) are appended to an ordered, bounded event journal in the state file. It records metadata only, not message bodies or provider output.
+Lifecycle transitions (spawns, jobs, messages, workspace integration, provider progress) are appended to an ordered event journal, `events.jsonl` next to the state file, one JSON object per line in `seq` order. At 4 MiB it is renamed to `events.1.jsonl`, replacing the previous one. It records metadata only, not message bodies or provider output, and no AgentMux tool reads it: it is for diagnosis.
 
 ## CLI
 
@@ -195,7 +195,7 @@ agentmux tray uninstall | start
 | Variable | Effect |
 | --- | --- |
 | `AGENTMUX_HOME` | Directory for state, worktrees and settings (default `~/.agentmux`) |
-| `AGENTMUX_STATE_PATH` | Explicit state file path |
+| `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json` and `agents.json` sit in its folder) |
 | `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker |
 | `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
 | `AGENTMUX_CLAUDE_CHANNEL=1` | Push results to Claude Code as channel events (set by `setup --claude-channel`) |
