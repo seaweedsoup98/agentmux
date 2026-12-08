@@ -1,6 +1,6 @@
 {
   "name": "agentmux",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Cross-provider coding-agent orchestration for Claude Code.",
   "mcpServers": "./.mcp.json"
 }

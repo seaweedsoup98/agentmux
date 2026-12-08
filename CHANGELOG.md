@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0
+
 ### Thought levels are checked per model when you set them
 - Registering or refreshing an ACP agent (AGY) switches the probe session through each model, without a prompt, and records the thought levels every model offers. A model whose config has no thought level option (the AGY Orchestrator models) is stored with none. Codex models that advertise no reasoning efforts are stored with none too.
 - `agentmux agents register` and `set-default` check the level against the model it goes with: a level the model does not offer is asked back with that model's levels. Changing the default model to one that does not offer the stored level clears it, and the reply says so (`thoughtLevelCleared`). `refresh` warns when the stored pair is no longer valid.

@@ -10,7 +10,7 @@
       "name": "agentmux",
       "source": "./plugins/claude",
       "description": "Use Codex, Claude Code, and Antigravity as heterogeneous subagents through agentmux.",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "author": {
         "name": "agentmux"
       }
