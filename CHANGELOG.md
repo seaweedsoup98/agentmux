@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0
+
 ### Workers never wait for an approval
 - Workers no longer send permission requests to their parent agent or host. Each provider is launched so that it does not ask, and AgentMux answers what it still asks at once from the worker's access level: reads, searches and AgentMux's own tools are allowed; at `workspace-write`, edits inside the workspace and AGY's sandboxed commands are allowed; below `full`, anything outside the workspace (also through a link whose target does not exist yet), a sandbox escape, a mode switch and other MCP servers' tools are refused. Refused actions are listed in the job's warnings, which `wait`, `spawn` and `send` replies and the result receipt now show. This removes the stalls of up to 10 minutes while a busy parent was asked, and AGY turns that ended empty after a parent's rejection or expiry.
 - Codex workers run with approval policy `never` at every access level (before, only `full`); AgentMux's MCP tools are pre-approved for them, also when they load your own MCP servers.
