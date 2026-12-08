@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Thought levels are checked per model when you set them
+- Registering or refreshing an ACP agent (AGY) switches the probe session through each model, without a prompt, and records the thought levels every model offers. A model whose config has no thought level option (the AGY Orchestrator models) is stored with none. Codex models that advertise no reasoning efforts are stored with none too.
+- `agentmux agents register` and `set-default` check the level against the model it goes with: a level the model does not offer is asked back with that model's levels. Changing the default model to one that does not offer the stored level clears it, and the reply says so (`thoughtLevelCleared`). `refresh` warns when the stored pair is no longer valid.
+- The tray's Register and Settings dialogs list only the chosen model's levels and switch the list when the model changes; a model without levels shows "(this model has no thought level)".
+- At spawn, the same per-model check applies to AGY: a named level the model lacks is asked back, and a level from a role or the default is dropped.
+- `spawn` and `spawn_many` report the `effort` the worker started with next to its `model`, so a default that applied is visible.
+
+### Usage and status
+- An AGY quota report stored with no windows (written by an older broker) is parsed again when read, so its weekly and five-hour windows show without a new probe. A report that still cannot be parsed is shown as "usage unparsed" with the report.
+- `providers(usage=true)` returns `quota_observed_at` and `quota_freshness`, and for Claude without data, how to get it (`quota_setup`): a Claude worker turn, or piping the statusline JSON to `agentmux usage capture-claude`. AgentMux does not change the statusline setting. `agentmux doctor --usage` and the tray say the same.
+- AGY job activity keeps a tool's title when its later updates carry only an id and status, and shows the plan step in progress between tool calls.
+
+### Fixes
+- An AGY worker on a model without thought levels (the Orchestrator models) no longer sends the registered thought level and gets it rejected. The level is left out with a clear warning ("<model> has no thought level setting; <level> was not applied"), and it is applied again after switching back to a model that has levels.
+
 ## 0.5.0
 
 ### Workers never wait for an approval

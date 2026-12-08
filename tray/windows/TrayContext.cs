@@ -431,8 +431,9 @@ namespace AgentMux.Tray
 
             if (parts.Count == 0)
             {
+                if (J.Str(quota, "report") != null) return label + " — usage unparsed";
                 return kind == "claude"
-                    ? label + " — quota appears after a Claude worker runs"
+                    ? label + " — quota appears after a Claude worker runs (or via the statusline feed)"
                     : label + " — no quota observed";
             }
 

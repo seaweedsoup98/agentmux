@@ -346,6 +346,22 @@ test('a refused mode or model stops the turn; a refused thought level is a warni
   assert.equal((await h.calls('session/prompt')).length, 1);
 });
 
+test('a model without thought levels drops the level instead of sending one the agent rejects', TEST_TIMEOUT, async (t) => {
+  // AGY leaves the thought_level option out while Orchestrator (Neon) is selected.
+  const h = await harness(t, undefined, { FAKE_ACP_LEVELLESS: 'gemini-pro-orchestrator-neon' });
+  const result = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gemini-pro-orchestrator-neon', thoughtLevel: 'xhigh' }));
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.response, 'model=gemini-pro-orchestrator-neon thought=high mode=accept-edits');
+  assert.deepEqual(result.configWarnings, ['gemini-pro-orchestrator-neon has no thought level setting; xhigh was not applied']);
+  const levelCalls = (await h.calls('session/set_config_option')).filter((c) => c.params.configId === 'thought_level');
+  assert.equal(levelCalls.length, 0, 'the rejected level is not sent');
+
+  // Back on a model with levels, the option returns and the level is applied.
+  const next = await h.pool.runTurn(h.turn({ prompt: 'STATUS', model: 'gemini-4-neon', thoughtLevel: 'xhigh', nativeSessionId: result.nativeSessionId }));
+  assert.equal(next.response, 'model=gemini-4-neon thought=xhigh mode=accept-edits');
+  assert.deepEqual(next.configWarnings, []);
+});
+
 test('legacy set_mode and set_model failures stop the turn', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, undefined, { FAKE_ACP_CATALOG: 'legacy', FAKE_ACP_FAIL_CONFIG: 'set_mode,set_model' });
   const mode = await h.pool.runTurn(h.turn({ access: 'read-only', mode: 'read-only', model: 'gpt-6-luna[high]' }));
@@ -562,6 +578,38 @@ test('probe reads the catalog without prompting and closes the probe session', T
   const codex = await AcpSessionPool.probe(h.launch({ FAKE_ACP_CATALOG: 'codex', FAKE_ACP_CAPS: '{}' }), 20_000);
   assert.deepEqual(codex.catalog.models.map((m) => m.value), ['gpt-6.2-astra', 'gpt-6-luna', 'gpt-5.6-luna']);
   assert.equal((await h.calls('session/close')).length, 1, 'session/close is only sent when advertised');
+});
+
+test('probe learns the thought levels of every model and restores the current model', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, undefined, { FAKE_ACP_LEVELLESS: 'gemini-pro-orchestrator-neon,claude-opus-5-5' });
+  const probe = await AcpSessionPool.probe(h.launch(), 20_000);
+  const levels = probe.catalog.modelThoughtLevels!;
+  assert.deepEqual(levels['gemini-pro-orchestrator-neon'], [], 'a model whose config has no thought_level option has no levels');
+  assert.deepEqual(levels['claude-opus-5-5'], []);
+  assert.deepEqual(levels['gemini-4-neon'], ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(levels['gemini-4-carbon'], ['low', 'medium', 'high', 'xhigh']);
+  assert.equal(Object.keys(levels).length, 8);
+  assert.deepEqual(probe.catalog.thoughtLevels.map((l) => l.value), ['low', 'medium', 'high', 'xhigh'], 'the union is kept');
+  assert.equal(probe.catalog.configIds.thoughtLevel, 'thought_level');
+  const switches = (await h.calls('session/set_config_option')).map((c: any) => c.params.value);
+  assert.equal(switches.at(-1), 'gemini-4-neon', 'the probe session is switched back to its original model');
+  assert.equal((await h.calls('session/prompt')).length, 0, 'no prompt is sent');
+});
+
+test('probe keeps the union when model switches fail', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, undefined, { FAKE_ACP_FAIL_CONFIG: 'model' });
+  const probe = await AcpSessionPool.probe(h.launch(), 20_000);
+  assert.deepEqual(probe.catalog.modelThoughtLevels, { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] }, 'only the current model is known');
+  assert.equal(probe.catalog.thoughtLevels.length, 4);
+});
+
+test('probe stops switching models at the first hung switch and still returns the catalog', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, undefined, { FAKE_ACP_HANG_CONFIG: 'model' });
+  const started = Date.now();
+  const probe = await AcpSessionPool.probe(h.launch(), 60_000);
+  assert.ok(Date.now() - started < 15_000, 'one timed-out switch ends the pass instead of waiting on every model');
+  assert.equal(probe.catalog.models.length, 8);
+  assert.deepEqual(probe.catalog.modelThoughtLevels, { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'] });
 });
 
 test('probe reports protocol mismatches and startup crashes', TEST_TIMEOUT, async (t) => {

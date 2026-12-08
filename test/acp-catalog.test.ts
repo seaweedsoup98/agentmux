@@ -100,6 +100,20 @@ test('parses empty or invalid results to an empty catalog', () => {
   }
 });
 
+test('mergeCatalog drops the thought level when an update reports a model without one', () => {
+  const [model, , mode] = agySessionNew().configOptions;
+  const orchestrator = parseCatalog({ configOptions: [{ ...model, currentValue: 'gemini-pro-orchestrator-neon' }, mode] }, 'later');
+  const merged = mergeCatalog(agy, orchestrator);
+  assert.equal(merged.current.model, 'gemini-pro-orchestrator-neon');
+  assert.deepEqual(merged.thoughtLevels, []);
+  assert.equal(merged.configIds.thoughtLevel, undefined);
+  assert.equal(merged.current.thoughtLevel, undefined);
+  // Switching back reports the option again.
+  const back = mergeCatalog(merged, agy);
+  assert.equal(back.configIds.thoughtLevel, 'thought_level');
+  assert.equal(back.thoughtLevels.length, 4);
+});
+
 test('mergeCatalog keeps slots an update does not mention', () => {
   const update = parseCatalog({ configOptions: [agySessionNew().configOptions[1]] }, 'later');
   update.current.thoughtLevel = 'low';

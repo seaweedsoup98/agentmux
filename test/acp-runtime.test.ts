@@ -152,6 +152,13 @@ test('ACP worker: kill cancels a running turn', async () => {
       if (live.nativeSessionId) break;
       await new Promise((r) => setTimeout(r, 100));
     }
+    // A tool_call_update that carries only the id keeps the title of its tool_call.
+    let activity;
+    for (let i = 0; i < 40 && activity?.label !== 'Read file'; i++) {
+      activity = (await manager.result(job.id)).activity;
+      if (activity?.label !== 'Read file') await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.deepEqual([activity?.label, activity?.state], ['Read file', 'completed']);
     await manager.kill(agent.id);
     const done = (await finish(manager, job.id)).jobs[0];
     assert.equal(done.status, 'canceled');

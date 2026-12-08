@@ -5,6 +5,8 @@ import { AgentManager } from './manager.js';
 import { progressLine, type JobProgress } from './progress.js';
 import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession } from './types.js';
 import { NeedsInputError } from './model-policy.js';
+import { usageStatus } from './usage.js';
+import type { RuntimeProviderHealth } from './provider-health.js';
 import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation } from './host-push.js';
 
 /** How long the wait tool (and spawn for a host that cannot be woken) blocks before returning a running job.
@@ -105,7 +107,20 @@ export function buildServer(manager: AgentManager): McpServer {
     return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])) };
   }
   const options = ({ timeout_ms, ...input }: { timeout_ms?: number } & Record<string, unknown>) => ({ ...input, timeoutMs: timeout_ms });
-  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, worktree: agent.worktreePath });
+  // Quota windows when parsed; a report that could not be parsed is shown as is, never guessed at.
+  const quotaView = (p: RuntimeProviderHealth) => {
+    const status = usageStatus(p.usage);
+    return clean({
+      quota: status === 'windows' ? p.usage!.windows : status === 'unparsed' ? 'usage unparsed' : undefined,
+      quota_report: status === 'unparsed' ? p.usage!.report : undefined,
+      quota_observed_at: p.usage?.observedAt,
+      quota_freshness: p.usage ? p.usageFreshness : undefined,
+      quota_note: p.usageNote,
+      quota_setup: p.usageSetup,
+    });
+  };
+  // The model and thought level the worker was started with (registry defaults apply when none was named).
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, worktree: agent.worktreePath });
 
   server.registerTool('spawn', {
     description: 'Start a coding-agent worker (Codex, Claude Code or AGY). Returns at once; continuation says how the result reaches you. Children inherit the caller cwd and access.',
@@ -230,7 +245,7 @@ export function buildServer(manager: AgentManager): McpServer {
     try {
       return text((await manager.providers({ refresh, usage })).map(p => clean({
         provider: p.provider, available: p.available, availability: p.availability, auth: p.auth, version: p.version,
-        default_model: p.defaultModel, blocked_until: p.blocks[0]?.until, quota: p.usage?.windows?.length ? p.usage.windows : undefined,
+        default_model: p.defaultModel, blocked_until: p.blocks[0]?.until, ...quotaView(p),
         error: p.error,
       })));
     } catch (error) { return failure(error); }

@@ -71,7 +71,8 @@ namespace AgentMux.Tray
             Controls.Add(Ui.Buttons(close));
             CancelButton = close;
 
-            _agent.SelectedIndexChanged += (s, e) => ShowAgent();
+            _agent.SelectedIndexChanged += (s, e) => { if (!_loading) ShowAgent(); };
+            _model.SelectedIndexChanged += (s, e) => { if (!_loading) FillLevels(J.Obj(Agent(Kind), "catalog"), _thought.SelectedItem is Choice c ? c.Value : null); };
             _enabled.CheckedChanged += async (s, e) => { if (!_loading) await Run("agents", _enabled.Checked ? "enable" : "disable", Kind, "--json"); };
             _saveDefaults.Click += async (s, e) => await SaveDefaults();
             _recheck.Click += async (s, e) => await Recheck();
@@ -124,6 +125,20 @@ namespace AgentMux.Tray
             }
         }
 
+        /// <summary>Show only the levels the chosen model offers. A level the model does not offer
+        /// (or a model with no levels) falls back to the agent default, which Save stores as no level.</summary>
+        private void FillLevels(object catalog, string keep)
+        {
+            var model = _model.SelectedItem is Choice m ? m.Value : null;
+            var levels = Choice.LevelsFor(catalog, model);
+            var any = Choice.FromCatalog(catalog, "thoughtLevels").Count > 0;
+            _thought.Items.Clear();
+            _thought.Items.Add(new Choice(null, levels.Count > 0 ? "(agent default)" : any ? "(this model has no thought level)" : "(not offered by this agent)"));
+            foreach (var l in levels) _thought.Items.Add(l);
+            _thought.Enabled = levels.Count > 0;
+            if (keep != null && levels.Any(l => l.Value == keep)) Ui.Select(_thought, keep); else _thought.SelectedIndex = 0;
+        }
+
         private void ShowAgent()
         {
             var agent = Agent(Kind);
@@ -143,13 +158,8 @@ namespace AgentMux.Tray
             _enabled.Checked = J.Bool(agent, "enabled");
             var catalog = J.Obj(agent, "catalog");
             foreach (var m in Choice.FromCatalog(catalog, "models")) _model.Items.Add(m);
-            var levels = Choice.FromCatalog(catalog, "thoughtLevels");
-            _thought.Items.Add(new Choice(null, levels.Count > 0 ? "(agent default)" : "(not offered by this agent)"));
-            foreach (var l in levels) _thought.Items.Add(l);
-            _thought.Enabled = levels.Count > 0;
             Ui.Select(_model, J.Str(agent, "defaults", "model"));
-            var thought = J.Str(agent, "defaults", "thoughtLevel");
-            if (thought == null) _thought.SelectedIndex = 0; else Ui.Select(_thought, thought);
+            FillLevels(catalog, J.Str(agent, "defaults", "thoughtLevel"));
             var info = J.Obj(agent, "agentInfo");
             _info.Text = "Transport " + J.Str(agent, "transport") +
                 (info != null ? " · " + J.Str(info, "name") + " " + J.Str(info, "version") : "") +

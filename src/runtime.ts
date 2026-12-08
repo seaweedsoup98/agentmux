@@ -677,6 +677,8 @@ class NativeUpdateFlusher {
   private readonly denials: string[] = [];
   private readonly toolsStarted = new Set<string>();
   private readonly toolsDone = new Set<string>();
+  /** Titles seen per tool call: a tool_call_update often carries only the id and status. */
+  private readonly toolTitles = new Map<string, string>();
   private timer?: ReturnType<typeof setTimeout>;
   private chain: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -689,7 +691,9 @@ class NativeUpdateFlusher {
       case 'thought': this.activity = { label: 'thinking' }; break;
       case 'tool': {
         this.toolActivity = true;
-        const label = redactDiagnostic(update.title ?? update.toolKind ?? 'tool', 120);
+        const known = this.toolTitles.get(update.id);
+        const label = redactDiagnostic(update.title ?? known ?? update.toolKind ?? 'tool', 120);
+        if ((update.title || !known) && (known || this.toolTitles.size < 256)) this.toolTitles.set(update.id, label);
         const done = update.status === 'completed' || update.status === 'failed';
         this.activity = { label, state: update.status ?? (done ? 'completed' : 'in_progress') };
         if (!done && !this.toolsStarted.has(update.id)) {
@@ -702,11 +706,19 @@ class NativeUpdateFlusher {
         }
         break;
       }
-      case 'plan':
+      case 'plan': {
         this.plan = update.entries;
+        // The plan step in progress says what the agent is doing between tool calls.
+        const step = update.entries.find((e) => e.status === 'in_progress');
+        const busyTool = this.activity?.state === 'in_progress' || this.activity?.state === 'pending';
+        if (step && !busyTool) {
+          const done = update.entries.filter((e) => e.status === 'completed').length;
+          this.activity = { label: redactDiagnostic(step.content, 120), state: 'plan ' + done + '/' + update.entries.length };
+        }
         this.events.push({ type: 'provider.progress', detail: { provider: this.agent.provider, label: 'plan', entries: update.entries.length,
           completed: update.entries.filter((e) => e.status === 'completed').length } });
         break;
+      }
       case 'usage': this.usage = { used: update.used, size: update.size, ...(update.cost ? { cost: update.cost } : {}) }; break;
       default: return;
     }

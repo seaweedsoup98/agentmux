@@ -76,9 +76,9 @@ export async function runCli(argv: string[]): Promise<number> {
       for(const b of p.blocks)process.stdout.write(p.provider+' blocked ('+(b.model??'profile')+'): '+b.failure.code+' until '+b.until+'\n');
       if(options.usage){
         for(const w of p.usage?.windows??[])process.stdout.write(p.provider+' '+w.pool+'/'+w.window+': '+(w.usedPercent===undefined?'unknown':w.usedPercent+'% used')+(w.resetsAt?' resets '+w.resetsAt:'')+'; observed '+(w.observedAt??p.usage?.observedAt)+'\n');
-        if(p.usage?.report)process.stdout.write(p.usage.report+'\n');
+        if(p.usage?.report&&!p.usage.windows.length)process.stdout.write(p.provider+' quota: usage unparsed; native report follows\n'+p.usage.report+'\n');
         if(p.usageNote)process.stdout.write(p.provider+': '+p.usageNote+'\n');
-        if(!p.usage)process.stdout.write(p.provider+' quota: unknown\n');
+        if(!p.usage)process.stdout.write(p.provider+' quota: unknown'+(p.usageSetup?' ('+p.usageSetup+')':'')+'\n');
       }
     }
     return 0;

@@ -48,3 +48,33 @@ test('a full Claude model id goes through; an informal unknown name is still ask
   assert.equal(reason(() => resolveSelection(registry(), 'claude', { model: 'claude-turbo' }))?.reason, 'model_unknown');
   assert.equal(reason(() => resolveSelection(registry(), 'codex', { model: 'claude-opus-9-1' }))?.reason, 'model_unknown');
 });
+
+test('an AGY model without thought levels drops a default level and asks back a named one', () => {
+  const reg = registry();
+  reg.agents.antigravity = {
+    id: 'antigravity', kind: 'antigravity', enabled: true, transport: 'acp',
+    // The registry this replaces stored exactly this pair, which AGY rejects at launch.
+    defaults: { model: 'gemini-pro-orchestrator-neon', thoughtLevel: 'xhigh' }, registeredAt: at, updatedAt: at,
+    catalog: { models: [choice('gemini-4-neon'), choice('gemini-pro-orchestrator-neon')], thoughtLevels: ['low', 'medium', 'high', 'xhigh'].map(choice),
+      modelThoughtLevels: { 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'], 'gemini-pro-orchestrator-neon': [] },
+      modes: [], current: {}, configIds: { model: 'model', thoughtLevel: 'thought_level' }, observedAt: at },
+  } as AgentRegistry['agents'][string];
+  const picked = resolveSelection(reg, 'antigravity', {});
+  assert.deepEqual([picked.model, picked.thoughtLevel], ['gemini-pro-orchestrator-neon', undefined]);
+  const asked = reason(() => resolveSelection(reg, 'antigravity', { effort: 'high' }));
+  assert.equal(asked?.reason, 'thought_level_unknown');
+  assert.deepEqual(asked?.thoughtLevels, []);
+  assert.match(asked?.message ?? '', /has no thought-level setting/);
+  assert.equal(resolveSelection(reg, 'antigravity', { model: 'gemini-4-neon', effort: 'xhigh' }).thoughtLevel, 'xhigh');
+  const other = reason(() => resolveSelection(reg, 'antigravity', { effort: 'ludicrous' }));
+  assert.match(other?.message ?? '', /has no thought-level setting/, 'any named level on a model without levels gets the same answer');
+});
+
+test('an informal level matches the model\'s own levels before the union', () => {
+  const reg = registry();
+  const codex = reg.agents.codex!;
+  codex.catalog!.thoughtLevels = ['low', 'medium', 'high', 'xhigh', 'max'].map(choice);
+  codex.catalog!.modelThoughtLevels = { 'gpt-big': ['low', 'medium', 'high', 'xhigh'], 'gpt-mini': ['low', 'max'] };
+  assert.equal(resolveSelection(reg, 'codex', { model: 'gpt-big', effort: 'extra' }).thoughtLevel, 'xhigh');
+  assert.equal(resolveSelection(reg, 'codex', { model: 'gpt-mini', effort: 'max' }).thoughtLevel, 'max');
+});

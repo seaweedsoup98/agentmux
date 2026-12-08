@@ -93,11 +93,13 @@ export class AcpSessionPool implements TurnTransport {
       checkProtocol(init);
       const created = await conn.request('session/new', { cwd: launch.cwd, mcpServers: [] }, timeoutMs);
       if (!created || typeof created.sessionId !== 'string') throw new AcpError('session/new returned no session ID');
+      const catalog = parseCatalog(created);
+      await probeModelLevels(conn, created.sessionId, catalog, Math.min(timeoutMs / 2, 20_000));
       if (init?.agentCapabilities?.sessionCapabilities?.close) {
         await conn.request('session/close', { sessionId: created.sessionId }, 10_000).catch(() => undefined);
       }
       return {
-        catalog: parseCatalog(created),
+        catalog,
         agentInfo: init?.agentInfo ? { name: init.agentInfo.name, version: init.agentInfo.version } : undefined,
         authMethods: Array.isArray(init?.authMethods) ? init.authMethods.map((m: any) => String(m?.id)) : [],
       };
@@ -296,6 +298,9 @@ export class AcpSessionPool implements TurnTransport {
     // The agent is the authority on accepted values (it may accept models it does not list),
     // so values are not pre-validated; a refusal names what the catalog offers.
     const offered = (list: { value: string }[]) => list.length ? ' (available: ' + list.map((c) => c.value).join(', ') + ')' : '';
+    // Whether the agent offered a thought level before the model switch: if it is gone after
+    // the switch, the chosen model has none (AGY's Orchestrator models).
+    const offeredLevels = Boolean(catalog().configIds.thoughtLevel);
     if (request.model && catalog().current.model !== request.model) {
       try {
         if (catalog().configIds.model) await set(catalog().configIds.model!, request.model);
@@ -309,7 +314,8 @@ export class AcpSessionPool implements TurnTransport {
     }
     if (request.thoughtLevel && catalog().current.thoughtLevel !== request.thoughtLevel) {
       if (!catalog().configIds.thoughtLevel) {
-        warnings.push('Agent exposes no thought level option; ' + request.thoughtLevel + ' was not applied');
+        const model = catalog().current.model;
+        warnings.push((offeredLevels && model ? model + ' has no thought level setting' : 'Agent exposes no thought level option') + '; ' + request.thoughtLevel + ' was not applied');
       } else {
         try {
           await set(catalog().configIds.thoughtLevel!, request.thoughtLevel);
@@ -434,4 +440,53 @@ function stderrSuffix(conn: AcpConnection): string {
 
 function failure(error: unknown, kind: NonNullable<AcpTurnResult['errorKind']>, stderr: string, warnings: string[]): AcpTurnResult {
   return { error: message(error), errorKind: kind, stderr, configWarnings: warnings };
+}
+
+/** Most models a probe switches through to learn per-model thought levels. */
+const MAX_LEVEL_PROBES = 32;
+/** Longest wait for one model switch; a slower answer is treated as a hung agent. */
+const LEVEL_PROBE_REQUEST_MS = 5_000;
+
+/** Switch the probe session through every model (no prompt is sent) and record which thought
+ * levels each one offers. Agents such as AGY drop the thought_level option entirely for a model
+ * that has none, so the union in catalog.thoughtLevels is not enough to validate a combination.
+ * A model whose switch fails is left out, so callers fall back to the union for it. The whole pass
+ * is bounded by budgetMs and stops at the first timeout, so it never turns a probe into a failure. */
+async function probeModelLevels(conn: AcpConnection, sessionId: string, catalog: AgentCatalog, budgetMs: number): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  const configId = catalog.configIds.model;
+  if (!configId || !catalog.models.length) return;
+  const original = catalog.current.model;
+  const levels: Record<string, string[]> = {};
+  const union = new Map(catalog.thoughtLevels.map((l) => [l.value, l]));
+  let thoughtId = catalog.configIds.thoughtLevel;
+  let switched = false;
+  const remaining = () => Math.min(LEVEL_PROBE_REQUEST_MS, deadline - Date.now());
+  for (const model of catalog.models.slice(0, MAX_LEVEL_PROBES)) {
+    if (model.value === original) {
+      levels[model.value] = catalog.configIds.thoughtLevel ? catalog.thoughtLevels.map((l) => l.value) : [];
+      continue;
+    }
+    if (remaining() <= 0) break;
+    // Set before the request: a switch that timed out on our side may still have happened.
+    switched = true;
+    try {
+      const res = await conn.request('session/set_config_option', { sessionId, configId, value: model.value }, remaining());
+      const seen = parseCatalog(res);
+      // A reply without the config, or for another model (an agent may refuse a gated model quietly), says nothing about this one.
+      if (!seen.configIds.model || (seen.current.model && seen.current.model !== model.value)) continue;
+      levels[model.value] = seen.configIds.thoughtLevel ? seen.thoughtLevels.map((l) => l.value) : [];
+      for (const l of seen.thoughtLevels) if (!union.has(l.value)) union.set(l.value, l);
+      thoughtId ??= seen.configIds.thoughtLevel;
+    } catch (error) {
+      if (!conn.alive || /timed out/i.test(message(error))) break;
+    }
+  }
+  if (switched && original && conn.alive) {
+    await conn.request('session/set_config_option', { sessionId, configId, value: original }, LEVEL_PROBE_REQUEST_MS).catch(() => undefined);
+  }
+  if (!Object.keys(levels).length) return;
+  catalog.modelThoughtLevels = levels;
+  catalog.thoughtLevels = [...union.values()];
+  if (thoughtId) catalog.configIds.thoughtLevel = thoughtId;
 }

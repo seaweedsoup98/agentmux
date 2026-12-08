@@ -9,9 +9,12 @@
 //   FAKE_ACP_LOG           file receiving one JSON line per message read from stdin
 //   FAKE_ACP_IGNORE_CANCEL 1 = session/cancel is ignored (the prompt never ends)
 //   FAKE_ACP_FAIL_CONFIG   comma-separated config IDs (or "set_mode"/"set_model") that fail
+//   FAKE_ACP_HANG_CONFIG   comma-separated config IDs whose set_config_option is never answered
 //   FAKE_ACP_STARTUP       "crash" = exit before answering initialize; "noise" = print non-JSON to stdout
 //   FAKE_ACP_CRASH_ON      comma-separated request methods that make the agent exit with code 4
 //   FAKE_ACP_STDERR        text written to stderr at startup
+//   FAKE_ACP_LEVELLESS     comma-separated model IDs without a thought level: while one is selected the
+//                          thought_level option is left out of config options and cannot be set (as AGY does)
 // The same options may be passed as argv flags, for example `--catalog=codex`.
 //
 // Prompt keywords (anywhere in the prompt text):
@@ -46,8 +49,10 @@ const stateDir = opt('state', '');
 const logFile = opt('log', '');
 const ignoreCancel = opt('ignore_cancel', '') === '1';
 const failConfig = new Set(opt('fail_config', '').split(',').filter(Boolean));
+const hangConfig = new Set(opt('hang_config', '').split(',').filter(Boolean));
 const startup = opt('startup', '');
 const crashOn = new Set(opt('crash_on', '').split(',').filter(Boolean));
+const levelless = new Set(opt('levelless', '').split(',').filter(Boolean));
 
 if (opt('stderr', '')) process.stderr.write(opt('stderr', '') + '\n');
 if (startup === 'noise') process.stdout.write('fake-acp-agent starting (not JSON)\n');
@@ -88,8 +93,16 @@ function lookup(id) {
     return session;
   } catch { return undefined; }
 }
+/** The options the agent reports now: a model without thought levels hides that option. */
+function visibleOptions(session) {
+  const options = session.config.configOptions;
+  if (!options) return options;
+  const model = options.find((o) => (o.category ?? o.id) === 'model')?.currentValue;
+  return levelless.has(model) ? options.filter((o) => (o.category ?? o.id) !== 'thought_level') : options;
+}
 function publicConfig(session) {
-  const { configOptions, models, modes } = session.config;
+  const { models, modes } = session.config;
+  const configOptions = visibleOptions(session);
   return {
     ...(configOptions ? { configOptions } : {}),
     ...(models ? { models } : {}),
@@ -147,12 +160,16 @@ const handlers = {
     const session = lookup(params?.sessionId);
     if (!session) throw rpcError(-32002, 'Unknown session');
     if (failConfig.has(params.configId)) throw rpcError(-32603, 'Refusing to change ' + params.configId);
+    if (hangConfig.has(params.configId)) return new Promise(() => {});
     const option = session.config.configOptions?.find((o) => o.id === params.configId);
     if (!option) throw rpcError(-32602, 'Unknown config option ' + params.configId);
+    if (!visibleOptions(session).includes(option)) {
+      throw rpcError(-32602, 'Thinking level "' + params.value + '" is not offered for model "' + currentOf(session, 'model') + '"');
+    }
     if (!option.options.some((o) => o.value === params.value)) throw rpcError(-32602, 'Invalid value ' + params.value + ' for ' + params.configId);
     option.currentValue = params.value;
     persist(session);
-    return { configOptions: session.config.configOptions };
+    return { configOptions: visibleOptions(session) };
   },
 
   async 'session/set_mode'(params) {

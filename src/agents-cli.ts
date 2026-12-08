@@ -1,4 +1,4 @@
-import { resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
+import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
   AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
 } from './agent-catalog.js';
@@ -54,6 +54,7 @@ export function catalogView(catalog: AgentCatalog | undefined) {
   return {
     models: catalog.models.map(choiceView),
     thoughtLevels: catalog.thoughtLevels.map(choiceView),
+    ...(catalog.modelThoughtLevels ? { modelThoughtLevels: catalog.modelThoughtLevels } : {}),
     modes: catalog.modes.map(choiceView),
     current: { ...catalog.current },
     observedAt: catalog.observedAt,
@@ -102,17 +103,19 @@ export function registeredAgents(registry: AgentRegistry | undefined): Registere
 
 type Selection = { model?: CatalogChoice; thoughtLevel?: CatalogChoice };
 
-function needsInput(kind: ProviderName, reason: string, message: string, catalog: AgentCatalog | undefined, input?: string, candidates?: CatalogChoice[]): CliError {
+function needsInput(kind: ProviderName, reason: string, message: string, catalog: AgentCatalog | undefined, input?: string, candidates?: CatalogChoice[], levels?: CatalogChoice[]): CliError {
   return new CliError(reason, message, EXIT_NEEDS_INPUT, {
     status: 'needs_input', reason, agent: kind, ...(input !== undefined ? { input } : {}),
     candidates: (candidates ?? catalog?.models ?? []).map(choiceView),
-    thoughtLevels: (catalog?.thoughtLevels ?? []).map(choiceView),
+    thoughtLevels: (levels ?? catalog?.thoughtLevels ?? []).map(choiceView),
     ...(catalog?.current ? { current: catalog.current } : {}),
   });
 }
 
-/** Resolve informal names against a catalog. Never guesses: unknown or ambiguous input is returned as needs_input. */
-export function resolveSelection(kind: ProviderName, catalog: AgentCatalog, modelInput: string | undefined, thoughtInput: string | undefined): Selection {
+/** Resolve informal names against a catalog. Never guesses: unknown or ambiguous input is returned as needs_input.
+ * A level is checked against the levels of the model it will run with (the named model, else
+ * baseModel), so a combination the agent would reject cannot be stored. */
+export function resolveSelection(kind: ProviderName, catalog: AgentCatalog, modelInput: string | undefined, thoughtInput: string | undefined, baseModel?: string): Selection {
   const selection: Selection = {};
   if (modelInput !== undefined) {
     const resolved = resolveModelName(modelInput, catalog);
@@ -121,7 +124,18 @@ export function resolveSelection(kind: ProviderName, catalog: AgentCatalog, mode
     selection.model = resolved.model;
     if (resolved.thoughtLevel) selection.thoughtLevel = resolved.thoughtLevel;
   }
-  if (thoughtInput !== undefined) {
+  const target = selection.model?.value ?? baseModel;
+  if (thoughtInput !== undefined && knowsModelLevels(catalog, target)) {
+    // Match against the model's own levels, so "extra" finds its xhigh even when the union also has max.
+    const own = levelsForModel(catalog, target);
+    const level = resolveThoughtLevel(thoughtInput, { thoughtLevels: own });
+    if (!level) {
+      throw needsInput(kind, 'thought_unknown', own.length
+        ? 'Thought level "' + thoughtInput + '" is not offered by ' + target + ' (' + own.map((l) => l.value).join(', ') + ')'
+        : target + ' has no thought level setting; set the model without --thought, or pass --clear-thought', catalog, thoughtInput, own, own);
+    }
+    selection.thoughtLevel = level;
+  } else if (thoughtInput !== undefined) {
     const level = resolveThoughtLevel(thoughtInput, catalog);
     if (!level) {
       throw needsInput(kind, 'thought_unknown', catalog.thoughtLevels.length
@@ -130,7 +144,22 @@ export function resolveSelection(kind: ProviderName, catalog: AgentCatalog, mode
     }
     selection.thoughtLevel = level;
   }
+  const model = selection.model?.value ?? baseModel;
+  if (selection.thoughtLevel && knowsModelLevels(catalog, model)) {
+    const own = levelsForModel(catalog, model);
+    if (!own.some((l) => l.value === selection.thoughtLevel!.value)) {
+      throw needsInput(kind, 'thought_unknown', own.length
+        ? 'Thought level "' + selection.thoughtLevel.value + '" is not offered by ' + model + ' (' + own.map((l) => l.value).join(', ') + ')'
+        : model + ' has no thought level setting; set the model without --thought, or pass --clear-thought',
+        catalog, thoughtInput ?? modelInput, own, own);
+    }
+  }
   return selection;
+}
+
+/** A stored level that the model does not offer, which a model change must drop. */
+function staleLevel(catalog: AgentCatalog | undefined, model: string | undefined, level: string | undefined): boolean {
+  return Boolean(catalog && level && knowsModelLevels(catalog, model) && !levelsForModel(catalog, model).some((l) => l.value === level));
 }
 
 async function probe(kind: ProviderName, transport: RegisteredAgent['transport'], agent?: RegisteredAgent): Promise<AgentCatalogProbe> {
@@ -206,7 +235,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       throw needsInput(kind, 'model_unset', 'A default model is required to register ' + KIND_LABELS[kind] + '. Pass --model <name>.', result.catalog);
     }
     const selection = resolveSelection(kind, result.catalog, modelInput, thoughtInput);
-    const fallbackLevel = result.catalog.thoughtLevels.find((l) => l.value === result.catalog.current.thoughtLevel);
+    const fallbackLevel = levelsForModel(result.catalog, selection.model!.value).find((l) => l.value === result.catalog.current.thoughtLevel);
     const thoughtLevel = selection.thoughtLevel ?? fallbackLevel;
     const now = new Date().toISOString();
     const agent = await updateRegistry(path, (registry) => {
@@ -245,14 +274,15 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     let selection: Selection;
     try {
       if (!catalog) throw new CliError('catalog_missing', 'No cached catalog');
-      selection = resolveSelection(kind, catalog, modelInput, thoughtInput);
+      selection = resolveSelection(kind, catalog, modelInput, thoughtInput, current.defaults.model);
     } catch (error) {
       // A miss against the cached catalog triggers one live refresh before asking back.
       if (!(error instanceof CliError) || !['catalog_missing', 'model_unknown', 'thought_unknown'].includes(error.code)) throw error;
       refreshed = await probe(kind, current.transport, current);
       catalog = refreshed.catalog;
-      selection = resolveSelection(kind, catalog, modelInput, thoughtInput);
+      selection = resolveSelection(kind, catalog, modelInput, thoughtInput, current.defaults.model);
     }
+    let thoughtCleared = false;
     const agent = await updateRegistry(path, (reg) => {
       const live = requireAgent(reg, kind);
       if (refreshed) {
@@ -261,13 +291,24 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       }
       const defaults = { ...live.defaults };
       if (selection.model) defaults.model = selection.model.value;
+      if (selection.thoughtLevel && staleLevel(live.catalog, defaults.model, selection.thoughtLevel.value)) {
+        // The default model changed while this command ran: do not store a pair the agent rejects.
+        const own = levelsForModel(live.catalog!, defaults.model);
+        throw needsInput(kind, 'thought_unknown', 'Thought level "' + selection.thoughtLevel.value + '" is not offered by ' + defaults.model, live.catalog, thoughtInput, own, own);
+      }
       if (selection.thoughtLevel) defaults.thoughtLevel = selection.thoughtLevel.value;
       else if (clearThought) delete defaults.thoughtLevel;
+      else if (staleLevel(live.catalog, defaults.model, defaults.thoughtLevel)) {
+        // The new model does not offer the old level (or none at all): drop it rather than store a pair the agent rejects.
+        delete defaults.thoughtLevel;
+        thoughtCleared = true;
+      }
       live.defaults = defaults;
       live.updatedAt = new Date().toISOString();
       return live;
     });
-    return emit(out, { ok: true, action: 'defaults-updated', agent: agentView(agent), catalogRefreshed: Boolean(refreshed) }, 'Updated ' + describe(agent));
+    return emit(out, { ok: true, action: 'defaults-updated', agent: agentView(agent), catalogRefreshed: Boolean(refreshed), ...(thoughtCleared ? { thoughtLevelCleared: true } : {}) },
+      'Updated ' + describe(agent) + (thoughtCleared ? '\nThe previous thought level is not offered by ' + agent.defaults.model + ', so it was cleared.' : ''));
   }
 
   if (sub === 'enable' || sub === 'disable' || sub === 'remove') {
@@ -301,10 +342,10 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     });
     const defaultsValid = {
       model: !agent.defaults.model || result.catalog.models.some((m) => m.value === agent.defaults.model),
-      thoughtLevel: !agent.defaults.thoughtLevel || result.catalog.thoughtLevels.some((l) => l.value === agent.defaults.thoughtLevel),
+      thoughtLevel: !agent.defaults.thoughtLevel || levelsForModel(result.catalog, agent.defaults.model).some((l) => l.value === agent.defaults.thoughtLevel),
     };
     return emit(out, { ok: true, action: 'refreshed', agent: agentView(agent), source: result.source, defaultsValid },
-      'Refreshed ' + describe(agent) + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default is no longer in the catalog; run agentmux agents set-default.'));
+      'Refreshed ' + describe(agent) + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default ' + (defaultsValid.model ? 'thought level is not offered by ' + agent.defaults.model : 'model is no longer in the catalog') + '; run agentmux agents set-default.'));
   }
 
   if (sub === 'worker-mcp') {

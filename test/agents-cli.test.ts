@@ -35,12 +35,15 @@ const fakeAgy = (log: string) => [
   "if(process.argv[2]!=='acp'){console.error('unexpected argv '+process.argv.slice(2).join(' '));process.exit(2);}",
   'fs.appendFileSync(' + JSON.stringify(log) + ",'argv '+process.argv.slice(2).join(' ')+'\\n');",
   "const send=m=>process.stdout.write(JSON.stringify(Object.assign({jsonrpc:'2.0'},m))+'\\n');",
+  // gemini-3.8-pro-max has no thought level: like AGY, its config leaves the thought option out.
+  "let model='gemini-3.8-flash';",
+  "const config=()=>[{id:'model',type:'select',category:'model',currentValue:model,options:[{value:'gemini-3.8-flash',name:'Gemini 3.8 Flash'},{value:'gemini-3.8-pro',name:'Gemini 3.8 Pro'},{value:'gemini-3.8-pro-max',name:'Gemini 3.8 Pro Max'}]}]",
+  "  .concat(model==='gemini-3.8-pro-max'?[]:[{id:'thought',type:'select',category:'thought_level',currentValue:'medium',options:[{value:'low',name:'Low'},{value:'medium',name:'Medium'},{value:'high',name:'High'}]}]);",
   "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
   '  const m=JSON.parse(line);fs.appendFileSync(' + JSON.stringify(log) + ",m.method+'\\n');",
   "  if(m.method==='initialize')send({id:m.id,result:{protocolVersion:1,agentInfo:{name:'Fake AGY',version:'9.9.9'},agentCapabilities:{sessionCapabilities:{close:{}}},authMethods:[]}});",
-  "  else if(m.method==='session/new')send({id:m.id,result:{sessionId:'s1',configOptions:[",
-  "    {id:'model',type:'select',category:'model',currentValue:'gemini-3.8-flash',options:[{value:'gemini-3.8-flash',name:'Gemini 3.8 Flash'},{value:'gemini-3.8-pro',name:'Gemini 3.8 Pro'},{value:'gemini-3.8-pro-max',name:'Gemini 3.8 Pro Max'}]},",
-  "    {id:'thought',type:'select',category:'thought_level',currentValue:'medium',options:[{value:'low',name:'Low'},{value:'medium',name:'Medium'},{value:'high',name:'High'}]}]}});",
+  "  else if(m.method==='session/new')send({id:m.id,result:{sessionId:'s1',configOptions:config()}});",
+  "  else if(m.method==='session/set_config_option'&&m.params.configId==='model'){model=m.params.value;send({id:m.id,result:{configOptions:config()}});}",
   "  else if(m.method==='session/close')send({id:m.id,result:{}});",
   "  else send({id:m.id,error:{code:-32601,message:'unexpected '+m.method}});",
   '});',
@@ -57,7 +60,8 @@ const fakeCodex = (log: string) => [
   "  if(m.method==='initialize')console.log(JSON.stringify({id:m.id,result:{}}));",
   "  else if(m.method==='model/list')console.log(JSON.stringify({id:m.id,result:{data:[",
   "    {id:'a',model:'gpt-5.5-codex',displayName:'GPT-5.5 Codex',isDefault:true,defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'},{reasoningEffort:'xhigh'}]},",
-  "    {id:'b',model:'gpt-5.5-mini',displayName:'GPT-5.5 Mini',supportedReasoningEfforts:['low','medium']}]}}));",
+  "    {id:'b',model:'gpt-5.5-mini',displayName:'GPT-5.5 Mini',supportedReasoningEfforts:['low','medium']},",
+  "    {id:'c',model:'gpt-5.5-nano',displayName:'GPT-5.5 Nano',supportedReasoningEfforts:[]}]}}));",
   '});',
 ].join('\n');
 
@@ -129,8 +133,11 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(r.json.agent.catalog.models.length, 3);
       const log = await readFile(agyLog, 'utf8');
       assert.match(log, /argv acp --sandbox/);
-      assert.match(log, /initialize\nsession\/new\nsession\/close/);
-      assert.doesNotMatch(log, /session\/prompt|session\/set_config_option/);
+      // The probe switches models (no prompt) to learn each model's thought levels, then closes.
+      assert.match(log, /initialize\nsession\/new\n(session\/set_config_option\n)+session\/close/);
+      assert.doesNotMatch(log, /session\/prompt/);
+      assert.deepEqual(r.json.agent.catalog.modelThoughtLevels,
+        { 'gemini-3.8-flash': ['low', 'medium', 'high'], 'gemini-3.8-pro': ['low', 'medium', 'high'], 'gemini-3.8-pro-max': [] });
     });
 
     await t.test('codex registers from app-server model/list with reasoning efforts as thought levels', async () => {
@@ -169,6 +176,31 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(set.json.agent.defaults.model, 'gemini-3.8-pro');
       assert.equal(set.json.agent.defaults.thoughtLevel, 'low');
       assert.equal(set.json.catalogRefreshed, false);
+
+      // A model without thought levels cannot be stored with one, and switching to it clears the old level.
+      const noLevel = await cli(env, 'agents', 'set-default', 'agy', '--model', 'pro max', '--thought', 'high', '--json');
+      assert.equal(noLevel.code, 3, noLevel.stdout);
+      assert.equal(noLevel.json.reason, 'thought_unknown');
+      assert.deepEqual(noLevel.json.thoughtLevels, []);
+      assert.match(noLevel.json.error.message, /gemini-3\.8-pro-max has no thought level setting/);
+      const cleared = await cli(env, 'agents', 'set-default', 'agy', '--model', 'pro max', '--json');
+      assert.equal(cleared.code, 0, cleared.stdout);
+      assert.equal(cleared.json.thoughtLevelCleared, true);
+      assert.deepEqual(cleared.json.agent.defaults, { model: 'gemini-3.8-pro-max', modelName: 'Gemini 3.8 Pro Max', thoughtLevel: null, thoughtLevelName: null });
+      const levelOnly = await cli(env, 'agents', 'set-default', 'agy', '--thought', 'low', '--json');
+      assert.equal(levelOnly.code, 3, 'a level is checked against the stored default model');
+      assert.equal(levelOnly.json.reason, 'thought_unknown');
+      const restored = await cli(env, 'agents', 'set-default', 'agy', '--model', '3.8 pro', '--thought', 'low', '--json');
+      assert.equal(restored.code, 0, restored.stdout);
+      assert.equal(restored.json.thoughtLevelCleared, undefined);
+
+      // Codex: a model that advertises no reasoning efforts takes no level; one with a subset lists only its own.
+      const nano = await cli(env, 'agents', 'set-default', 'codex', '--model', 'nano', '--thought', 'low', '--json');
+      assert.equal(nano.code, 3, nano.stdout);
+      assert.deepEqual(nano.json.thoughtLevels, []);
+      const mini = await cli(env, 'agents', 'set-default', 'codex', '--model', 'mini', '--thought', 'high', '--json');
+      assert.equal(mini.code, 3, mini.stdout);
+      assert.deepEqual(mini.json.thoughtLevels.map((l: any) => l.value), ['low', 'medium']);
 
       const disabled = await cli(env, 'agents', 'disable', 'codex', '--json');
       assert.equal(disabled.json.agent.enabled, false);
