@@ -1,3 +1,5 @@
+import { CATALOG_VERSION, catalogCurrent, refreshAgentCatalog } from './agent-upkeep.js';
+import { checkReadiness, formatReadiness } from './readiness.js';
 import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
   AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
@@ -79,6 +81,7 @@ export function agentView(agent: RegisteredAgent) {
       thoughtLevelName: level?.name ?? agent.defaults.thoughtLevel ?? null,
     },
     agentInfo: agent.agentInfo ?? null,
+    notice: agent.notice ?? null,
     catalog: catalogView(agent.catalog),
     registeredAt: agent.registeredAt,
     updatedAt: agent.updatedAt,
@@ -175,6 +178,28 @@ async function probe(kind: ProviderName, transport: RegisteredAgent['transport']
   }
 }
 
+/** Write a registration from a probe and an already validated model/level pair. */
+export async function storeRegistration(path: string, kind: ProviderName, transport: RegisteredAgent['transport'],
+  result: AgentCatalogProbe, model: string, thoughtLevel?: string): Promise<RegisteredAgent> {
+  const now = new Date().toISOString();
+  return updateRegistry(path, (registry) => {
+    const previous = registry.agents[kind];
+    const next: RegisteredAgent = {
+      id: kind, kind, enabled: true, transport,
+      ...(previous?.transport === transport && previous.command ? { command: previous.command } : {}),
+      ...(previous?.transport === transport && previous.args ? { args: previous.args } : {}),
+      defaults: { model, ...(thoughtLevel ? { thoughtLevel } : {}) },
+      catalog: result.catalog,
+      catalogVersion: CATALOG_VERSION,
+      ...(result.agentInfo ? { agentInfo: result.agentInfo } : {}),
+      registeredAt: previous?.registeredAt ?? now,
+      updatedAt: now,
+    };
+    registry.agents[kind] = next;
+    return next;
+  });
+}
+
 function requireAgent(registry: AgentRegistry, kind: ProviderName): RegisteredAgent {
   const agent = registry.agents[kind];
   if (!agent) throw new CliError('not_registered', KIND_LABELS[kind] + ' is not registered. Use agentmux agents register ' + kind + ' --model <name>.');
@@ -235,28 +260,19 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       throw needsInput(kind, 'model_unset', 'A default model is required to register ' + KIND_LABELS[kind] + '. Pass --model <name>.', result.catalog);
     }
     const selection = resolveSelection(kind, result.catalog, modelInput, thoughtInput);
-    const fallbackLevel = levelsForModel(result.catalog, selection.model!.value).find((l) => l.value === result.catalog.current.thoughtLevel);
+    // The probe session's level belongs to its own model: use it only when that model was chosen.
+    const fallbackLevel = selection.model!.value === result.catalog.current.model
+      ? levelsForModel(result.catalog, selection.model!.value).find((l) => l.value === result.catalog.current.thoughtLevel)
+      : undefined;
     const thoughtLevel = selection.thoughtLevel ?? fallbackLevel;
-    const now = new Date().toISOString();
-    const agent = await updateRegistry(path, (registry) => {
-      const previous = registry.agents[kind];
-      const next: RegisteredAgent = {
-        id: kind, kind, enabled: true, transport,
-        ...(previous?.transport === transport && previous.command ? { command: previous.command } : {}),
-        ...(previous?.transport === transport && previous.args ? { args: previous.args } : {}),
-        defaults: { model: selection.model!.value, ...(thoughtLevel ? { thoughtLevel: thoughtLevel.value } : {}) },
-        catalog: result.catalog,
-        ...(result.agentInfo ? { agentInfo: result.agentInfo } : {}),
-        registeredAt: previous?.registeredAt ?? now,
-        updatedAt: now,
-      };
-      registry.agents[kind] = next;
-      return next;
-    });
+    const agent = await storeRegistration(path, kind, transport, result, selection.model!.value, thoughtLevel?.value);
+    // End with what is still missing for this agent (login, usage), not just "registered".
+    const readiness = (await checkReadiness({ kinds: [kind], probeUsage: !argv.includes('--no-usage') }).catch(() => []))[0];
     return emit(out, {
       ok: true, action: 'registered', agent: agentView(agent), source: result.source,
       resolved: { input: modelInput, model: choiceView(selection.model!), thoughtLevel: thoughtLevel ? choiceView(thoughtLevel) : null },
-    }, 'Registered ' + describe(agent));
+      ...(readiness ? { readiness } : {}),
+    }, 'Registered ' + describe(agent) + (readiness ? '\n' + formatReadiness([readiness]) : ''));
   }
 
   if (sub === 'set-default') {
@@ -273,7 +289,8 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     let refreshed: AgentCatalogProbe | undefined;
     let selection: Selection;
     try {
-      if (!catalog) throw new CliError('catalog_missing', 'No cached catalog');
+      // A catalog an older AgentMux wrote has no per-model levels: refresh it before validating.
+      if (!catalog || !catalogCurrent(current)) throw new CliError('catalog_missing', 'No current cached catalog');
       selection = resolveSelection(kind, catalog, modelInput, thoughtInput, current.defaults.model);
     } catch (error) {
       // A miss against the cached catalog triggers one live refresh before asking back.
@@ -287,6 +304,7 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
       const live = requireAgent(reg, kind);
       if (refreshed) {
         live.catalog = refreshed.catalog;
+        live.catalogVersion = CATALOG_VERSION;
         if (refreshed.agentInfo) live.agentInfo = refreshed.agentInfo;
       }
       const defaults = { ...live.defaults };
@@ -304,11 +322,20 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
         thoughtCleared = true;
       }
       live.defaults = defaults;
+      delete live.notice;
       live.updatedAt = new Date().toISOString();
       return live;
     });
     return emit(out, { ok: true, action: 'defaults-updated', agent: agentView(agent), catalogRefreshed: Boolean(refreshed), ...(thoughtCleared ? { thoughtLevelCleared: true } : {}) },
       'Updated ' + describe(agent) + (thoughtCleared ? '\nThe previous thought level is not offered by ' + agent.defaults.model + ', so it was cleared.' : ''));
+  }
+
+  if (sub === 'check') {
+    const kinds = args.length ? args.map(parseKind) : undefined;
+    const readiness = await checkReadiness({ ...(kinds ? { kinds } : {}), probeUsage: !argv.includes('--no-usage') });
+    const installed = readiness.filter((r) => r.installed);
+    const ready = kinds ? readiness.every((r) => r.ready) : installed.length > 0 && installed.every((r) => r.ready);
+    return emit(out, { ok: true, action: 'checked', ready, readiness }, formatReadiness(readiness));
   }
 
   if (sub === 'enable' || sub === 'disable' || sub === 'remove') {
@@ -332,20 +359,19 @@ export async function runAgentsCommand(argv: string[], out: CliOutput): Promise<
     const kind = parseKind(args[0]);
     const registry = await loadRegistry(path);
     const current = requireAgent(registry ?? { version: 1, agents: {} }, kind);
-    const result = await probe(kind, current.transport, current);
-    const agent = await updateRegistry(path, (reg) => {
-      const live = requireAgent(reg, kind);
-      live.catalog = result.catalog;
-      if (result.agentInfo) live.agentInfo = result.agentInfo;
-      live.updatedAt = new Date().toISOString();
-      return live;
-    });
+    let done;
+    try { done = await refreshAgentCatalog(path, kind); } catch (error) {
+      if (error instanceof AgentCatalogError) throw new CliError(error.code, error.message);
+      throw error;
+    }
+    if (!done) requireAgent({ version: 1, agents: {} }, kind);
+    const { agent, probe: result, repaired } = done!;
     const defaultsValid = {
       model: !agent.defaults.model || result.catalog.models.some((m) => m.value === agent.defaults.model),
       thoughtLevel: !agent.defaults.thoughtLevel || levelsForModel(result.catalog, agent.defaults.model).some((l) => l.value === agent.defaults.thoughtLevel),
     };
-    return emit(out, { ok: true, action: 'refreshed', agent: agentView(agent), source: result.source, defaultsValid },
-      'Refreshed ' + describe(agent) + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default ' + (defaultsValid.model ? 'thought level is not offered by ' + agent.defaults.model : 'model is no longer in the catalog') + '; run agentmux agents set-default.'));
+    return emit(out, { ok: true, action: 'refreshed', agent: agentView(agent), source: result.source, defaultsValid, ...(repaired ? { repaired } : {}) },
+      'Refreshed ' + describe(agent) + (repaired ? '\n' + repaired : '') + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default ' + (defaultsValid.model ? 'thought level is not offered by ' + agent.defaults.model : 'model is no longer in the catalog') + '; run agentmux agents set-default.'));
   }
 
   if (sub === 'worker-mcp') {

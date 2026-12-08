@@ -3,7 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { doctorHosts, doctorProviders } from './doctor.js';
 import { installNativePlugins } from './plugin-install.js';
-import { parseHostList, runSetup } from './setup.js';
+import { parseHostList, resolveRuntimeSpec, runSetup } from './setup.js';
+import { checkReadiness, formatReadiness } from './readiness.js';
+import { claudeStatuslineState, installClaudeStatusline, removeClaudeStatusline, statuslineText } from './claude-statusline.js';
 import { StateStore } from './state.js';
 import { existingBroker, stopIdleBroker } from './broker-client.js';
 import { JobRuntime } from './runtime.js';
@@ -81,6 +83,7 @@ export async function runCli(argv: string[]): Promise<number> {
         if(!p.usage)process.stdout.write(p.provider+' quota: unknown'+(p.usageSetup?' ('+p.usageSetup+')':'')+'\n');
       }
     }
+    process.stdout.write('\nAgents\n'+formatReadiness(await checkReadiness({providers:localProviders,probeUsage:false}))+'\n');
     return 0;
   }
 
@@ -91,16 +94,34 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
   if(command==='usage'){
-    if(argv[1]!=='capture-claude')throw new Error('Use agentmux usage capture-claude with native statusline JSON on stdin');
+    if(argv[1]==='claude-statusline'){
+      const action=argv[2]??'status';
+      if(action==='install'){
+        const r=await installClaudeStatusline(await resolveRuntimeSpec(),undefined,argv.includes('--dry-run'));
+        process.stdout.write(r.status==='installed'?'Claude Code statusline set in '+r.file+': '+r.command+(r.status==='installed'&&'backup' in r&&r.backup?'\nBackup: '+r.backup:'')+'\nIt shows model, context and plan usage, and keeps AgentMux\'s Claude quota current.\n'
+          :r.status==='already'?'The Claude Code statusline already feeds AgentMux ('+r.file+').\n'
+          :'Your Claude Code statusline runs its own command, so it was left unchanged:\n  '+r.command+'\nTo track Claude quota, also pipe its stdin JSON to "agentmux usage capture-claude --quiet" from that script.\n');
+        return r.status==='exists'?1:0;
+      }
+      if(action==='remove'){
+        const r=await removeClaudeStatusline();
+        process.stdout.write(r.removed?'Removed the AgentMux statusline from '+r.file+'.\n':'No AgentMux-only statusline in '+r.file+'; nothing changed.\n');
+        return 0;
+      }
+      const s=await claudeStatuslineState();
+      process.stdout.write(s.capturing?'The Claude Code statusline feeds AgentMux: '+s.command+'\n':s.command?'The Claude Code statusline runs its own command and does not feed AgentMux: '+s.command+'\n':'No Claude Code statusline is set. Run agentmux usage claude-statusline install.\n');
+      return 0;
+    }
+    if(argv[1]!=='capture-claude')throw new Error('Use agentmux usage capture-claude [--quiet] with native statusline JSON on stdin, or agentmux usage claude-statusline install|remove|status');
     if(process.stdin.isTTY)throw new Error('Claude statusline JSON must be piped on stdin');
     let input='';
     process.stdin.setEncoding('utf8');
     for await(const chunk of process.stdin){input+=chunk;if(input.length>256*1024)throw new Error('Statusline input exceeded limit');}
-    const snapshot=parseClaudeStatusline(JSON.parse(input));
-    if(snapshot){
-      await new StateStore(process.env.AGENTMUX_STATE_PATH).transaction(s=>rememberUsage(s,snapshot));
-      process.stdout.write(snapshot.windows.map(w=>w.window+' '+(w.usedPercent===undefined?'?':w.usedPercent+'%')).join(' | ')+'\n');
-    }
+    const parsed=JSON.parse(input);
+    const snapshot=parseClaudeStatusline(parsed);
+    if(snapshot)await new StateStore(process.env.AGENTMUX_STATE_PATH).transaction(s=>rememberUsage(s,snapshot));
+    // As a statusline command it must print the line Claude Code shows; --quiet when piped from another script.
+    if(!argv.includes('--quiet'))process.stdout.write(statuslineText(parsed)+'\n');
     return 0;
   }
 
@@ -110,7 +131,11 @@ export async function runCli(argv: string[]): Promise<number> {
       hosts: hostsRaw ? parseHostList(hostsRaw.join(',')) : undefined,
       dryRun: argv.includes('--dry-run'),
       yes: argv.includes('--yes') || argv.includes('-y'),
-      claudeChannel: argv.includes('--claude-channel'),
+      ...(argv.includes('--claude-channel') ? { claudeChannel: true } : argv.includes('--no-claude-channel') ? { claudeChannel: false } : {}),
+      ...(argv.includes('--claude-statusline') ? { claudeStatusline: true } : argv.includes('--no-claude-statusline') ? { claudeStatusline: false } : {}),
+      ...(argv.includes('--tray') ? { tray: true } : argv.includes('--no-tray') ? { tray: false } : {}),
+      ...(argv.includes('--tray-autostart') ? { trayAutostart: true } : {}),
+      ...(argv.includes('--no-agents') ? { registerAgents: false } : {}),
     });
 
     process.stdout.write(
@@ -140,8 +165,16 @@ export async function runCli(argv: string[]): Promise<number> {
       );
     }
 
+    if (result.extras.length) {
+      process.stdout.write('\nAgents and extras\n');
+      for (const e of result.extras) {
+        const mark = e.status === 'done' ? '✓' : e.status === 'planned' ? '→' : e.status === 'failed' ? '✗' : '-';
+        process.stdout.write(mark + ' ' + e.item + ': ' + e.detail + '\n');
+      }
+    }
+    process.stdout.write('\nReadiness\n' + formatReadiness(result.readiness) + '\n');
     process.stdout.write(
-      '\nRun "agentmux doctor" after provider login or configuration changes.\n',
+      '\nRun "agentmux agents check" after provider login or configuration changes.\n',
     );
     return result.ok ? 0 : 1;
   }
@@ -311,11 +344,14 @@ function printHelp(): void {
       '',
       'Usage:',
       '  agentmux                 Start the MCP stdio server',
-      '  agentmux setup           Recommended: direct MCP and personal skills for installed hosts',
+      '  agentmux setup           Recommended: MCP and skills for installed hosts, register each agent (model and level),',
+      '                           offer the Claude quota feed, channel and tray, then show readiness per agent',
+      '                           [--no-agents] [--claude-statusline|--no-claude-statusline] [--tray|--no-tray] [--tray-autostart]',
       '  agentmux doctor [--json] [--usage] Check native CLI/host/broker state and optional quota',
       '  agentmux broker stop    Stop only an idle broker',
       '  agentmux wait <job...> [--any] [--timeout-s N] [--state F]  Block until the jobs (--any: one of them) finish, then print their results (hosts run it in the background)',
-      '  agentmux usage capture-claude  Optional native statusline stdin feed',
+      '  agentmux usage capture-claude [--quiet]  Claude statusline feed (stdin JSON); prints a status line unless --quiet',
+      '  agentmux usage claude-statusline install|remove|status  Set (only if none is set) or remove the AgentMux statusline',
       '  agentmux plugins         Show native plugin installation paths',
       '  agentmux plugins install Optional native plugin installation',
       '  agentmux plugins status  Show native-plugin/direct-MCP status',
@@ -324,6 +360,7 @@ function printHelp(): void {
       '  agentmux agents register <kind> --model <name> [--thought <level>] [--transport acp|app-server|cli]',
       '  agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]',
       '  agentmux agents enable|disable|remove|refresh <kind>',
+      '  agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked',
       '  agentmux agents role-default <role> --thought <level> | --clear',
       '  agentmux agents worker-mcp claude|codex agentmux|user  MCP servers workers load (default: only AgentMux)',
       '  agentmux tray-snapshot --json [--usage]      Tray status document (agents, health, usage, sessions)',

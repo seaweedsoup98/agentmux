@@ -42,7 +42,7 @@ There is no separate AgentMux user-facing monitor or session UI.
 
 ### Registered agents
 
-Register the agents you want to use once, in the Windows tray or from the CLI. Registration asks each agent for its own model and thought-level list (no prompt, no quota) and requires a default model:
+`agentmux setup` registers every installed agent (see [Install](install.md#recommended-global-install-and-direct-mcp)). Register or change agents later in the Windows tray or from the CLI. Registration asks each agent for its own model and thought-level list (no prompt, no quota), records the levels each model offers, and requires a default model; a level the chosen model does not offer is asked back:
 
 ```bash
 agentmux agents register antigravity --model "gemini 4 neon" --thought high
@@ -59,6 +59,7 @@ agentmux agents probe <kind> [--transport t]       Read the live model catalog (
 agentmux agents register <kind> --model <name> [--thought <level>] [--transport acp|app-server|cli]
 agentmux agents set-default <kind> --model <name> [--thought <level>] [--clear-thought]
 agentmux agents enable|disable|remove|refresh <kind>
+agentmux agents check [kind...] [--no-usage]    Readiness: registered, defaults valid, login, usage tracked
 agentmux agents role-default <role> --thought <level> | --clear
 agentmux agents worker-mcp claude|codex agentmux|user
 ```
@@ -174,11 +175,12 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 
 ```text
 agentmux                 Start the MCP stdio server
-agentmux setup           Direct MCP and personal skills for installed hosts
+agentmux setup           MCP and skills for installed hosts, register each agent, show readiness
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux broker stop     Stop only an idle broker
 agentmux wait <job...> [--any] [--timeout-s N] [--state F]   Block until the jobs finish, then print their results
-agentmux usage capture-claude        Optional native statusline stdin feed
+agentmux usage capture-claude [--quiet]   Claude statusline feed (stdin JSON)
+agentmux usage claude-statusline install|remove|status   Set or remove the AgentMux statusline in Claude Code
 agentmux plugins [install|status]    Optional native plugins
 agentmux agents ...      Registered agents (see above)
 agentmux tray-snapshot --json [--usage]   Tray status document

@@ -228,6 +228,37 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(r.code, 0, r.stdout);
       assert.deepEqual(r.json.defaultsValid, { model: true, thoughtLevel: true });
       assert.equal(r.json.source, 'acp');
+      assert.equal(JSON.parse(await readFile(registry, 'utf8')).agents.antigravity.catalogVersion, 2);
+    });
+
+    await t.test('the probe session level is not given to another model at registration', async () => {
+      // The probe session runs gemini-3.8-flash at medium; registering pro must not inherit that level.
+      const r = await cli(env, 'agents', 'register', 'agy', '--model', '3.8 pro', '--json');
+      assert.equal(r.code, 0, r.stdout);
+      assert.equal(r.json.agent.defaults.thoughtLevel, null);
+      const flash = await cli(env, 'agents', 'register', 'agy', '--model', '3.8 flash', '--json');
+      assert.equal(flash.json.agent.defaults.thoughtLevel, 'medium', 'the probe model keeps its own level');
+    });
+
+    await t.test('a registry from an older AgentMux is probed again and an invalid default is repaired', async () => {
+      // As 0.4.0 left it: no catalog version, no per-model levels, and a level the model does not offer.
+      const stored = JSON.parse(await readFile(registry, 'utf8'));
+      const agy = stored.agents.antigravity;
+      delete agy.catalogVersion;
+      delete agy.catalog.modelThoughtLevels;
+      agy.defaults = { model: 'gemini-3.8-pro-max', thoughtLevel: 'high' };
+      await writeFile(registry, JSON.stringify(stored), 'utf8');
+      const snap = await cli(env, 'tray-snapshot', '--json');
+      assert.equal(snap.code, 0, snap.stderr + snap.stdout);
+      assert.ok(snap.json.notes.some((n: string) => /default thought level high was cleared because gemini-3\.8-pro-max has no thought level setting/.test(n)), snap.stdout);
+      const after = JSON.parse(await readFile(registry, 'utf8')).agents.antigravity;
+      assert.equal(after.catalogVersion, 2);
+      assert.deepEqual(after.catalog.modelThoughtLevels['gemini-3.8-pro-max'], []);
+      assert.deepEqual(after.defaults, { model: 'gemini-3.8-pro-max' });
+      assert.ok(after.notice);
+      // Setting the defaults again ends the notice.
+      const set = await cli(env, 'agents', 'set-default', 'agy', '--model', '3.8 pro', '--thought', 'low', '--json');
+      assert.equal(set.json.agent.notice, null);
     });
 
     await t.test('tray-snapshot summarizes agents, health, sessions and failures', async () => {

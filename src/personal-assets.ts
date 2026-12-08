@@ -4,16 +4,17 @@ import { randomUUID } from 'node:crypto';
 import type { ProviderName } from './types.js';
 
 /** Only AgentMux-owned filenames are refreshed; preserve previous contents. */
-export async function updatePersonalFile(path:string,contents:string,expected?:{before?:string}):Promise<void>{
+export async function updatePersonalFile(path:string,contents:string,expected?:{before?:string}):Promise<string|undefined>{
   let before:string|undefined;
   try{before=await readFile(path,'utf8');}
   catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   if(expected&&before!==expected.before)throw new Error('Configuration changed during setup: '+path);
-  if(before===contents)return;
+  if(before===contents)return undefined;
   await mkdir(dirname(path),{recursive:true});
   const suffix=randomUUID();
+  let backup:string|undefined;
   if(before!==undefined){
-    const backup=path+'.agentmux-backup-'+suffix;
+    backup=path+'.agentmux-backup-'+suffix;
     await copyFile(path,backup);
     if(process.platform!=='win32')await chmod(backup,0o600);
   }
@@ -25,6 +26,7 @@ export async function updatePersonalFile(path:string,contents:string,expected?:{
     if(current!==before)throw new Error('Configuration changed during setup; retry with hosts closed: '+path);
     await rename(temp,path);
   }finally{await rm(temp,{force:true}).catch(()=>undefined);}
+  return backup;
 }
 
 export async function installPersonalAssets(host:ProviderName,homeDir:string):Promise<void>{

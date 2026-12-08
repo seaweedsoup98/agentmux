@@ -1,4 +1,5 @@
-import { readdir } from 'node:fs/promises';
+import { mkdtemp, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
@@ -16,6 +17,10 @@ if (files.length === 0) {
 const env = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith('AGENTMUX_')),
 );
+// A test that forgets its own state path must never reach the user's ~/.agentmux.
+env.AGENTMUX_HOME = await mkdtemp(join(tmpdir(), 'agentmux-test-home-'));
+// Host config locations come from each test's home directory, never from the user's environment.
+for (const name of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) delete env[name];
 const child = spawn(
   process.execPath,
   ['--import', 'tsx', '--test', ...files],

@@ -8,6 +8,10 @@ import { configureHost,runSetup } from '../src/setup.js';
 import { installNativePlugins } from '../src/plugin-install.js';
 import { writeFakeCommand } from './helpers.js';
 
+// setup registers agents and records usage: keep that out of the user's ~/.agentmux.
+process.env.AGENTMUX_HOME = await (await import('node:fs/promises')).mkdtemp((await import('node:path')).join((await import('node:os')).tmpdir(), 'agentmux-setup-home-'));
+delete process.env.AGENTMUX_STATE_PATH;
+
 test('Codex identity forwarding is idempotent and preserves native tool approvals',()=>{
   const source='model = "custom"\r\n[mcp_servers.agentmux]\r\ncommand = "node"\r\nenv_vars = ["PATH", "EXISTING"] # keep\r\n[mcp_servers.agentmux.tools.spawn]\r\napproval_mode = "prompt"\r\n[mcp_servers.other]\r\ncommand = "other"\r\n';
   const after=addCodexForwarding(source)!;
@@ -66,7 +70,7 @@ test('direct setup supports Claude without login and installs its personal orche
   const previous=process.env.PATH,previousConfig=process.env.CLAUDE_CONFIG_DIR;
   process.env.PATH=bin+delimiter+dirname(process.execPath);process.env.CLAUDE_CONFIG_DIR=join(home,'.claude');
   try{
-    const result=await runSetup({hosts:['claude'],homeDir:home,runtime:{command:process.execPath,args:['candidate.js'],source:'local'}});
+    const result=await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, hosts:['claude'],homeDir:home,runtime:{command:process.execPath,args:['candidate.js'],source:'local'}});
     assert.equal(result.ok,true,JSON.stringify(result));
     assert.equal(result.actions[0].status,'configured');
     assert.match(await readFile(join(home,'.claude','skills','agentmux-orchestrate','SKILL.md'),'utf8'),/AGY/);

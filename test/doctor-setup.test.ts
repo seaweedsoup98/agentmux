@@ -7,6 +7,10 @@ import { doctorProviders } from '../src/doctor.js';
 import { parseHostList, runSetup } from '../src/setup.js';
 import { writeFakeCommand } from './helpers.js';
 
+// setup registers agents and records usage: keep that out of the user's ~/.agentmux.
+process.env.AGENTMUX_HOME = await (await import('node:fs/promises')).mkdtemp((await import('node:path')).join((await import('node:os')).tmpdir(), 'agentmux-setup-home-'));
+delete process.env.AGENTMUX_STATE_PATH;
+
 test('host list accepts provider aliases without requiring every provider', () => {
   assert.deepEqual(parseHostList('codex,agy'), ['codex', 'antigravity']);
   assert.deepEqual(parseHostList('codex antigravity'), ['codex', 'antigravity']);
@@ -148,7 +152,7 @@ process.exit(2);
       args: ['C:/agentmux/dist/index.js'],
       source: 'local' as const,
     };
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['codex', 'antigravity'],
       yes: true,
       runtime,
@@ -207,7 +211,7 @@ process.exit(2);
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['antigravity'],
       dryRun: true,
       yes: true,
@@ -261,7 +265,7 @@ process.exit(2);
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['codex'],
       yes: true,
       homeDir: home,
@@ -317,7 +321,7 @@ process.exit(2);
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['claude'],
       yes: true,
       homeDir: home,
@@ -367,7 +371,7 @@ process.exit(2);
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['antigravity'],
       yes: true,
       homeDir: home,
@@ -414,7 +418,7 @@ process.exit(2);
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
       hosts: ['antigravity'],
       yes: true,
       homeDir: home,

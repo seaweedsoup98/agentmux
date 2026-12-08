@@ -8,6 +8,16 @@
 - The tray's Register and Settings dialogs list only the chosen model's levels and switch the list when the model changes; a model without levels shows "(this model has no thought level)".
 - At spawn, the same per-model check applies to AGY: a named level the model lacks is asked back, and a level from a role or the default is dropped.
 - `spawn` and `spawn_many` report the `effort` the worker started with next to its `model`, so a default that applied is visible.
+- Registering a model other than the one the probe session ran no longer stores the probe session's level as its default.
+- After an upgrade, a catalog written by an older AgentMux is probed again once (no prompt), on the first spawn of that agent or when the tray refreshes, so per-model checks work without a manual `agents refresh`. A stored default level the model does not offer (such as an Orchestrator model with `xhigh`) is cleared, and the tray and `agents list` say what changed until the defaults are set again.
+
+### Setup leaves every agent ready
+- `agentmux setup` registers each installed agent as a worker: it reads the model list (no prompt), asks for a default model and then only that model's thought levels (`--yes` takes the agent's own current model and level). Older registrations get their catalog updated.
+- Setup offers the Claude quota feed, Claude channel push (with what it requires: launching Claude Code with the development-channels flag) and the Windows tray. The statusline and autostart are changed only on a yes or with `--claude-statusline` / `--tray-autostart`; `--no-agents`, `--no-tray` and `--no-claude-statusline` skip steps.
+- Setup, `agents register` and the new `agents check` end with a readiness summary per agent: registered, default model and level valid together, login, quota tracked or the exact step to track it (or why it is not available, such as API-key billing), and catalog freshness. `doctor` prints it too.
+- `agentmux usage claude-statusline install|remove|status`: sets a Claude Code statusline that shows model, context and plan usage and keeps AgentMux's Claude quota current. It is set only when no statusline exists (a backup of settings.json is kept) and removed only if it is AgentMux's own. With your own statusline, pipe its stdin to `agentmux usage capture-claude --quiet`.
+- The built-in Claude model list is labeled as possibly behind new releases; full model ids are accepted regardless.
+- The test runner points `AGENTMUX_HOME` at a temporary folder, so no test can write to `~/.agentmux`.
 
 ### Usage and status
 - An AGY quota report stored with no windows (written by an older broker) is parsed again when read, so its weekly and five-hour windows show without a new probe. A report that still cannot be parsed is shown as "usage unparsed" with the report.

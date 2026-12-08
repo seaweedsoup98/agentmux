@@ -8,7 +8,7 @@ import type { ProviderName } from './types.js';
  * - an unknown, ambiguous or unset name is asked back: nothing starts, no quota is used;
  * - a full Claude model id (claude-<family>-<version>...) goes through as given: the Claude list is static. */
 
-const CLAUDE_MODEL_ID = /^claude-[a-z]+-\d[\w.-]*$/;
+export const CLAUDE_MODEL_ID = /^claude-[a-z]+-\d[\w.-]*$/;
 
 export type NeedsInputReason = 'model_unset' | 'model_unknown' | 'model_ambiguous' | 'thought_level_unknown' | 'catalog_unavailable';
 
@@ -72,7 +72,7 @@ export function resolveSelection(
       thought = hit.thoughtLevel?.value;
     }
   } else if (entry.defaults.model) {
-    if (!catalog!.models.some((m) => m.value === entry.defaults.model)) {
+    if (!catalog!.models.some((m) => m.value === entry.defaults.model) && !(kind === 'claude' && CLAUDE_MODEL_ID.test(entry.defaults.model))) {
       ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model (and update the default in the tray).', catalog!.models, entry.defaults.model);
     }
     model = entry.defaults.model;

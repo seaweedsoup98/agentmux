@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, EXIT_OK, agentView, kindsView, registeredAgents, type CliOutput } from './agents-cli.js';
 import { KIND_LABELS } from './agent-catalog.js';
+import { ensureCurrentCatalogs } from './agent-upkeep.js';
 import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
 import { existingBroker } from './broker-client.js';
 import { hostAgentmuxTarget } from './host-targets.js';
@@ -122,6 +123,12 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
   let registry: AgentRegistry | undefined;
   try { registry = await loadRegistry(regPath); } catch (error) {
     notes.push('Agent registry unreadable: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 200));
+  }
+  if (registry) {
+    // Catalogs from an older AgentMux are probed once (no prompt), so the dialogs get per-model levels.
+    await ensureCurrentCatalogs(regPath).catch(() => []);
+    registry = await loadRegistry(regPath).catch(() => registry);
+    for (const agent of registeredAgents(registry)) if (agent.notice) notes.push(agent.notice.message);
   }
   const state = await store.load();
   const health = await providerHealth(store, options.usage === true, notes);

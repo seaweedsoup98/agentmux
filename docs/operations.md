@@ -71,7 +71,7 @@ agentmux broker stop
 
 `broker stop` refuses to stop a busy broker. If CLI installation, PATH or environment configuration changed, finish or cancel active work, close old native hosts, stop the idle broker, and reopen a host from the updated shell. No credentials or arbitrary environment variables are transferred from host to broker. Explicit absolute executable overrides: `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH`. AgentMux-launched AGY processes on Windows suppress the native background updater for that launch to avoid its separate console window; AGY launched directly follows its native update configuration. Quota observations are profile-scoped and may be stale if the native account changes within a profile.
 
-Optional Claude statusline integration: pipe the original native statusline JSON to `agentmux usage capture-claude` from your existing statusline script. It stores only supported rate-limit fields; it does not read authentication files or overwrite the statusline configuration. If no events or feed are available, Claude's usage remains unknown.
+Optional Claude statusline integration: `agentmux usage claude-statusline install` sets the AgentMux statusline in Claude Code when none is set (it shows model, context and plan usage, and keeps the Claude quota current); `remove` and `status` undo and inspect it. With a statusline of your own, pipe its stdin JSON to `agentmux usage capture-claude --quiet` from that script instead. The feed stores only supported rate-limit fields; it does not read authentication files, and an existing statusline command is never overwritten. If no events or feed are available, Claude's usage remains unknown.
 
 ## Runtime limits
 
