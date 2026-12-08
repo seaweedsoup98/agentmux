@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
-import type { McpServer } from '@modelcontextprotocol/server';
+import { CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY, type McpServer } from '@modelcontextprotocol/server';
 import { discoverExecutable } from './discovery.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -42,6 +42,8 @@ export type AncestorCommandLines = () => Promise<string[]>;
 /** MCP client names (initialize clientInfo.name) that start a turn when a background command exits. */
 const BACKGROUND_CLIENTS = /^(claude-code|antigravity-client)$/i;
 export interface CallMeta { threadId?: unknown }
+/** The reserved `io.modelcontextprotocol/*` keys a request carries under revision 2026-07-28. */
+export type RequestEnvelope = Readonly<Record<string, unknown>>;
 
 export class HostPush {
   private timer?: ReturnType<typeof setInterval>;
@@ -63,16 +65,38 @@ export class HostPush {
     private readonly ancestors: AncestorCommandLines = () => ancestorCommandLines(process.pid, 4),
   ) {}
 
-  /** Claude Code channel push: only for a client that advertises it or whose user opted in. */
+  /** Claude Code channel push: only for a client that advertises it or whose user opted in. Claude
+   * Code does not register a channel server that connects on protocol revision 2026-07-28, so a
+   * push on such a connection would be dropped. */
   get channel(): boolean {
-    if (this.env.AGENTMUX_AGENT_ID) return false;
+    if (this.env.AGENTMUX_AGENT_ID || this.revision) return false;
     const caps = this.server.server.getClientCapabilities() as { experimental?: Record<string, unknown> } | undefined;
     if (caps?.experimental?.[CHANNEL_CAPABILITY]) return true;
     if (this.env.AGENTMUX_CLAUDE_CHANNEL !== '1') return false;
     return /claude/i.test(this.client);
   }
 
-  private get client(): string { return this.server.server.getClientVersion()?.name ?? ''; }
+  /** The client as a request names it (revision 2026-07-28 sends no initialize; every request
+   * carries clientInfo in its `_meta` envelope) or as initialize named it (2025 revisions). */
+  private get client(): string { return this.requestClient ?? this.server.server.getClientVersion()?.name ?? ''; }
+  private requestClient?: string;
+  /** The protocol revision a request declared; undefined on a connection opened with initialize. */
+  private revision?: string;
+
+  /** Learn the client from a request's `_meta` envelope. One connection serves one client, so the
+   * first request that names it settles it; the name and revision are logged once for diagnosis. */
+  observe(envelope?: RequestEnvelope): void {
+    if (this.requestClient !== undefined || this.revision !== undefined) return;
+    const revision = envelope?.[PROTOCOL_VERSION_META_KEY];
+    const info = envelope?.[CLIENT_INFO_META_KEY] as { name?: unknown; version?: unknown } | undefined;
+    if (typeof revision === 'string') this.revision = revision;
+    if (typeof info?.name === 'string') this.requestClient = info.name;
+    const legacy = this.server.server.getClientVersion();
+    const name = this.client || 'unknown client';
+    const version = typeof info?.version === 'string' ? info.version : legacy?.version;
+    process.stderr.write('agentmux: MCP client ' + name + (version ? ' ' + version : '') +
+      ' on protocol ' + (this.revision ?? 'initialize') + '\n');
+  }
 
   /** How a host continues after dispatching work, given the tool call's `_meta`. */
   continuation(meta?: CallMeta): Continuation {
@@ -86,7 +110,8 @@ export class HostPush {
 
   /** Record dispatched jobs and start delivering their results; without a codex executable to
    * queue with, a Codex host falls back to waiting. */
-  async dispatched(jobIds: string[], meta?: CallMeta): Promise<Continuation> {
+  async dispatched(jobIds: string[], meta?: CallMeta, envelope?: RequestEnvelope): Promise<Continuation> {
+    this.observe(envelope);
     let how = this.continuation(meta);
     if (how === 'queue' && !(await this.codexPath())) {
       process.stderr.write('agentmux: codex executable not found; results are returned through wait\n');

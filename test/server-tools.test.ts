@@ -19,7 +19,7 @@ test('a finished job is reported as its outcome without runtime plumbing', () =>
   assert.deepEqual(running, { job: 'j_1', agent: 'a_1', provider: 'codex', status: 'running', activity: 'thinking', elapsed_s: 12 });
 });
 
-async function connect(manager: Partial<AgentManager>, clientName = 'test') {
+async function connect(manager: Partial<AgentManager>, clientName = 'test', revision: '2025-11-25' | '2026-07-28' = '2025-11-25') {
   const stdin = new PassThrough(), stdout = new PassThrough();
   const lines = createInterface({ input: stdout });
   const messages: Array<{ id?: number; result?: { tools?: Array<{ name: string }>; content?: Array<{ text: string }>; isError?: boolean } }> = [];
@@ -33,9 +33,23 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test') {
     while (!message) { await once(lines, 'line'); message = messages.find(m => m.id === id); }
     return message.result!;
   }
+  const close = async () => { await server.close(); lines.close(); };
+  if (revision === '2026-07-28') {
+    // What Claude Code 2.1.337 sends (recorded on the wire): no initialize; every request names
+    // the client in its _meta envelope, starting with server/discover.
+    const envelope = {
+      'io.modelcontextprotocol/protocolVersion': revision,
+      'io.modelcontextprotocol/clientInfo': { name: clientName, title: 'Claude Code', version: '2.1.337' },
+      'io.modelcontextprotocol/clientCapabilities': { roots: { listChanged: true }, elicitation: { form: {}, url: {} } },
+    };
+    const modern = (method: string, params: Record<string, unknown>) =>
+      request(method, { ...params, _meta: { ...envelope, ...(params._meta as object | undefined) } });
+    await modern('server/discover', {});
+    return { request: modern, close };
+  }
   await request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: clientName, version: '1' }, capabilities: {} });
   stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
-  return { request, close: async () => { await server.close(); lines.close(); } };
+  return { request, close };
 }
 
 test('the tool list stays small', async () => {
@@ -75,6 +89,30 @@ test('spawn returns at once with the way the result will reach the host', async 
   } finally {
     await client.close();
     if (codexPath === undefined) delete process.env.AGENTMUX_CODEX_PATH; else process.env.AGENTMUX_CODEX_PATH = codexPath;
+  }
+});
+
+test('a client on protocol revision 2026-07-28 is recognized from each request', async () => {
+  const waits: number[] = [];
+  const channel = process.env.AGENTMUX_CLAUDE_CHANNEL;
+  // Opted into channel push in 0.6.0: Claude Code does not register a channel server on this
+  // revision, so a push would be dropped; the background wait command must win.
+  process.env.AGENTMUX_CLAUDE_CHANNEL = '1';
+  const client = await connect({
+    async spawn() { return { agent: { id: 'a_1', provider: 'codex', model: 'gpt-x' }, job: { ...done, status: 'queued', response: undefined } } as never; },
+    async wait(_ids: string[], timeoutMs: number) { waits.push(timeoutMs); return { jobs: [done], progress: [], timedOut: false }; },
+    async inbox() { return []; },
+  }, 'claude-code', '2026-07-28');
+  try {
+    const result = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review' } });
+    assert.notEqual(result.isError, true);
+    const body = JSON.parse(result.content![0].text);
+    assert.equal(body.continuation, 'background');
+    assert.match(body.wait_command, / wait (--state "[^"]+" )?j_1$/);
+    assert.equal(waits.length, 0, 'the host is not held for 45 seconds');
+  } finally {
+    await client.close();
+    if (channel === undefined) delete process.env.AGENTMUX_CLAUDE_CHANNEL; else process.env.AGENTMUX_CLAUDE_CHANNEL = channel;
   }
 });
 
