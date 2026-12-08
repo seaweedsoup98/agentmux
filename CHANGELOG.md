@@ -22,6 +22,16 @@
 - AgentMux read a CLI worker's whole output and killed the run once it passed 4 MiB. A Claude worker that read many files hit that limit and stopped with its edits half done. Output is now handled line by line as it arrives: there is no total size limit, a single line over 16 MiB is skipped and counted, and only the last 64 KiB of error output is kept.
 - Failures are classified from the error lines kept while streaming, with the same results as before.
 
+### The Windows tray menu stays put and the dialogs are safer
+- The menu is built once and updated in place. It no longer flickers or closes an open submenu every 15 seconds, and changes that arrive while it is open apply when it closes. It refreshes every 15 seconds while a job runs, every 60 seconds otherwise, and whenever you open the menu.
+- Left click opens the menu too. An agent row no longer turns the agent on or off when clicked: use Enable or Disable in its submenu, and disabling asks first.
+- At startup the tray shows "Checking…" instead of a gray "AgentMux unavailable", and the sign-in balloon appears only when sign-in state changes, not on every start.
+- Warning rows open a window with the full text and a Copy button. Every usage pool is listed with its name, and the two refresh items are now one Refresh.
+- Only one tray window opens at a time; the menu items for the others are disabled until it closes. While a window waits on AgentMux, its controls are locked and a progress bar shows, so nothing runs twice. Errors open in a resizable window whose text you can copy.
+- Register agent lists only the agent kinds that are installed, and checks a kind only when you pick it.
+- The tray has an AgentMux icon on its windows, tray icon and executable, and Task Manager shows it as "AgentMux".
+- A damaged `agentmux-tray.json` no longer stops the tray from starting: it shows a warning and finds AgentMux on PATH. Windows are sharp on monitors with different scaling.
+
 ## 0.6.1
 
 ### Claude Code is recognized again on the newer MCP protocol
