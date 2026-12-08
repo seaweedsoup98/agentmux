@@ -7,7 +7,7 @@ import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, 
 import { NeedsInputError } from './model-policy.js';
 import { usageStatus } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
-import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation } from './host-push.js';
+import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation, type RequestEnvelope } from './host-push.js';
 
 /** How long the wait tool (and spawn for a host that cannot be woken) blocks before returning a running job.
  * Below the 60-second tool timeout of common MCP clients (Codex). */
@@ -80,10 +80,10 @@ export function buildServer(manager: AgentManager): McpServer {
   const previousClose = server.server.onclose;
   server.server.onclose = () => { push.stop(); previousClose?.(); };
 
-  type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; notify: (n: never) => Promise<void> } };
+  type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; envelope?: RequestEnvelope; notify: (n: never) => Promise<void> } };
   /** How the result of dispatched jobs reaches this host; only a host that cannot be woken blocks here. */
   async function dispatched(jobIds: string[], ctx: Ctx, started: number, each = false) {
-    const how: Continuation = await push.dispatched(jobIds, ctx.mcpReq._meta);
+    const how: Continuation = await push.dispatched(jobIds, ctx.mcpReq._meta, ctx.mcpReq.envelope);
     if (how === 'wait') {
       const settled = await settle(jobIds, INLINE_WAIT_MS - (Date.now() - started), ctx);
       const pending = settled.jobs.some(j => j.status === 'queued' || j.status === 'running');
