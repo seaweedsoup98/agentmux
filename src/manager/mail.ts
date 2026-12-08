@@ -188,7 +188,7 @@ export async function acknowledgeMessages(ctx: ManagerContext, messageIds: strin
 /** The event log (events.jsonl). Diagnostic: no MCP tool and no delivery path reads it. */
 export async function events(ctx: ManagerContext, options: EventsOptions = {}): Promise<AgentEvent[]> {
   const state = await ctx.store.load();
-  return selectEvents(ctx, state, await ctx.store.events(state), options);
+  return selectEvents(ctx, state, await ctx.store.events(), options);
 }
 
 export async function status(
