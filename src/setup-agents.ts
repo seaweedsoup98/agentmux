@@ -142,7 +142,7 @@ export async function setupTray(p: Prompter, want: boolean | undefined, autostar
   const installed = existsSync(join(trayInstallDir(), TRAY_EXE));
   let install = want ?? (installed ? false : undefined);
   if (install === undefined) {
-    install = p.interactive ? !no(await p.ask('\nInstall the AgentMux tray (status, quota and permission prompts in the notification area)? [Y/n] ', 'y')) : false;
+    install = p.interactive ? !no(await p.ask('\nInstall the AgentMux tray (status, warnings and quota in the notification area)? [Y/n]', 'y')) : false;
   }
   if (!install) return installed ? { item: 'Tray', status: 'kept', detail: 'already installed' } : { item: 'Tray', status: 'skipped', detail: 'install later with `agentmux tray install`' };
   let start = autostart;
