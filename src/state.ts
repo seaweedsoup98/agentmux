@@ -108,17 +108,22 @@ export class StateStore {
   }
 
   /** The event log, oldest first: events.jsonl, its rotated file, and events an AgentMux 0.6 process
-   * left in state.json that no write has moved yet. Pass a state loaded just before, if there is one. */
-  async events(state?: AgentmuxState): Promise<AgentEvent[]> {
-    // State first: a write that moves its events appends them to the log, which is read after.
-    // The current file before the rotated one: a rotation in between duplicates, never skips.
-    const pending = (state ?? await this.loadUnlocked()).events;
-    const bySeq = new Map<number, AgentEvent>();
-    for (const path of [this.eventLogPath, rotatedEventLog(this.eventLogPath)]) {
-      for (const event of await readEventLog(path)) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
+   * left in state.json that no write has moved yet. Read under the state lock: a transaction writes
+   * state.json and then appends its events, so an unlocked reader could see a finished job before
+   * the event that finished it. */
+  async events(): Promise<AgentEvent[]> {
+    const release = await this.acquireLock();
+    try {
+      const pending = (await this.loadUnlocked()).events;
+      const bySeq = new Map<number, AgentEvent>();
+      for (const path of [this.eventLogPath, rotatedEventLog(this.eventLogPath)]) {
+        for (const event of await readEventLog(path)) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
+      }
+      for (const event of pending) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
+      return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    } finally {
+      await release();
     }
-    for (const event of pending) if (!bySeq.has(event.seq)) bySeq.set(event.seq, event);
-    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }
 
   private async appendEvents(events: AgentEvent[]): Promise<void> {
