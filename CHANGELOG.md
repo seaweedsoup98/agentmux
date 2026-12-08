@@ -28,6 +28,16 @@
   - Host sessions that disconnected, or whose process is gone: after 7 days, or 30 days if named, unless something still refers to them.
 - `state.json` keeps format version 5 and an empty `events` list, so hosts still running 0.6.0 keep working during the upgrade.
 
+### The broker is easier to trust after an upgrade
+- The broker now starts with the first job you send, not when Claude Code, Codex or Antigravity starts AgentMux. `agentmux doctor`, the tray and provider or model checks never start one, and no longer keep an idle one running.
+- AgentMux now tells broker versions apart. An idle broker from an older version is replaced. A busy one keeps running, and the job is refused with a list of the jobs it is still finishing. A newer broker is never stopped, and a broker of the same version is used wherever it is installed.
+- When the broker cannot be used, the job is refused with the reason and the path of the new broker log (`~/.agentmux/logs/broker.log`). AgentMux no longer quietly runs the job inside the MCP server instead. Set `AGENTMUX_EXECUTION=local` if you want that.
+- A job that was saved but could not be handed to the broker is marked failed and safe to retry, instead of staying queued.
+- Jobs whose broker has died (after a crash or a restart) now show as `unknown` in `list`, `status`, `wait` and `agentmux wait`, instead of running forever. Jobs of a broker that is still running are left alone.
+- The broker and its workers no longer inherit the variables that belong only to the host session that started the broker, such as `CLAUDECODE`. API keys, proxy and certificate settings still reach your workers, and the docs now say so.
+- `agentmux broker stop` prints the stopped broker's PID and version and closes its idle worker processes. When the broker is busy, it lists each job with its worker and host and tells you how to stop them.
+- Host sessions now record the AgentMux version and MCP client that hold them.
+
 ### Long worker runs no longer stop at 4 MiB of output
 - AgentMux read a CLI worker's whole output and killed the run once it passed 4 MiB. A Claude worker that read many files hit that limit and stopped with its edits half done. Output is now handled line by line as it arrives: there is no total size limit, a single line over 16 MiB is skipped and counted, and only the last 64 KiB of error output is kept.
 - Failures are classified from the error lines kept while streaming, with the same results as before.
