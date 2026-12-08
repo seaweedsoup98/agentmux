@@ -74,4 +74,6 @@ export interface TurnTransport {
   closeAgent(agentId: string): Promise<void>;
   closeAll(): Promise<void>;
   activeCount(): number;
+  /** Agent processes kept open, busy or idle. */
+  openCount?(): number;
 }

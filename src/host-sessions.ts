@@ -1,4 +1,12 @@
+import { agentmuxVersion } from './broker-protocol.js';
 import type { AgentmuxState,HostSession,ProviderName } from './types.js';
+
+type Client={name:string;version?:string};
+/** Which AgentMux and MCP client hold this mailbox now, so a host not restarted after an upgrade can be told. */
+function stamp(host:HostSession,client?:Client):void{
+  host.agentmuxVersion=agentmuxVersion();
+  if(client){host.client=client.name;host.clientVersion=client.version;}
+}
 
 function nameKey(name:string):string{return name.normalize('NFC').trim().toLowerCase();}
 export function findHost(state:AgentmuxState,address:string):HostSession|undefined{
@@ -19,21 +27,23 @@ export type PublicHostSession=ReturnType<typeof publicHost>;
 /** One mailbox per MCP connection; explicit ID required to reclaim an old one.
  * The PID check is advisory (local same-user coordination, not authentication).
  */
-export function ensureHost(state:AgentmuxState,id:string,connectionId:string):HostSession{
+export function ensureHost(state:AgentmuxState,id:string,connectionId:string,client?:Client):HostSession{
   const hosts=state.hostSessions??={};
   const existing=hosts[id];
   if(existing){
     if(existing.connectionId!==connectionId||existing.disconnectedAt)throw new Error('This MCP connection no longer owns the external mailbox');
+    if(client&&existing.client!==client.name)stamp(existing,client);
     return existing;
   }
   const now=new Date().toISOString();
   const created:HostSession={id,connectionId,ownerPid:process.pid,createdAt:now,updatedAt:now};
+  stamp(created,client);
   hosts[id]=created;
   return created;
 }
 
 export function registerHost(state:AgentmuxState,currentId:string,connectionId:string,options:{
-  name:string;provider:ProviderName;sessionId?:string;
+  name:string;provider:ProviderName;sessionId?:string;client?:Client;
 }):HostSession{
   const name=options.name.normalize('NFC').trim();
   if(!name||name.length>80||/[\x00-\x1f\x7f]/.test(name)||/^(?:a|h|j|msg|d|t)_/i.test(name)||name.toLowerCase()==='parent')
@@ -55,8 +65,9 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
     requested.connectionId=connectionId;
     requested.ownerPid=process.pid;
     requested.disconnectedAt=undefined;
+    stamp(requested,options.client);
   }
-  const host=requested??ensureHost(state,currentId,connectionId);
+  const host=requested??ensureHost(state,currentId,connectionId,options.client);
   if(host.connectionId!==connectionId||host.disconnectedAt)throw new Error('Mailbox is owned by another or disconnected MCP connection');
   if(host.name&&nameKey(host.name)!==nameKey(name))throw new Error('This MCP connection already has a different name; use a separate native host');
   if(host.provider&&host.provider!==options.provider)throw new Error('This MCP connection already has a different provider');

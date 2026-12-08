@@ -136,6 +136,8 @@ export interface AgentJob {
   ownerPid?: number;
   ownerInstanceId?: string;
   ownerMode?: ExecutionOwner['mode'];
+  /** When the owning process started, so a reused pid is not mistaken for the owner. */
+  ownerStartedAt?: string;
   /** Persisted before dispatch; removed on confirmed terminal completion. */
   request?: { prompt: string; firstRun: boolean };
   messageId?: string;
@@ -168,6 +170,11 @@ export interface HostSession {
   provider?:ProviderName;
   connectionId:string;
   ownerPid:number;
+  /** AgentMux version of the MCP process that holds this mailbox; a host not restarted after an upgrade shows an older one. */
+  agentmuxVersion?:string;
+  /** MCP client name (and version) of that process, once a request names it. */
+  client?:string;
+  clientVersion?:string;
   createdAt:string;
   updatedAt:string;
   disconnectedAt?:string;
@@ -239,6 +246,10 @@ export interface ExecutionOwner {
   instanceId: string;
   persistent: boolean;
   mode: 'local' | 'broker';
+  /** Process start time (ISO). Brokers before AgentMux 0.7 do not report it. */
+  startedAt?: string;
+  /** A broker's parent: the pid of the host process that started it (its host session's ownerPid). */
+  startedBy?: number;
 }
 
 export interface ExecutionRequest {
@@ -250,13 +261,19 @@ export interface ExecutionRequest {
 
 export interface ExecutionStatus {
   mode: 'local' | 'broker';
-  owner: ExecutionOwner;
+  /** Absent when no broker is running: it starts with the first dispatched job. */
+  owner?: ExecutionOwner;
   activeJobs: number;
+  /** Worker processes a broker keeps open for their next turn, busy or idle. */
+  openWorkers?: number;
   endpoint?: string;
 }
 
 export interface ExecutionController {
-  readonly owner: ExecutionOwner;
+  /** Who executes jobs. A broker that starts on demand has none until prepare(). */
+  readonly owner?: ExecutionOwner;
+  /** Connect to (or start) the execution owner. Called before a job is recorded, so a failure records nothing. */
+  prepare?(): Promise<ExecutionOwner>;
   submit(request: ExecutionRequest): Promise<void>;
   cancel(jobId: string): Promise<void>;
   status(): Promise<ExecutionStatus>;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { LocalExecutionController } from './execution.js';
 import { inspectProviderModels } from './models.js';
 import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
-import { reconcileExecutionState } from './reconciliation.js';
+import { reconcileExecutionState, reconcileStaleWork } from './reconciliation.js';
 import type { JobProgress } from './progress.js';
 import type { PublicHostSession } from './host-sessions.js';
 import { StateStore } from './state.js';
@@ -14,6 +14,7 @@ import type {
   AgentSession,
   AgentTeam,
   ExecutionController,
+  ExecutionOwner,
   ProviderName,
 } from './types.js';
 import type { ManagerContext } from './manager/context.js';
@@ -43,6 +44,7 @@ export class AgentManager {
   private readonly connectionId='h_'+randomUUID().replaceAll('-','');
   private hostSessionId=this.connectionId;
   private registering=false;
+  private client?:{name:string;version?:string};
   private readonly ctx: ManagerContext;
   private constructor(
     private readonly store: StateStore,
@@ -62,6 +64,7 @@ export class AgentManager {
       set hostSessionId(value: string) { manager.hostSessionId = value; },
       get registering() { return manager.registering; },
       set registering(value: boolean) { manager.registering = value; },
+      get client() { return manager.client; },
       attachMcp: () => this.attachMcp(),
     };
   }
@@ -72,7 +75,7 @@ export class AgentManager {
     execution?: ExecutionController,
   ): Promise<AgentManager> {
     const controller = execution ?? new LocalExecutionController(store);
-    await reconcileExecutionState(store,controller.owner,callerAgentId);
+    await reconcileExecutionState(store,inProcessOwner(controller),callerAgentId);
 
     return new AgentManager(store, controller, callerAgentId);
   }
@@ -82,11 +85,32 @@ export class AgentManager {
    */
   attachMcp():void {this.mcpConnection=true;}
 
+  /** The MCP client of this connection, once a request names it: kept in the host session record. */
+  noteClient(name:string,version?:string):void{
+    if(this.client?.name===name&&this.client.version===version)return;
+    this.client={name,...(version?{version}:{})};
+    if(!this.mcpConnection||this.callerAgentId)return;
+    void (async()=>{
+      const host=(await this.store.load()).hostSessions?.[this.hostSessionId];
+      if(!host||host.connectionId!==this.connectionId||(host.client===name&&host.clientVersion===version))return;
+      await this.store.transaction(state=>{
+        const current=state.hostSessions?.[this.hostSessionId];
+        if(current?.connectionId===this.connectionId){current.client=name;current.clientVersion=version;}
+      });
+    })().catch(()=>undefined);
+  }
+
+  /** Readers end work whose owner is gone, so a job never shows as running after its broker died. */
+  private async reconcile():Promise<void>{
+    await reconcileStaleWork(this.store,inProcessOwner(this.execution)).catch(()=>undefined);
+  }
+
   registerSession(options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{
     return hosts.registerSession(this.ctx,options);
   }
 
-  listSessions(){
+  async listSessions(){
+    await this.reconcile();
     return hosts.listSessions(this.ctx);
   }
 
@@ -182,21 +206,24 @@ export class AgentManager {
     return mail.events(this.ctx, options);
   }
 
-  status(
+  async status(
     agentId: string,
   ): Promise<{ agent: AgentSession; latestJob?: AgentJob; blockedJob?: AgentJob }> {
+    await this.reconcile();
     return mail.status(this.ctx, agentId);
   }
 
-  result(jobId: string): Promise<AgentJob> {
+  async result(jobId: string): Promise<AgentJob> {
+    await this.reconcile();
     return mail.result(this.ctx, jobId);
   }
 
-  wait(
+  async wait(
     jobIds: string[],
     timeoutMs?: number,
     options?: WaitOptions,
   ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
+    await this.reconcile();
     return mail.wait(this.ctx, jobIds, timeoutMs, options);
   }
 
@@ -209,11 +236,17 @@ export class AgentManager {
     return mail.runtimeStatus(this.ctx);
   }
 
-  list(): Promise<AgentSession[]> {
+  async list(): Promise<AgentSession[]> {
+    await this.reconcile();
     return mail.list(this.ctx);
   }
 
   kill(agentId: string): Promise<AgentSession> {
     return turns.kill(this.ctx, agentId);
   }
+}
+
+/** The owner that runs in this process, whose jobs a reader here never ends: only local execution. */
+function inProcessOwner(execution: ExecutionController): ExecutionOwner | undefined {
+  return execution.owner?.mode === 'local' ? execution.owner : undefined;
 }

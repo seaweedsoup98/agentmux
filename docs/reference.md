@@ -177,7 +177,7 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 agentmux                 Start the MCP stdio server
 agentmux setup           MCP and skills for installed hosts, register each agent, show readiness
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
-agentmux broker stop     Stop only an idle broker
+agentmux broker stop     Stop an idle broker of any version; list a busy one's jobs
 agentmux wait <job...> [--any] [--timeout <duration>] [--state F]   Block until the jobs finish, then print their results
 agentmux usage capture-claude [--quiet]   Claude statusline feed (stdin JSON)
 agentmux usage claude-statusline install|remove|status   Set or remove the AgentMux statusline in Claude Code
@@ -194,9 +194,9 @@ agentmux tray uninstall | start
 
 | Variable | Effect |
 | --- | --- |
-| `AGENTMUX_HOME` | Directory for state, worktrees and settings (default `~/.agentmux`) |
+| `AGENTMUX_HOME` | Directory for state, worktrees, settings and `logs/broker.log` (default `~/.agentmux`) |
 | `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json` and `agents.json` sit in its folder) |
-| `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker |
+| `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job |
 | `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
 | `AGENTMUX_CLAUDE_CHANNEL=1` | Push results to Claude Code as channel events (set by `setup --claude-channel`) |
 | `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) |

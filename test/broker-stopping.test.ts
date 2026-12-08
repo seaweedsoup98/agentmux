@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BrokerExecutionController } from '../src/broker-client.js';
-import { BROKER_PROTOCOL } from '../src/broker-protocol.js';
+import { BROKER_PROTOCOL, agentmuxVersion } from '../src/broker-protocol.js';
 
 /** A broker stub: the first run requests meet a broker that is shutting down for idleness. */
 async function stubBroker(rejections: number) {
@@ -21,7 +21,7 @@ async function stubBroker(rejections: number) {
       const end = buffer.indexOf('\n');
       if (end < 0) return;
       const request = JSON.parse(buffer.slice(0, end));
-      if (request.type === 'hello') { socket.end(JSON.stringify({ id: request.id, ok: true, owner, protocol: BROKER_PROTOCOL }) + '\n'); return; }
+      if (request.type === 'hello') { socket.end(JSON.stringify({ id: request.id, ok: true, owner, protocol: BROKER_PROTOCOL, version: agentmuxVersion() }) +'\n'); return; }
       runs.push(request.request.jobId);
       if (runs.length <= rejections) {
         socket.end(JSON.stringify({ id: request.id, ok: false, error: 'Broker is stopping; the persisted job will be reconciled on restart' }) + '\n');

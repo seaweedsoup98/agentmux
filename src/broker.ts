@@ -4,6 +4,7 @@ import { chmod, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { BROKER_PROTOCOL, agentmuxVersion, brokerEndpoint, type BrokerRequest, type BrokerResponse } from './broker-protocol.js';
+import { brokerLogPath, writeLog } from './broker-log.js';
 import { JobRuntime } from './runtime.js';
 import { StateStore } from './state.js';
 import { reconcileExecutionState } from './reconciliation.js';
@@ -23,8 +24,27 @@ const owner: ExecutionOwner = {
   instanceId: 'b_' + randomUUID().replaceAll('-', '').slice(0, 12),
   persistent: true,
   mode: 'broker',
+  startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+  startedBy: process.ppid,
 };
-await reconcileExecutionState(store,owner);
+const logPath = brokerLogPath();
+const log = (line: string) => writeLog(logPath, 'broker pid ' + process.pid + ': ' + line);
+log('starting AgentMux ' + agentmuxVersion() + ' (' + fileURLToPath(import.meta.url) + ', Node ' + process.version + ') for ' + statePath +
+  ', started by pid ' + process.ppid);
+// There is only ever one broker: with another already listening here, exit before touching the state.
+const taken = await new Promise<boolean>((resolve) => {
+  const probe = net.createConnection(endpoint);
+  probe.once('connect', () => { probe.destroy(); resolve(true); });
+  probe.once('error', () => resolve(false));
+});
+if (taken) {
+  log('another broker already listens on ' + endpoint + '; exiting');
+  process.exit(1);
+}
+// The socket file a crashed broker left behind.
+if (process.platform !== 'win32') await rm(endpoint, { force: true }).catch(() => undefined);
+const reconciled = await reconcileExecutionState(store,owner);
+if (reconciled) log('marked ' + reconciled + ' job(s) of a stopped owner as ended (unknown, failed or blocked)');
 const runtime = new JobRuntime(store, owner);
 let lastRequestAt = Date.now();
 const IDLE_MS = Math.max(
@@ -32,10 +52,6 @@ const IDLE_MS = Math.max(
   Number.parseInt(process.env.AGENTMUX_BROKER_IDLE_MS ?? '', 10) ||
     15 * 60_000,
 );
-
-if (process.platform !== 'win32') {
-  await rm(endpoint, { force: true }).catch(() => undefined);
-}
 
 const server = net.createServer((socket) => {
   socket.setEncoding('utf8');
@@ -55,21 +71,28 @@ const server = net.createServer((socket) => {
   });
 });
 
-await new Promise<void>((resolve, reject) => {
-  server.once('error', reject);
-  server.listen(endpoint, () => resolve());
-});
+try {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(endpoint, () => resolve());
+  });
+} catch (error) {
+  // Another broker already serves this state: there is only ever one.
+  log('could not listen on ' + endpoint + ': ' + (error instanceof Error ? error.message : String(error)));
+  process.exit(1);
+}
 
 if (process.platform !== 'win32') {
   await chmod(endpoint, 0o600).catch(() => undefined);
 }
 
 runtime.startScheduler();
+log('ready as ' + owner.instanceId);
 
 const idleTimer = setInterval(() => {
   if (runtime.activeCount() > 0) return;
   if (Date.now() - lastRequestAt < IDLE_MS) return;
-  void runtime.prepareIdleStop().then(ok=>{if(ok)void shutdown('idle timeout',false);}).catch(()=>undefined);
+  void runtime.prepareIdleStop().then(ok=>{if(ok)void shutdown('idle for '+Math.round(IDLE_MS/1000)+' s',false);}).catch(()=>undefined);
 }, 30_000);
 idleTimer.unref();
 
@@ -85,10 +108,10 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
     reply(socket,{id:'',ok:false,error:'Invalid broker request'});return;
   }
   const requestId=request.id;
-  // Observers (tray polls, doctor, status) must not keep an idle broker alive forever: only work
-  // and explicit refreshes count as activity. A broker with pending work never stops anyway.
-  if (request.type === 'run' || request.type === 'cancel' || request.type === 'models' ||
-    (request.type === 'providers' && request.options?.refresh)) lastRequestAt = Date.now();
+  // Observers (tray polls, doctor, status, provider and model checks) do not keep an idle broker
+  // alive: only work counts as activity. The next job starts a broker again, and a broker with
+  // pending work never stops anyway.
+  if (request.type === 'run' || request.type === 'cancel') lastRequestAt = Date.now();
 
   if (request.token !== token) {
     reply(socket, { id: request.id, ok: false, error: 'Unauthorized broker request' });
@@ -106,6 +129,7 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
         ok: true,
         owner,
         activeJobs: runtime.activeCount(),
+        openWorkers: runtime.openWorkerCount(),
       });
       return;
     }
@@ -125,21 +149,25 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
     }
     if (request.type === 'stop-idle') {
       const stopped=await runtime.prepareIdleStop();
-      reply(socket,{id:request.id,ok:true,owner,stopped});
-      if(stopped)void shutdown('user requested idle stop',false);
+      reply(socket,{id:request.id,ok:true,owner,stopped:Boolean(stopped),...(stopped?{closedWorkers:stopped.closedWorkers}:{})});
+      if(stopped)void shutdown('stop requested while idle',false);
+      else log('stop refused: pending work');
       return;
     }
     if (request.type === 'run') {
+      log('run '+request.request.jobId+' for '+request.request.agentId);
       await runtime.submit(request.request);
       reply(socket, { id: request.id, ok: true, owner });
       return;
     }
     reply(socket,{id:requestId,ok:false,error:'Unsupported broker request'});
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(request.type + ' failed: ' + message);
     reply(socket, {
       id: request.id,
       ok: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: message,
     });
   }
 }
@@ -152,6 +180,7 @@ let closing = false;
 async function shutdown(reason: string, cancelJobs = true): Promise<void> {
   if (closing) return;
   closing = true;
+  log('stopping: ' + reason);
   clearInterval(idleTimer);
   if (cancelJobs) await runtime.shutdown('Broker stopped: ' + reason);
   await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -17,6 +17,7 @@ import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js
 import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath } from './agents.js';
 import { discoverCommand } from './discovery.js';
 import { answerPermission, type PermissionAnswer } from './permissions.js';
+import { withoutHostSession } from './broker-env.js';
 import type { NormalizedUpdate, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
@@ -183,6 +184,7 @@ export class JobRuntime {
         job.ownerPid = this.owner.pid;
         job.ownerInstanceId = this.owner.instanceId;
         job.ownerMode = this.owner.mode;
+        job.ownerStartedAt = this.owner.startedAt;
         job.startedAt = new Date().toISOString();
         job.provider = agent.provider;
         job.activity={label:'checking provider',at:job.startedAt};
@@ -615,9 +617,15 @@ export class JobRuntime {
     });
   }
 
+  /** Worker processes kept open for their next turn, busy or idle. */
+  openWorkerCount():number{
+    return Object.values(this.transports).reduce((n,t)=>n+(t?.openCount?.()??0),0);
+  }
+
   /** Idle stop is deliberately not a forced cancellation. Queued requests
-   * arriving just after this check stay persisted for the next broker. */
-  async prepareIdleStop():Promise<boolean>{
+   * arriving just after this check stay persisted for the next broker. The idle worker processes
+   * kept for the next turn are closed; how many is returned. */
+  async prepareIdleStop():Promise<false|{closedWorkers:number}>{
     if(this.closing)return false;
     this.closing=true;
     try{
@@ -626,8 +634,9 @@ export class JobRuntime {
         this.closing=false;return false;
       }
       if(this.scanTimer)clearInterval(this.scanTimer);
+      const closedWorkers=this.openWorkerCount();
       await Promise.all(Object.values(this.transports).map(t=>t?.closeAll().catch(()=>undefined)));
-      return true;
+      return {closedWorkers};
     }catch(error){this.closing=false;throw error;}
   }
 
@@ -809,14 +818,9 @@ function sessionUsage(state: AgentmuxState, job: AgentJob, usage: NonNullable<Pr
 }
 
 function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  // The broker's credentials are its own; a worker's AgentMux server reads the token file.
-  delete env.AGENTMUX_BROKER_TOKEN;
-  delete env.AGENTMUX_BROKER_ENDPOINT;
-  delete env.AGENTMUX_AGENT_ID;
-  delete env.AGENTMUX_TEAM_ID;
-  delete env.AGENTMUX_PARENT_AGENT_ID;
-  delete env.AGENTMUX_ROLE;
+  // Without the variables of the host session this process came from (also with AGENTMUX_EXECUTION=local),
+  // the broker's own credentials (a worker's AgentMux server reads the token file) and any worker identity.
+  const env = withoutHostSession(process.env);
 
   env.AGENTMUX_AGENT_ID = agent.id;
   if (agent.teamId) env.AGENTMUX_TEAM_ID = agent.teamId;

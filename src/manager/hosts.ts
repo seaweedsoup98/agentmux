@@ -16,7 +16,7 @@ export async function registerSession(ctx:ManagerContext,options:{name:string;pr
   if(ctx.registering)throw new Error('A session registration is already in progress');
   ctx.registering=true;
   try{
-    const host=await ctx.store.transaction(state=>publicHost(registerHost(state,ctx.hostSessionId,ctx.connectionId,options)));
+    const host=await ctx.store.transaction(state=>publicHost(registerHost(state,ctx.hostSessionId,ctx.connectionId,{...options,client:ctx.client})));
     ctx.hostSessionId=host.id;
     return host;
   }finally{ctx.registering=false;}

@@ -94,6 +94,7 @@ export class HostPush {
     const legacy = this.server.server.getClientVersion();
     const name = this.client || 'unknown client';
     const version = typeof info?.version === 'string' ? info.version : legacy?.version;
+    if (this.client) this.manager.noteClient?.(this.client, version);
     process.stderr.write('agentmux: MCP client ' + name + (version ? ' ' + version : '') +
       ' on protocol ' + (this.revision ?? 'initialize') + '\n');
   }
