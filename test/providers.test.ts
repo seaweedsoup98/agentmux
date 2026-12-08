@@ -357,3 +357,128 @@ test('Claude workspace-write pre-approves AgentMux tools only', () => {
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
   assert.equal(args[args.indexOf('--allowedTools') + 1], 'mcp__agentmux');
 });
+
+test('streaming OutputParser matches parse() across all provider fixtures', () => {
+  const fixtures: Array<{ provider: 'codex' | 'claude' | 'antigravity'; stdout: string }> = [
+    {
+      provider: 'codex',
+      stdout: [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({ type: 'item.completed', item: { type: 'assistant_message', text: 'done' } }),
+        JSON.stringify({ type: 'turn.completed', usage: {} }),
+      ].join('\n'),
+    },
+    {
+      provider: 'codex',
+      stdout: [
+        { type: 'thread.started', thread_id: 's' },
+        { type: 'error', message: 'Reconnecting' },
+        { type: 'item.completed', item: { type: 'agent_message', text: 'ok' } },
+        { type: 'turn.completed' },
+      ].map((x) => JSON.stringify(x)).join('\n'),
+    },
+    {
+      provider: 'codex',
+      stdout: [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thread-fail' }),
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'partial' } }),
+        JSON.stringify({ type: 'turn.failed', error: { message: 'You hit your usage limit' } }),
+      ].join('\n'),
+    },
+    {
+      provider: 'claude',
+      stdout: JSON.stringify({ session_id: 'session-1', result: 'ok', is_error: false }),
+    },
+    {
+      provider: 'claude',
+      stdout: [
+        JSON.stringify({ type: 'system', subtype: 'init', session_id: 'session-2' }),
+        JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tool-1', name: 'Read', input: {} }] } }),
+        JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'session-2', result: 'done' }),
+      ].join('\n'),
+    },
+    {
+      provider: 'claude',
+      stdout: '{"type":"system","subtype":"init","session_id":"s"}',
+    },
+    {
+      provider: 'claude',
+      stdout: [
+        JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 10, output_tokens: 1 }, content: [] } }),
+        JSON.stringify({ type: 'assistant', message: { model: 'claude-big', usage: { input_tokens: 3, cache_read_input_tokens: 900, cache_creation_input_tokens: 90, output_tokens: 7 }, content: [] } }),
+        JSON.stringify({
+          type: 'result', subtype: 'success', is_error: false, session_id: 's', result: 'ok',
+          usage: { input_tokens: 13, output_tokens: 8 },
+          modelUsage: { 'claude-small': { contextWindow: 200000 }, 'claude-big': { contextWindow: 1000000 } },
+          total_cost_usd: 0.02,
+        }),
+      ].join('\n'),
+    },
+    {
+      provider: 'claude',
+      stdout: JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 's', total_cost_usd: 0.08, modelUsage: {} }),
+    },
+    {
+      provider: 'claude',
+      stdout: [
+        JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { model: 'claude-big', usage: { input_tokens: 500 }, content: [] } }),
+        JSON.stringify({ type: 'assistant', parent_tool_use_id: 'task-1', message: { model: 'claude-small', usage: { input_tokens: 40 }, content: [] } }),
+        JSON.stringify({
+          type: 'result', subtype: 'success', session_id: 's', result: 'ok',
+          modelUsage: { 'claude-big': { contextWindow: 1000000 }, 'claude-small': { contextWindow: 200000 } },
+        }),
+      ].join('\n'),
+    },
+    {
+      provider: 'antigravity',
+      stdout: JSON.stringify({ conversation_id: 'conversation-1', status: 'SUCCESS', response: 'ok' }),
+    },
+    {
+      provider: 'antigravity',
+      stdout: [
+        JSON.stringify({ event: 'init', conversation_id: 'conversation-2' }),
+        JSON.stringify({ event: 'step_update', step_update: { step_index: 3, state: 'RUNNING', step_type: 'run_command' } }),
+        JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-2', status: 'SUCCESS', response: 'done' } }),
+      ].join('\n'),
+    },
+    {
+      provider: 'antigravity',
+      stdout: '{"event":"init","conversation_id":"s"}',
+    },
+  ];
+
+  for (const fixture of fixtures) {
+    const adapter = getProvider(fixture.provider);
+    const parser = adapter.parser();
+    for (const line of fixture.stdout.split(/\r?\n/)) {
+      parser.push(line);
+    }
+    assert.deepEqual(parser.result(), adapter.parse(fixture.stdout));
+  }
+});
+
+test('OutputParser.diagnostics captures only error-shaped lines and keeps the last 32', () => {
+  const codexParser = getProvider('codex').parser();
+  codexParser.push(JSON.stringify({ type: 'thread.started', thread_id: 't1' }));
+  codexParser.push(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'HTTP 429 inside message' } }));
+  for (let i = 1; i <= 40; i += 1) {
+    codexParser.push(JSON.stringify({ type: 'error', message: `err-${i}` }));
+  }
+  const diags = codexParser.diagnostics();
+  assert.equal(diags.length, 32);
+  assert.equal(diags[0], JSON.stringify({ type: 'error', message: 'err-9' }));
+  assert.equal(diags[31], JSON.stringify({ type: 'error', message: 'err-40' }));
+
+  const claudeParser = getProvider('claude').parser();
+  claudeParser.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'normal output' }] } }));
+  claudeParser.push(JSON.stringify({
+    type: 'assistant',
+    error: 'authentication_failed',
+    message: { content: [{ type: 'text', text: 'x'.repeat(70000) }] },
+  }));
+  const claudeDiags = claudeParser.diagnostics();
+  assert.equal(claudeDiags.length, 1);
+  assert.ok(claudeDiags[0]!.length < 1024);
+  assert.equal(JSON.parse(claudeDiags[0]!).error, 'authentication_failed');
+});

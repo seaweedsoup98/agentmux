@@ -4,6 +4,16 @@ import { nativeProcessEnvironment } from './provider-env.js';
 import type { CommandSpec, ProcessResult } from './types.js';
 
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
+export const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024;
+export const MAX_STREAM_STDERR_CHARS = 64 * 1024;
+
+export interface ProcessRunOptions {
+  timeoutMs?: number;
+  stream?: boolean;
+  maxLineChars?: number;
+  maxStderrChars?: number;
+  maxOutputChars?: number;
+}
 
 export class ProcessRunner {
   private readonly active = new Map<string, ChildProcess>();
@@ -12,8 +22,16 @@ export class ProcessRunner {
     jobId: string,
     spec: CommandSpec,
     onStdoutLine?: (line: string) => void | Promise<void>,
-    timeoutMs = 30 * 60_000,
+    timeoutOrOptions: number | ProcessRunOptions = 30 * 60_000,
   ): Promise<ProcessResult> {
+    const options: ProcessRunOptions =
+      typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+    const timeoutMs = options.timeoutMs ?? 30 * 60_000;
+    const stream = Boolean(options.stream);
+    const maxLineChars = options.maxLineChars ?? MAX_STREAM_LINE_CHARS;
+    const maxStderrChars = options.maxStderrChars ?? MAX_STREAM_STDERR_CHARS;
+    const maxOutputChars = options.maxOutputChars ?? MAX_OUTPUT_CHARS;
+
     return new Promise((resolve, reject) => {
       const child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
@@ -40,7 +58,14 @@ export class ProcessRunner {
       let inputError: string | undefined;
       let settled = false;
       let lineBuffer = '';
-      let lineQueue: Promise<void> = Promise.resolve();
+      let lineParts: string[] = [];
+      let lineLength = 0;
+      let droppingLine = false;
+      let droppedLines = 0;
+      let pendingLines: string[] = [];
+      let pendingIndex = 0;
+      let draining = false;
+      let drainWaiters: Array<() => void> = [];
       let timedOut = false;
       const timer = setTimeout(() => {
         timedOut = true;
@@ -48,15 +73,114 @@ export class ProcessRunner {
       }, timeoutMs);
       timer.unref();
 
+      const drainQueue = (): void => {
+        while (pendingIndex < pendingLines.length) {
+          const next = pendingLines[pendingIndex++]!;
+          let res: void | Promise<void>;
+          try {
+            res = onStdoutLine!(next);
+          } catch {
+            res = undefined;
+          }
+          if (res && typeof (res as PromiseLike<void>).then === 'function') {
+            Promise.resolve(res).then(drainQueue, drainQueue);
+            return;
+          }
+        }
+        pendingLines = [];
+        pendingIndex = 0;
+        draining = false;
+        const waiters = drainWaiters;
+        drainWaiters = [];
+        for (const done of waiters) done();
+        if (!settled && !stdoutStream.destroyed) stdoutStream.resume();
+      };
+
       const enqueueLine = (line: string): void => {
         if (!onStdoutLine || !line.trim()) return;
-        lineQueue = lineQueue
-          .then(() => onStdoutLine(line))
-          .then(() => undefined)
-          .catch(() => undefined);
+        if (draining) {
+          pendingLines.push(line);
+          return;
+        }
+        let res: void | Promise<void>;
+        try {
+          res = onStdoutLine(line);
+        } catch {
+          res = undefined;
+        }
+        if (res && typeof (res as PromiseLike<void>).then === 'function') {
+          draining = true;
+          if (!settled && !stdoutStream.destroyed) stdoutStream.pause();
+          Promise.resolve(res).then(drainQueue, drainQueue);
+        }
+      };
+
+      const waitForLines = (): Promise<void> => {
+        if (!draining) return Promise.resolve();
+        return new Promise<void>((done) => {
+          drainWaiters.push(done);
+        });
       };
 
       const collect = (target: 'stdout' | 'stderr', text: string): void => {
+        if (stream) {
+          if (target === 'stdout') {
+            let start = 0;
+            while (start < text.length) {
+              const newline = text.indexOf('\n', start);
+              if (newline === -1) {
+                const rest = start === 0 ? text : text.slice(start);
+                if (!droppingLine) {
+                  // Allow 1 extra char tolerance in case the trailing char is '\r' before '\n'.
+                  if (lineLength + rest.length > maxLineChars + 1) {
+                    lineParts = [];
+                    lineLength = 0;
+                    droppingLine = true;
+                  } else {
+                    lineParts.push(rest);
+                    lineLength += rest.length;
+                  }
+                }
+                break;
+              }
+              const segment = text.slice(start, newline);
+              start = newline + 1;
+              if (droppingLine) {
+                droppedLines += 1;
+                droppingLine = false;
+                continue;
+              }
+              const rawLength = lineLength + segment.length;
+              const endsWithCr = segment.length > 0
+                ? segment.charCodeAt(segment.length - 1) === 13
+                : (lineParts.length > 0 && lineParts[lineParts.length - 1]!.endsWith('\r'));
+              const effectiveLength = endsWithCr ? rawLength - 1 : rawLength;
+              if (effectiveLength > maxLineChars) {
+                droppedLines += 1;
+                lineParts = [];
+                lineLength = 0;
+                continue;
+              }
+              const rawLine = lineParts.length === 0
+                ? segment
+                : (lineParts.push(segment), lineParts.join(''));
+              lineParts = [];
+              lineLength = 0;
+              enqueueLine(endsWithCr ? rawLine.slice(0, -1) : rawLine);
+            }
+          } else {
+            if (text.length >= maxStderrChars) {
+              stderr = text.slice(-maxStderrChars);
+            } else {
+              stderr += text;
+              if (stderr.length > maxStderrChars) {
+                stderr = stderr.slice(-maxStderrChars);
+              }
+            }
+          }
+          return;
+        }
+
         if (overflow) return;
         if (target === 'stdout') {
           stdout += text;
@@ -73,8 +197,10 @@ export class ProcessRunner {
         } else {
           stderr += text;
         }
-        if (stdout.length + stderr.length > MAX_OUTPUT_CHARS) {
-          overflow = 'Provider output exceeded 4 MiB';
+        if (stdout.length + stderr.length > maxOutputChars) {
+          overflow = maxOutputChars === MAX_OUTPUT_CHARS
+            ? 'Provider output exceeded 4 MiB'
+            : 'Provider output exceeded ' + maxOutputChars + ' chars';
           terminateTree(child);
         }
       };
@@ -102,12 +228,27 @@ export class ProcessRunner {
         settled = true;
         clearTimeout(timer);
         this.active.delete(jobId);
-        if (lineBuffer) {
+        if (stream) {
+          if (droppingLine) {
+            droppedLines += 1;
+            droppingLine = false;
+          } else if (lineLength > 0) {
+            const rawLine = lineParts.join('');
+            lineParts = [];
+            lineLength = 0;
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+            if (line.length > maxLineChars) {
+              droppedLines += 1;
+            } else {
+              enqueueLine(line);
+            }
+          }
+        } else if (lineBuffer) {
           enqueueLine(lineBuffer.replace(/\r$/, ''));
           lineBuffer = '';
         }
         if (overflow) stderr = (stderr + '\n' + overflow).trim();
-        void lineQueue.then(() => resolve({ exitCode, signal, stdout, stderr, timedOut, failure: overflow ?? inputError }));
+        void waitForLines().then(() => resolve({ exitCode, signal, stdout, stderr, timedOut, failure: overflow ?? inputError, droppedLines }));
       });
     });
   }

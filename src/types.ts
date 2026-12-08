@@ -343,11 +343,18 @@ export interface ProviderOutput {
   usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } };
 }
 
+export interface OutputParser {
+  push(line: string): void;
+  result(): ProviderOutput;
+  diagnostics(): string[];
+}
+
 export interface ProviderAdapter {
   readonly name: ProviderName;
   start(request: RunRequest): CommandSpec;
   resume(request: RunRequest, nativeSessionId: string): CommandSpec;
   parse(stdout: string): ProviderOutput;
+  parser(): OutputParser;
   parseProgressLine?(line: string): ProviderProgress[];
 }
 
@@ -358,4 +365,5 @@ export interface ProcessResult {
   stderr: string;
   timedOut?: boolean;
   failure?: string;
+  droppedLines?: number;
 }

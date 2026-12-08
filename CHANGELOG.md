@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Long worker runs no longer stop at 4 MiB of output
+- AgentMux read a CLI worker's whole output and killed the run once it passed 4 MiB. A Claude worker that read many files hit that limit and stopped with its edits half done. Output is now handled line by line as it arrives: there is no total size limit, a single line over 16 MiB is skipped and counted, and only the last 64 KiB of error output is kept.
+- Failures are classified from the error lines kept while streaming, with the same results as before.
+
 ## 0.6.1
 
 ### Claude Code is recognized again on the newer MCP protocol
