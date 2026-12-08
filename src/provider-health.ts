@@ -74,12 +74,13 @@ export class ProviderRegistry {
     return { health };
   }
 
-  async all(state: AgentmuxState, options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
+  /** `quota` is StateStore.usage(): the stored quota by profile. */
+  async all(state: AgentmuxState, quota: Record<string, UsageSnapshot>, options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
     return Promise.all(PROVIDERS.map(async provider => {
       const health = await this.inspect(provider, options);
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
-      const usage = normalizeUsage(state.providerUsage?.[usageKey(provider)]);
+      const usage = normalizeUsage(quota[usageKey(provider)]);
       const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
       return { ...health, profile, blocks, usage, usageFreshness, defaultModel:state.providerDefaults?.[provider],
         ...(provider === 'claude' && !usage?.windows.length ? { usageSetup: CLAUDE_USAGE_SETUP } : {}),
@@ -135,8 +136,8 @@ export function blockAsPreflight(block: ProviderBlock): ProviderFailure {
   return { ...block.failure, phase: 'preflight', safeToRetry: true, retryAt: block.until,
     message: 'Provider temporarily blocked: ' + block.failure.code + '. ' + block.failure.message };
 }
-export function rememberUsage(state: AgentmuxState, snapshot: UsageSnapshot): void {
-  const store = state.providerUsage ??= {};
+/** Merge a snapshot into the stored quota (StateStore.updateUsage). */
+export function rememberUsage(store: Record<string, UsageSnapshot>, snapshot: UsageSnapshot): void {
   const k = usageKey(snapshot.provider);
   const previous = store[k];
   const windows = new Map<string, UsageSnapshot['windows'][number]>();

@@ -210,9 +210,14 @@ export interface AgentmuxState {
   teams: Record<string, AgentTeam>;
   messages: Record<string, AgentMessage>;
   delegations: Record<string, AgentDelegation>;
+  /** Written empty: the event log is events.jsonl. AgentMux 0.6 requires the field and still appends
+   * here; the next write moves those events to the log. Inside a transaction it holds the events
+   * appendEvent staged, which StateStore appends to the log once the state is written. */
   events: AgentEvent[];
+  /** Seq of the next event, kept here so it stays monotonic across processes and versions. */
   nextEventSeq: number;
   providerBlocks?: Record<string, ProviderBlock>;
+  /** Quota as AgentMux 0.6 stored it. It now lives in usage.json; the next write moves it there. */
   providerUsage?: Record<string, UsageSnapshot>;
   /** User-selected defaults, shared by hosts of this state; never credentials. */
   providerDefaults?: Partial<Record<ProviderName,string>>;

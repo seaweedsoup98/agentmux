@@ -241,7 +241,7 @@ test('doctor, provider health, and tray snapshot surface stale override warnings
           events: [],
           nextEventSeq: 1,
         };
-        const runtimeHealth = await new ProviderRegistry().all(emptyState);
+        const runtimeHealth = await new ProviderRegistry().all(emptyState, {});
         assert.deepEqual(
           runtimeHealth.find((item) => item.provider === 'claude')?.warnings,
           [expectedWarning],

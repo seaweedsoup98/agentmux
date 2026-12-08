@@ -196,7 +196,7 @@ main().catch((err) => { console.error(err); process.exitCode = 1; });
     assert.equal(job?.contextUsage?.used, 1000);
     assert.equal(job?.contextUsage?.size, 200000);
     assert.deepEqual(job?.contextUsage?.cost, { amount: 0.42, currency: 'USD' });
-    assert.ok(state.events.some((e) => e.jobId === 'j_stream' && e.type === 'provider.tool_started' && e.detail?.label === 'Read'));
+    assert.ok((await store.events()).some((e) => e.jobId === 'j_stream' && e.type === 'provider.tool_started' && e.detail?.label === 'Read'));
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in previousEnv)) delete process.env[key];
     Object.assign(process.env, previousEnv);

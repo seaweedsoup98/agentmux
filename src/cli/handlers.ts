@@ -186,7 +186,7 @@ export async function runUsageCaptureClaudeHandler(args: { quiet: boolean }, io:
   }
   const parsed = JSON.parse(input);
   const snapshot = parseClaudeStatusline(parsed);
-  if (snapshot) await new StateStore(process.env.AGENTMUX_STATE_PATH).transaction((s) => rememberUsage(s, snapshot));
+  if (snapshot) await new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage((u) => rememberUsage(u, snapshot));
   // As a statusline command it must print the line Claude Code shows; --quiet when piped from another script.
   if (!args.quiet) io.stdout(statuslineText(parsed) + '\n');
   return EXIT_OK;
