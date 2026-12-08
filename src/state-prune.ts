@@ -44,7 +44,6 @@ function pruneJobs(state: AgentmuxState, now: number): void {
     for (const id of [agent.activeJobId, agent.latestJobId, agent.blockedByJobId]) if (id) keep.add(id);
   }
   for (const job of Object.values(state.jobs)) if (isPendingJob(job)) keep.add(job.id);
-  for (const p of Object.values(state.permissions ?? {})) if (p.status === 'pending') keep.add(p.jobId);
   for (const m of Object.values(state.messages)) if (!m.readAt && m.jobId) keep.add(m.jobId);
   for (const d of Object.values(state.delegations ?? {})) if (d.wakeJobId) keep.add(d.wakeJobId);
 
@@ -69,7 +68,6 @@ function pruneHosts(state: AgentmuxState, now: number): void {
   const referenced = new Set<string>();
   for (const agent of Object.values(state.agents)) if (agent.supervisorSessionId && agent.status !== 'stopped') referenced.add(agent.supervisorSessionId);
   for (const job of Object.values(state.jobs)) if (job.replyToId && isPendingJob(job)) referenced.add(job.replyToId);
-  for (const p of Object.values(state.permissions ?? {})) if (p.status === 'pending') referenced.add(p.recipientId);
   for (const m of Object.values(state.messages)) if (!m.readAt) referenced.add(m.toAgentId);
   for (const host of Object.values(state.hostSessions ?? {})) {
     // Only a disconnected host goes: a connected one may be open for weeks.

@@ -10,8 +10,9 @@ import type { ProviderHealthOptions, RuntimeProviderHealth } from './provider-he
 import type { ProviderModelCatalog } from './models.js';
 
 // Terminal mailbox receipts require the updated broker.
-/** 6: AgentMux 0.3 (native transports, parent-approved permissions); hello reports version and entry. */
-export const BROKER_PROTOCOL = 6;
+/** 6: AgentMux 0.3 (native transports, parent-approved permissions); hello reports version and entry.
+ * 7: workers never ask their parent; an older broker that still does is retired. */
+export const BROKER_PROTOCOL = 7;
 
 let packageVersion: string | undefined;
 /** The version of this AgentMux build, as its package.json says. */

@@ -18,9 +18,6 @@ export interface PermissionOption { optionId: string; name: string; kind: string
 export interface PermissionRequest {
   toolCall: { toolCallId: string; title?: string; kind?: string; locations?: { path: string }[]; rawInput?: unknown };
   options: PermissionOption[];
-  /** Access the approval effectively grants when it exceeds what the tool kind implies
-   * (for example a Codex sandbox escalation). Defaults to requiredAccess(toolCall.kind). */
-  requires?: 'read-only' | 'workspace-write' | 'full';
 }
 export type PermissionDecision = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
 
@@ -36,6 +33,9 @@ export interface AcpTurnRequest {
   nativeSessionId?: string;
   prompt: string;
   access: AccessMode;
+  /** ACP only: the agent mode the session runs in for this access level. The turn fails before
+   * the prompt when the agent does not offer it or refuses it. */
+  mode?: string;
   model?: string;
   thoughtLevel?: string;
   timeoutMs: number;
@@ -45,7 +45,8 @@ export interface AcpTurnRequest {
    * turning off the user's MCP servers, plugins and apps for this worker. */
   isolateMcp?: boolean;
   onUpdate?: (update: NormalizedUpdate) => void;
-  onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
+  /** Answers a provider's permission request at once (see permissions.ts). */
+  onPermission?: (request: PermissionRequest) => PermissionDecision;
   /** Called once the native session ID is known, before the prompt is sent. */
   onSession?: (sessionId: string, catalog: AgentCatalog) => void | Promise<void>;
 }

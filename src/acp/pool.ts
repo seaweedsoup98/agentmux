@@ -1,5 +1,5 @@
 import { AcpConnection, AcpError, ACP_PROTOCOL_VERSION, type AcpLaunch } from './connection.js';
-import { mergeCatalog, modeForAccess, parseCatalog, type AgentCatalog } from './catalog.js';
+import { mergeCatalog, parseCatalog, type AgentCatalog } from './catalog.js';
 import type { AcpTurnRequest, AcpTurnResult, NormalizedUpdate, PermissionDecision, PermissionOption, PermissionRequest, TurnTransport } from '../transport.js';
 export type { AcpTurnRequest, AcpTurnResult, NormalizedUpdate, PermissionDecision, PermissionOption, PermissionRequest } from '../transport.js';
 
@@ -12,9 +12,7 @@ interface ActiveTurn {
   text: string;
   loading: boolean;
   onUpdate?: (update: NormalizedUpdate) => void;
-  onPermission?: (request: PermissionRequest) => Promise<PermissionDecision>;
-  /** Resolvers of permission requests still waiting for a decision; answered "cancelled" on cancel. */
-  permissions: Set<() => void>;
+  onPermission?: (request: PermissionRequest) => PermissionDecision;
   cancel: () => void;
 }
 
@@ -134,8 +132,6 @@ export class AcpSessionPool implements TurnTransport {
     let killed = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const requestCancel = () => {
-      // Pending permission requests must be answered "cancelled" before the agent can end the turn.
-      for (const resolve of [...active.permissions]) resolve();
       if (entry.sessionId) entry.conn.notify('session/cancel', { sessionId: entry.sessionId });
       if (!killTimer) {
         killTimer = setTimeout(() => { killed = true; entry.conn.kill(); }, this.options.cancelGraceMs);
@@ -145,7 +141,6 @@ export class AcpSessionPool implements TurnTransport {
     const active: ActiveTurn = {
       jobId: request.jobId, text: '', loading: false,
       onUpdate: request.onUpdate, onPermission: request.onPermission,
-      permissions: new Set(),
       cancel: () => { canceled = true; requestCancel(); },
     };
     entry.active = active;
@@ -219,7 +214,7 @@ export class AcpSessionPool implements TurnTransport {
     const conn = new AcpConnection(request.launch);
     const entry: Entry = { conn, launchKey: request.launchKey, init: undefined, ready: Promise.resolve() };
     conn.onNotification('session/update', (params) => this.onUpdate(entry, params));
-    conn.onRequest('session/request_permission', (params) => this.onPermission(entry, params));
+    conn.onRequest('session/request_permission', async (params) => this.onPermission(entry, params));
     conn.onExit(() => { if (this.entries.get(request.agentId) === entry) this.entries.delete(request.agentId); });
     this.entries.set(request.agentId, entry);
     entry.ready = (async () => {
@@ -245,6 +240,8 @@ export class AcpSessionPool implements TurnTransport {
     const timeout = this.options.sessionTimeoutMs;
     let result: any;
     if (request.nativeSessionId) {
+      // Updates sent while the session reloads (its modes, for one) belong to it.
+      entry.sessionId = request.nativeSessionId;
       try {
         if (caps.sessionCapabilities?.resume) {
           result = await entry.conn.request('session/resume', { sessionId: request.nativeSessionId, cwd, mcpServers: request.mcpServers ?? [] }, timeout);
@@ -256,6 +253,7 @@ export class AcpSessionPool implements TurnTransport {
           throw new TaggedError('Agent cannot resume or load sessions; the native conversation cannot continue', 'session');
         }
       } catch (error) {
+        entry.sessionId = undefined;
         if (error instanceof TaggedError) throw error;
         // A crash while resuming is an exit, not a lost session: the next turn can still resume it.
         if (!entry.conn.alive) throw error;
@@ -278,19 +276,21 @@ export class AcpSessionPool implements TurnTransport {
       const res = await entry.conn.request('session/set_config_option', { sessionId, configId, value }, timeout);
       entry.catalog = mergeCatalog(entry.catalog, parseCatalog(res));
     };
-    const mode = modeForAccess(request.access, catalog().modes);
-    if (!mode && catalog().modes.length) {
-      warnings.push('Agent exposes no mode matching access ' + request.access + ' (modes: ' + catalog().modes.map((m) => m.value).join(', ') + ')');
+    // The worker's access level depends on its mode, so a turn never runs in another one.
+    const mode = request.mode;
+    if (mode && !catalog().modes.some((m) => m.value === mode)) {
+      const modes = catalog().modes.map((m) => m.value);
+      throw new TaggedError('Agent does not offer the ' + mode + ' mode that AgentMux uses for ' + request.access + ' access'
+        + (modes.length ? ' (modes: ' + modes.join(', ') + ')' : ''), 'agent');
     }
-    if (mode && catalog().current.mode !== mode.value) {
+    if (mode && catalog().current.mode !== mode) {
       try {
-        if (catalog().configIds.mode) await set(catalog().configIds.mode!, mode.value);
-        else await entry.conn.request('session/set_mode', { sessionId, modeId: mode.value }, timeout);
-        catalog().current.mode = mode.value;
+        if (catalog().configIds.mode) await set(catalog().configIds.mode!, mode);
+        else await entry.conn.request('session/set_mode', { sessionId, modeId: mode }, timeout);
+        catalog().current.mode = mode;
       } catch (error) {
         if (!entry.conn.alive) throw error;
-        // The access ceiling is still enforced by launch flags and the permission router.
-        warnings.push('Could not select agent mode ' + mode.value + ': ' + message(error));
+        throw new TaggedError('Could not select agent mode ' + mode + ' for ' + request.access + ' access: ' + message(error), 'agent');
       }
     }
     // The agent is the authority on accepted values (it may accept models it does not list),
@@ -344,7 +344,7 @@ export class AcpSessionPool implements TurnTransport {
     try { active.onUpdate?.(normalized); } catch { /* listener errors never break the turn */ }
   }
 
-  private async onPermission(entry: Entry, params: any): Promise<{ outcome: PermissionDecision }> {
+  private onPermission(entry: Entry, params: any): { outcome: PermissionDecision } {
     const cancelled = { outcome: { outcome: 'cancelled' as const } };
     const active = entry.active;
     if (!active || !active.onPermission || params?.sessionId !== entry.sessionId) return cancelled;
@@ -357,23 +357,18 @@ export class AcpSessionPool implements TurnTransport {
         toolCallId: String(tc.toolCallId ?? ''),
         ...(typeof tc.title === 'string' ? { title: tc.title } : {}),
         ...(typeof tc.kind === 'string' ? { kind: tc.kind } : {}),
-        ...(Array.isArray(tc.locations) ? { locations: tc.locations.filter((l: any) => typeof l?.path === 'string').map((l: any) => ({ path: l.path })) } : {}),
+        // A location without a path is kept with an empty one, which the workspace check refuses.
+        ...(Array.isArray(tc.locations) ? { locations: tc.locations.map((l: any) => ({ path: typeof l?.path === 'string' ? l.path : '' })) } : {}),
         ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
       },
       options,
     };
-    let release!: () => void;
-    const aborted = new Promise<undefined>((resolve) => { release = () => resolve(undefined); });
-    active.permissions.add(release);
     try {
-      const decision = await Promise.race([active.onPermission(request), aborted]);
-      if (!decision || entry.active !== active) return cancelled;
+      const decision = active.onPermission(request);
       if (decision.outcome !== 'selected' || !options.some((o) => o.optionId === decision.optionId)) return cancelled;
       return { outcome: { outcome: 'selected', optionId: decision.optionId } };
     } catch {
       return cancelled;
-    } finally {
-      active.permissions.delete(release);
     }
   }
 }

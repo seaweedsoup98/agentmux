@@ -171,7 +171,7 @@ export class StateStore {
       ) {
         throw new Error('Unsupported state format');
       }
-      return value;
+      return dropParentApprovals(value);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return structuredClone(EMPTY_STATE);
@@ -237,4 +237,28 @@ async function replaceFile(source: string, destination: string): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
+}
+
+/** AgentMux 0.5 and earlier sent workers' permission requests to the parent. Their pending
+ * requests and request messages have no one to act on them any more, so they are dropped. */
+function dropParentApprovals(state: AgentmuxState): AgentmuxState {
+  const old = state as AgentmuxState & { permissions?: unknown };
+  delete old.permissions;
+  for (const agent of Object.values(state.agents) as { approvedKinds?: unknown }[]) delete agent.approvedKinds;
+  for (const job of Object.values(state.jobs) as { pendingPermissionId?: unknown }[]) delete job.pendingPermissionId;
+  for (const [id, message] of Object.entries(state.messages) as [string, { kind?: string; permissionId?: unknown; wakeJobId?: string }][]) {
+    if (message.kind !== 'permission_request') { delete message.permissionId; continue; }
+    // A parent turn queued to answer the request would ask for a tool that no longer exists.
+    const wake = message.wakeJobId ? state.jobs[message.wakeJobId] : undefined;
+    if (wake?.status === 'queued') {
+      wake.status = 'canceled';
+      wake.finishedAt = new Date().toISOString();
+      wake.request = undefined;
+      wake.error = 'Workers no longer ask their parent for permission';
+      const parent = state.agents[wake.agentId];
+      if (parent?.activeJobId === wake.id) parent.activeJobId = undefined;
+    }
+    delete state.messages[id];
+  }
+  return state;
 }

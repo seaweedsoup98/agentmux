@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { AgentManager } from './manager.js';
 import { progressLine, type JobProgress } from './progress.js';
-import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession, type PendingPermission } from './types.js';
+import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession } from './types.js';
 import { NeedsInputError } from './model-policy.js';
 import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation } from './host-push.js';
 
@@ -19,7 +19,7 @@ const INSTRUCTIONS =
   '"push": the result arrives as a channel event; tell the user what was dispatched and end your turn (if none arrives, call inbox). ' +
   '"wait": call wait with the job ids until they finish. ' +
   'Use read-only access for reviews and analysis. Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
-  'Report the worker\'s actual outcome, not only the job status. If a result lists permissions, decide with permission_respond (never beyond your own access). Workers message their parent with message_send to "parent".';
+  'Report the worker\'s actual outcome, not only the job status. Workers message their parent with message_send to "parent".';
 
 function clean<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== '')) as Partial<T>;
@@ -35,18 +35,14 @@ export function brief(job: AgentJob, progress?: JobProgress) {
   return clean({
     job: job.id, agent: job.agentId, provider: progress?.provider ?? job.provider, name: progress?.name, status: job.status,
     ...(done
-      ? { response: job.response, error: job.error, code: job.failure?.code, action: job.failure?.action, session: job.nativeSessionId }
+      ? { response: job.response, error: job.error, code: job.failure?.code, action: job.failure?.action, session: job.nativeSessionId,
+          warnings: job.warnings?.length ? job.warnings : undefined }
       : { activity: progress?.phase, elapsed_s: progress ? Math.round(progress.elapsedMs / 1000) : undefined }),
   });
 }
 
-export function permissionBrief(p: PendingPermission) {
-  return clean({ id: p.id, job: p.jobId, agent: p.agentId, kind: p.toolCall.kind, tool: p.toolCall.title, paths: p.toolCall.paths,
-    input: p.toolCall.input, options: p.options.map(o => clean({ id: o.optionId, kind: o.kind, name: o.name !== o.optionId ? o.name : undefined })), expires: p.expiresAt });
-}
-
 function message(m: AgentMessage) {
-  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, permission: m.permissionId, text: m.body, at: m.createdAt });
+  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt });
 }
 
 function failure(error: unknown) {
@@ -106,10 +102,7 @@ export function buildServer(manager: AgentManager): McpServer {
         } } as never);
       } }),
     }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0); throw error; });
-    return {
-      jobs: result.jobs.map((job, index) => brief(job, result.progress[index])),
-      ...(result.permissions?.length ? { permissions: result.permissions.map(permissionBrief) } : {}),
-    };
+    return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])) };
   }
   const options = ({ timeout_ms, ...input }: { timeout_ms?: number } & Record<string, unknown>) => ({ ...input, timeoutMs: timeout_ms });
   const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, worktree: agent.worktreePath });
@@ -123,7 +116,7 @@ export function buildServer(manager: AgentManager): McpServer {
       const { agent, job } = await manager.spawn(options(input) as never);
       const head = describeAgent(agent);
       const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text({ ...d.settled.jobs[0], ...head, ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      if (d.settled) return text({ ...d.settled.jobs[0], ...head });
       return text({ ...brief(job), ...head, ...d.next });
     } catch (error) { return failure(error); }
   });
@@ -157,7 +150,7 @@ export function buildServer(manager: AgentManager): McpServer {
       const started = Date.now();
       const job = await manager.send(agent_id, prompt);
       const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text({ ...d.settled.jobs[0], ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      if (d.settled) return text(d.settled.jobs[0]);
       return text({ ...brief(job), ...d.next });
     } catch (error) { return failure(error); }
   });
@@ -198,7 +191,7 @@ export function buildServer(manager: AgentManager): McpServer {
       const started = Date.now();
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
       const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text({ ...d.settled.jobs[0], ...(d.settled.permissions ? { permissions: d.settled.permissions } : {}) });
+      if (d.settled) return text(d.settled.jobs[0]);
       return text({ ...brief(job), ...d.next });
     } catch (error) { return failure(error); }
   });
@@ -227,14 +220,6 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: z.object({ name: z.string().min(1).max(80), provider: z.enum(PROVIDERS), session_id: z.string().min(1).optional() }),
   }, async ({ name, provider, session_id }) => {
     try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
-    catch (error) { return failure(error); }
-  });
-
-  server.registerTool('permission_respond', {
-    description: 'Answer a worker\'s permission request with one of its option ids. remember=true with an approval also approves that worker\'s later requests of the same kind, within its access. Unanswered requests are rejected after 10 minutes.',
-    inputSchema: z.object({ request_id: z.string().min(1), option_id: z.string().min(1), remember: z.boolean().default(false) }),
-  }, async ({ request_id, option_id, remember }) => {
-    try { const p = await manager.permissionRespond(request_id, option_id, remember); return text(clean({ id: p.id, status: p.status, option: p.optionId })); }
     catch (error) { return failure(error); }
   });
 

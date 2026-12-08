@@ -102,6 +102,18 @@ export function acpLaunchArgs(agent: Pick<RegisteredAgent, 'kind' | 'args'>, acc
   return [...base, '--sandbox'];
 }
 
+/** The ACP mode a worker runs in for each access level, by exact name (docs/design/worker-policy.md).
+ * AGY read-only stays in `default`: its `plan` mode writes a plan file and waits for approval. */
+const ACP_MODES: Record<ProviderName, Record<AccessMode, string>> = {
+  antigravity: { 'read-only': 'default', 'workspace-write': 'accept-edits', full: 'accept-edits' },
+  claude: { 'read-only': 'plan', 'workspace-write': 'acceptEdits', full: 'bypassPermissions' },
+  codex: { 'read-only': 'read-only', 'workspace-write': 'workspace-write', full: 'agent-full-access' },
+};
+
+export function acpModeFor(kind: ProviderName, access: AccessMode): string {
+  return ACP_MODES[kind][access];
+}
+
 export function acpCommand(agent: Pick<RegisteredAgent, 'kind' | 'command'>): string {
   return agent.command ?? ACP_PACKAGES[agent.kind].command;
 }

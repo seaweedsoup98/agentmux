@@ -34,7 +34,7 @@ agentmux doctor
 - **하나의 작업에서 provider를 섞어 쓸 수 있습니다.** Codex가 Claude Code나 Antigravity에 일을 맡길 수 있고, managed agent가 다시 다른 provider의 child agent를 만들 수도 있습니다.
 - **native conversation을 유지합니다.** Codex의 `thread_id`, Claude의 `session_id`, Antigravity의 `conversation_id`를 보존하므로 같은 provider-native session에서 이어서 작업할 수 있습니다.
 - **위임한 작업이 쉽게 끊기지 않습니다.** 기본적으로 job은 detached local broker가 실행하며, job과 message는 MCP/UI process가 재시작되어도 유지됩니다.
-- **호출하는 agent의 토큰을 아낍니다.** MCP tool은 13개(정의 약 1.6k 토큰)이고, `spawn`은 바로 반환하고 결과는 host에게 알아서 돌아옵니다(백그라운드 명령, Codex 대기열 메시지, channel event). 호출하는 모델이 polling하지 않습니다.
+- **호출하는 agent의 토큰을 아낍니다.** MCP tool은 12개(정의 약 1.6k 토큰)이고, `spawn`은 바로 반환하고 결과는 host에게 알아서 돌아옵니다(백그라운드 명령, Codex 대기열 메시지, channel event). 호출하는 모델이 polling하지 않습니다.
 - **병렬 작업의 파일 충돌을 줄일 수 있습니다.** 쓰기 권한이 있는 agent들을 Git worktree로 분리하고, 변경사항을 base workspace에 적용하기 전에 diff/apply를 명시적으로 검토할 수 있습니다.
 - **기존 provider 인증을 그대로 사용합니다.** agentmux는 설치된 provider CLI를 호출하며 provider credential 자체를 저장하지 않습니다.
 - **세 환경을 같은 명령으로 설정합니다.** Direct MCP와 개인 skill을 공통 지원하고 native plugin은 선택 사항입니다.
@@ -102,24 +102,25 @@ Registry(`~/.agentmux/agents.json`)가 없으면 v0.2처럼 설치된 모든 pro
 
 ## Native transport
 
-| Provider | 0.3 transport | Native session | 작업 중 승인 요청 |
-| --- | --- | --- | --- |
-| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` | ✓ |
-| Codex | Codex app-server (공식 JSON-RPC) | `thread_id` | ✓ |
-| Claude Code | headless CLI (`claude -p`, 0.2와 동일), `claude-agent-acp` 선택 사항 | `session_id` | – |
+| Provider | 0.3 transport | Native session |
+| --- | --- | --- |
+| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` |
+| Codex | Codex app-server (공식 JSON-RPC) | `thread_id` |
+| Claude Code | headless CLI (`claude -p`, 0.2와 동일), `claude-agent-acp` 선택 사항 | `session_id` |
 
 관리되는 session마다 agent process 하나를 turn 사이에 유지하고, 10분 동안 쓰지 않으면 닫습니다. 이후 turn은 native session을 이어서 사용합니다. Tool 호출, plan, context window 사용량과 비용은 job과 state의 event journal에 기록되며, `wait`가 현재 활동을 보여 줍니다.
 
 Claude Code와 Codex(app-server transport) worker는 설정에 있는 모든 MCP server가 아니라 AgentMux MCP server만 불러옵니다. 개인 MCP server가 많으면 worker turn마다 tool 정의만으로 10만 token 넘게 늘어날 수 있기 때문입니다. Claude worker는 `--strict-mcp-config`를 쓰고, Codex worker는 내 MCP server, plugin, ChatGPT app을 끄고 AgentMux를 실행 중인 버전으로 지정한 채 thread를 시작합니다(`config.toml`은 바뀌지 않고, service tier 같은 다른 설정은 유지됩니다). worker가 내 MCP server도 써야 하면 `agentmux agents worker-mcp claude user` 또는 `agentmux agents worker-mcp codex user`를 실행하고, 기본값으로 돌리려면 `... agentmux`를 실행하세요. 다른 transport로 등록한 Codex는 내 server를 그대로 불러옵니다. 이 설정은 agent registry와 별도로 `~/.agentmux/settings.json`에 저장됩니다. 다른 ACP worker(자체 설정에 AgentMux가 이미 등록된 AGY 제외)는 session에서 AgentMux server를 받으므로 `message_send`와 `spawn`도 호출할 수 있습니다.
 
-### 부모 agent가 승인
+### Worker 권한
 
-Worker가 권한(파일 수정, 명령 실행)을 요청하면 그 worker를 시작한 쪽, 즉 부모 agent나 control tower session에 요청이 갑니다. `wait`와 백그라운드 `agentmux wait` 명령이 그 요청과 함께 바로 반환되고, Codex host에는 대기열 메시지로 전달되며, 쉬고 있는 부모 agent는 깨어납니다. 부모는 `permission_respond(request_id, option_id)`로 답합니다.
+Worker는 승인을 기다리지 않습니다. 각 provider는 worker의 access level에 맞는 자체 모드로 실행되므로 묻지 않습니다([Access mode](#access-mode) 참고). 그래도 provider가 물으면 AgentMux가 access level에 따라 바로 답하고, 다른 누구에게도 묻지 않습니다.
 
-- Access ceiling이 먼저 결정합니다. read-only worker의 쓰기는 항상 거부되고, `full` worker는 자동 승인됩니다.
-- 부모는 자기 access를 넘는 요청을 승인할 수 없습니다. Codex의 sandbox 밖 실행 요청은 `full`이 필요합니다. 계속 허용하는 승인(`allow_always`, Codex "accept for session")은 worker와 부모가 모두 full access일 때만 제시됩니다. 그 외에는 `permission_respond(remember=true)`를 씁니다.
-- `permission_respond(..., remember=true)`로 승인하면 그 worker의 같은 종류 요청(예: 구현 worker의 셸 명령)은 이후 자동 승인됩니다. access ceiling은 그대로이며, workspace 밖 변경은 계속 묻습니다.
-- 10분 안에 답이 없으면 자동으로 거부됩니다.
+- 읽기, 검색, AgentMux 자체 tool은 허용합니다.
+- `workspace-write`에서는 workspace 안의 수정을 허용하고, AGY 명령도 허용합니다. AGY 명령은 AGY sandbox 안에서 실행됩니다.
+- `full`보다 낮으면 workspace 밖 작업, sandbox 탈출, 모드 전환, 다른 MCP server의 tool은 거부합니다. `full`은 모두 허용합니다.
+
+거부된 작업은 job의 warnings에 남습니다. AGY는 작업이 거부되면 turn을 끝내므로 답이 비어 있을 수 있습니다. 후속 메시지를 보내거나, 사용자의 요청에 필요하면 더 높은 access로 다시 spawn하세요. 하위 agent는 부모보다 높은 access로 실행되지 않습니다.
 
 ### 실행해두고 이어서 대화하기
 
@@ -127,7 +128,7 @@ control tower는 작업을 맡긴 뒤 다른 일을 하거나 turn을 끝내고,
 
 | Host | `continuation` | 결과가 오는 방법 |
 |---|---|---|
-| Claude Code, Antigravity | `background` | host가 응답의 `wait_command`(`agentmux wait <jobs>`)를 백그라운드 셸 명령으로 실행합니다. 명령이 끝나면 host가 idle 상태여도 결과와 함께 새 turn을 시작합니다. worker가 권한 결정을 기다리면 일찍 끝납니다. `spawn_many(wake="each")`는 모든 job이 끝날 때 한 번이 아니라 job이 끝날 때마다 host를 깨웁니다. |
+| Claude Code, Antigravity | `background` | host가 응답의 `wait_command`(`agentmux wait <jobs>`)를 백그라운드 셸 명령으로 실행합니다. 명령이 끝나면 host가 idle 상태여도 결과와 함께 새 turn을 시작합니다. `spawn_many(wake="each")`는 모든 job이 끝날 때 한 번이 아니라 job이 끝날 때마다 host를 깨웁니다. |
 | Codex | `queue` | AgentMux가 job을 맡긴 thread에 `codex queue --thread <id>`로 결과를 넣습니다. idle thread는 몇 초 안에 새 turn을 시작하고, 작업 중인 thread는 현재 turn이 끝난 뒤 처리합니다. `AGENTMUX_CODEX_QUEUE=0`으로 끌 수 있습니다. |
 | AgentMux channel을 켠 Claude Code | `push` | channel event(research preview, 직접 켜야 함, 아래 참고). |
 | Managed worker, `codex exec`, 그 밖의 MCP client | `wait` | 호출이 최대 45초 기다리고, 이후 끝날 때까지 `wait`를 호출합니다. worker의 turn은 자식이 보고하기 전에 끝나면 안 되고, `codex exec`는 queue된 메시지가 도착하기 전에 끝나기 때문입니다. |
@@ -167,7 +168,7 @@ interactive host는 외부 control tower로 남을 수 있고, managed agent가 
 
 ## 현재 제공 범위
 
-MCP server는 tool 13개를 제공합니다.
+MCP server는 tool 12개를 제공합니다.
 
 - `spawn` / `spawn_many` — worker 하나 또는 여러 개를 시작. 바로 반환하며 결과가 오는 방법(`continuation`)을 알려줌
 - `send` — 같은 provider-native conversation을 이어서 실행. 응답도 같은 방법으로 돌아옴
@@ -177,7 +178,6 @@ MCP server는 tool 13개를 제공합니다.
 - `recover` — 중단된 job의 명시적 재시도·재개·인수인계
 - `message_send` / `inbox` — worker, 부모(`"parent"`), 이름 붙은 host 간 메시지. `inbox`는 반환한 메시지를 읽음으로 표시
 - `session_register` — 직접 연 host를 이름으로 연결(필요한 경우만)
-- `permission_respond` — worker의 권한 요청에 응답. `remember: true`면 그 worker의 같은 종류 요청을 이후 자동 승인
 - `providers` — 설치·로그인·cooldown 상태, `usage=true`면 남은 할당량
 - `workspace` — worker의 isolated worktree 상태 확인, diff, 적용, 정리
 
@@ -504,11 +504,13 @@ cleanup은 session이 종료된 뒤에만 가능하고, dirty isolated worktree�
 
 | agentmux | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
-| `read-only` | `read-only` sandbox | `dontAsk`, Read·Glob·Grep과 AgentMux tool만 허용(worker가 내 MCP server를 불러오면 `plan`) | `plan` + sandbox + read-only tool profile |
-| `workspace-write` | `workspace-write` sandbox | `acceptEdits`, AgentMux tool 사전 허용 | `accept-edits` + terminal sandbox |
-| `full` | `danger-full-access` | permission prompt 생략 | `accept-edits` + permission prompt 생략 |
+| `read-only` | `read-only` sandbox, 승인 요청 없음 | `dontAsk`, Read·Glob·Grep과 AgentMux tool만 허용(worker가 내 MCP server를 불러오면 `plan`) | `default` 모드 + sandbox + read-only tool profile |
+| `workspace-write` | `workspace-write` sandbox, 승인 요청 없음 | `acceptEdits`, AgentMux tool 사전 허용 | `accept-edits` + terminal sandbox |
+| `full` | `danger-full-access`, 승인 요청 없음 | permission prompt 생략 | `accept-edits` + permission prompt 생략 |
 
-Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 사용합니다. 이 profile의 native tool allowlist에는 repository 읽기 도구(`view_file`, `list_dir`, `find_by_name`, `grep_search`)만 포함되고, `run_command`와 native 파일 쓰기 도구는 제외됩니다. AgentMux MCP 호출을 위해 MCP를 상속하므로 provider 권한 정책에서 AgentMux만 허용하고 기타 쓰기 가능 MCP 도구는 차단해야 합니다. 따라서 headless 환경에서 단순 파일 읽기를 위해 shell command 승인을 요구하는 경로를 피하면서 실제 read-only 검토를 유지합니다.
+Codex worker는 승인 정책 `never`로 실행됩니다. sandbox가 막은 작업은 Codex에 오류로 돌아가고 turn은 계속됩니다. AgentMux MCP tool은 미리 승인됩니다. Claude `-p`는 물을 수 없으므로 받지 않은 tool은 거부합니다. `workspace-write`에서는 내 Claude 설정이 이미 허용한 명령만 실행하며, Windows에서는 이 명령이 sandbox 안에서 실행되지 않습니다. 다른 ACP agent는 level마다 정해진 모드로 실행됩니다(Claude Code ACP: `plan`, `acceptEdits`, `bypassPermissions`; Codex ACP: `read-only`, `workspace-write`, `agent-full-access`). agent가 그 모드를 제공하지 않으면 job은 prompt를 보내기 전에 실패합니다.
+
+Antigravity의 `read-only`는 plugin에 포함된 `agentmux-readonly` custom agent를 AGY의 `default` 모드로 사용합니다(`plan` 모드는 plan 파일을 쓰고 승인을 기다립니다). 이 profile의 native tool allowlist는 `read_file` 하나이고, `run_command`와 native 파일 쓰기 도구는 제외됩니다. 지금 AGY CLI에는 별도의 목록·검색 도구가 없어서(목록과 검색은 `run_command`로 합니다) read-only AGY worker는 받은 경로와, 다른 파일을 가리키는 파일을 읽습니다. AgentMux를 호출할 수 있도록 AGY의 MCP server를 상속하며, 다른 server의 tool 호출은 거부됩니다.
 
 이 매핑은 의도적으로 보수적으로 설계되어 있으며 provider 간 security model이 완전히 동일하다는 뜻은 아닙니다.
 

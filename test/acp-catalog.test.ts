@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   mergeCatalog,
-  modeForAccess,
   parseCatalog,
   resolveModelName,
   resolveThoughtLevel,
@@ -12,6 +11,7 @@ import {
 } from '../src/acp/catalog.js';
 // @ts-expect-error plain JavaScript fixture shared with the fake ACP agent
 import { agySessionNew, codexSessionNew, legacySessionNew } from './fixtures/acp-catalogs.mjs';
+import { acpModeFor } from '../src/agents.js';
 
 const agy = parseCatalog(agySessionNew(), 'test');
 const codex = parseCatalog(codexSessionNew(), 'test');
@@ -275,35 +275,22 @@ test('resolveThoughtLevel prefers a level that literally exists over an alias', 
 // ---------------------------------------------------------------------------
 // Access -> mode
 
-test('modeForAccess maps AgentMux access to agy modes', () => {
-  assert.equal(modeForAccess('read-only', agy.modes)?.value, 'plan');
-  assert.equal(modeForAccess('workspace-write', agy.modes)?.value, 'accept-edits');
-  assert.equal(modeForAccess('full', agy.modes)?.value, 'auto');
-});
-
-test('modeForAccess maps AgentMux access to codex-acp modes', () => {
-  assert.equal(modeForAccess('read-only', codex.modes)?.value, 'read-only');
-  assert.equal(modeForAccess('workspace-write', codex.modes)?.value, 'workspace-write');
-  assert.equal(modeForAccess('full', codex.modes)?.value, 'agent-full-access');
-});
-
-test('modeForAccess maps claude-agent-acp style modes', () => {
-  const modes = [
-    { value: 'default', name: 'Default' }, { value: 'acceptEdits', name: 'Accept Edits' },
+test('the fixed access modes exist in the real agent catalogs', () => {
+  const claudeModes = [
+    { value: 'default', name: 'Default' }, { value: 'acceptEdits', name: 'Accept Edits' }, { value: 'auto', name: 'Auto' },
     { value: 'plan', name: 'Plan Mode' }, { value: 'bypassPermissions', name: 'Bypass Permissions' },
   ];
-  assert.equal(modeForAccess('read-only', modes)?.value, 'plan');
-  assert.equal(modeForAccess('workspace-write', modes)?.value, 'acceptEdits');
-  assert.equal(modeForAccess('full', modes)?.value, 'bypassPermissions');
-});
-
-test('modeForAccess never maps a restricted access to a full-access mode', () => {
-  const modes = [{ value: 'agent-full-access', name: 'Full access' }, { value: 'agent', name: 'Agent' }];
-  assert.equal(modeForAccess('workspace-write', modes)?.value, 'agent');
-  assert.equal(modeForAccess('workspace-write', [{ value: 'agent-full-access', name: 'Full access' }]), undefined);
-  assert.equal(modeForAccess('read-only', [{ value: 'yolo-plan', name: 'Plan without asking (yolo)' }]), undefined);
-  assert.equal(modeForAccess('workspace-write', [{ value: 'bypassPermissions', name: 'Bypass' }, { value: 'default', name: 'Default' }])?.value, 'default');
-  assert.equal(modeForAccess('read-only', []), undefined);
+  const offered = { antigravity: agy.modes, codex: codex.modes, claude: claudeModes } as const;
+  for (const kind of ['antigravity', 'codex', 'claude'] as const) {
+    for (const access of ['read-only', 'workspace-write', 'full'] as const) {
+      const mode = acpModeFor(kind, access);
+      assert.ok(offered[kind].some((m) => m.value === mode), kind + ' offers ' + mode + ' for ' + access);
+    }
+  }
+  // Read-only AGY stays out of plan mode, which writes a plan file and waits for approval.
+  assert.equal(acpModeFor('antigravity', 'read-only'), 'default');
+  assert.equal(acpModeFor('codex', 'workspace-write'), 'workspace-write');
+  assert.equal(acpModeFor('claude', 'full'), 'bypassPermissions');
 });
 
 test('never guesses across families, model tiers or variant suffixes (review cases)', () => {

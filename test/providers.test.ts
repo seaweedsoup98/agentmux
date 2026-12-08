@@ -117,7 +117,8 @@ test('Antigravity access modes map to explicit execution and sandbox policy', ()
   const argsFor = (access: 'read-only' | 'workspace-write' | 'full') =>
     adapter.start({ prompt: 'x', cwd: '/tmp/project', access }).args;
 
-  assert.ok(argsFor('read-only').includes('--mode=plan'));
+  // Plan mode writes a plan file and waits for approval nobody gives; the read-only agent and sandbox are the limit.
+  assert.equal(argsFor('read-only').some((arg) => arg.startsWith('--mode')), false);
   assert.ok(argsFor('read-only').includes('--sandbox'));
   assert.ok(argsFor('read-only').includes('--agent'));
   assert.ok(argsFor('read-only').includes('agentmux-readonly'));

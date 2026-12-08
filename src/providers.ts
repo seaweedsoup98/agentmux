@@ -308,15 +308,9 @@ const claude: ProviderAdapter = {
 
 const ANTIGRAVITY_READONLY_AGENT = 'agentmux-readonly';
 
+/** Read-only stays in AGY's default mode: its plan mode writes a plan file and waits for approval. */
 function antigravityPermissionArgs(access: AccessMode): string[] {
-  if (access === 'read-only') {
-    return [
-      '--mode=plan',
-      '--sandbox',
-      '--agent',
-      ANTIGRAVITY_READONLY_AGENT,
-    ];
-  }
+  if (access === 'read-only') return ['--sandbox', '--agent', ANTIGRAVITY_READONLY_AGENT];
   if (access === 'full') {
     return ['--mode=accept-edits', '--dangerously-skip-permissions'];
   }
