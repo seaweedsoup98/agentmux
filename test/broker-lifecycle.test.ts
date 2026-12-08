@@ -3,7 +3,7 @@ import test from 'node:test';
 import net from 'node:net';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -246,6 +246,10 @@ test('any reader ends work whose owner is gone, and leaves live owners and claim
     assert.equal(state.jobs.j_local.status, 'running', 'a live local owner is not touched');
     assert.equal(state.jobs.j_queued.status, 'queued', 'the next broker claims a queued turn');
     assert.ok(live.seen.every((type) => type === 'hello'), 'readers only ask who serves; nothing is started or stopped');
+    const written = (await stat(statePath)).mtimeMs;
+    await manager.list();
+    await manager.status('a_live');
+    assert.equal((await stat(statePath)).mtimeMs, written, 'a read with nothing to repair writes nothing');
   } finally {
     await live.close();
   }

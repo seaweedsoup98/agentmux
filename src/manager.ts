@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { LocalExecutionController } from './execution.js';
 import { inspectProviderModels } from './models.js';
 import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
-import { reconcileExecutionState } from './reconciliation.js';
+import { reconcileExecutionState, reconcileStaleWork } from './reconciliation.js';
 import type { JobProgress } from './progress.js';
 import type { PublicHostSession } from './host-sessions.js';
 import { StateStore } from './state.js';
@@ -102,7 +102,7 @@ export class AgentManager {
 
   /** Readers end work whose owner is gone, so a job never shows as running after its broker died. */
   private async reconcile():Promise<void>{
-    await reconcileExecutionState(this.store,inProcessOwner(this.execution)).catch(()=>undefined);
+    await reconcileStaleWork(this.store,inProcessOwner(this.execution)).catch(()=>undefined);
   }
 
   registerSession(options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{

@@ -4,7 +4,7 @@ import { parseCommandArgs } from './cli/parser.js';
 import { UsageError } from './cli/types.js';
 import { waitCommand } from './host-push.js';
 import { describeJob } from './progress.js';
-import { reconcileExecutionState } from './reconciliation.js';
+import { reconcileStaleWork } from './reconciliation.js';
 import { brief } from './server.js';
 import { StateStore } from './state.js';
 import { isPendingJob, type AgentmuxState } from './types.js';
@@ -112,7 +112,7 @@ export async function executeWait(
     // A job whose broker died (a crash, a reboot) ends as unknown instead of running forever.
     if (Date.now() - reconciledAt >= RECONCILE_MS) {
       reconciledAt = Date.now();
-      await reconcileExecutionState(store).catch(() => undefined);
+      await reconcileStaleWork(store).catch(() => undefined);
     }
     const state = await store.load();
     const unknown = jobIds.filter(id => !state.jobs[id]);

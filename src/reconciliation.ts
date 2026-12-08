@@ -10,7 +10,10 @@ import { isPendingJob,type AgentJob,type AgentmuxState,type ExecutionOwner } fro
  * turn becomes "unknown"; a queued broker turn is left for the next broker, which claims it.
  *
  * `self` is the owner running in this process (the broker itself, or local execution); its jobs are
- * never touched. Returns how many jobs were ended. */
+ * never touched. Returns how many jobs were ended.
+ *
+ * This is the startup pass of a broker or a manager: it always writes the state once (which also
+ * moves what an AgentMux 0.6 process left in it). Readers use reconcileStaleWork. */
 export async function reconcileExecutionState(store:StateStore,self?:ExecutionOwner,callerAgentId?:string):Promise<number>{
   const snapshot = await store.load();
   if (callerAgentId && !snapshot.agents[callerAgentId]) {
@@ -18,8 +21,16 @@ export async function reconcileExecutionState(store:StateStore,self?:ExecutionOw
   }
   const dead = await deadOwners(store.path, snapshot, self);
   const now = new Date().toISOString();
-  // Try the repair on the snapshot (a fresh parse, safe to change) first, so a read with nothing to
-  // repair writes nothing.
+  return store.transaction((state) => repair(state, dead, self, now).ended);
+}
+
+/** The same repair for a reader (list, status, wait, result, agentmux wait): it writes only when
+ * something changed, so reading stays cheap and never contends for the state lock. */
+export async function reconcileStaleWork(store:StateStore,self?:ExecutionOwner):Promise<number>{
+  const snapshot = await store.load();
+  const dead = await deadOwners(store.path, snapshot, self);
+  const now = new Date().toISOString();
+  // Try the repair on the snapshot (a fresh parse, safe to change) first.
   if (!repair(snapshot, dead, self, now).changed) return 0;
   return store.transaction((state) => repair(state, dead, self, now).ended);
 }
