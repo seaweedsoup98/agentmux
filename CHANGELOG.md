@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.1
+
 ### Claude Code is recognized again on the newer MCP protocol
 - Claude Code 2.1.232 and later connect to stdio MCP servers on protocol revision 2026-07-28. That revision sends no `initialize`: each request names the client in its `_meta`. AgentMux 0.6.0 read the client only from `initialize`, so Claude Code (and likely AGY) fell back to the `wait` continuation: every `spawn` and `send` held the host for up to 45 seconds and results arrived only through `wait`. AgentMux now reads the client from each request, so these hosts get the background `wait_command` again.
 - Channel push is not used on that revision: Claude Code does not register a channel server that connects on it, so the result would be dropped. Hosts that opted in with `AGENTMUX_CLAUDE_CHANNEL=1` get the background `wait_command` instead.
