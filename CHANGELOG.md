@@ -23,7 +23,7 @@
 
 ### Usage and status
 - An AGY quota report stored with no windows (written by an older broker) is parsed again when read, so its weekly and five-hour windows show without a new probe. A report that still cannot be parsed is shown as "usage unparsed" with the report.
-- `providers(usage=true)` returns `quota_observed_at` and `quota_freshness`, and for Claude without data, how to get it (`quota_setup`): a Claude worker turn, or piping the statusline JSON to `agentmux usage capture-claude`. AgentMux does not change the statusline setting. `agentmux doctor --usage` and the tray say the same.
+- `providers(usage=true)` returns `quota_observed_at` and `quota_freshness`, and for Claude without data, how to get it (`quota_setup`): a Claude worker turn, or piping the statusline JSON to `agentmux usage capture-claude`. AgentMux changes the statusline only through setup (on a yes) or `agentmux usage claude-statusline install`. `agentmux doctor --usage` and the tray say the same.
 - AGY job activity keeps a tool's title when its later updates carry only an id and status, and shows the plan step in progress between tool calls.
 
 ### Fixes
