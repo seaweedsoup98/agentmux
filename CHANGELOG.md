@@ -10,6 +10,15 @@
 - Leftover worktree folders are removed after `apply` and `cleanup`, followed by `git worktree prune`: those of workers whose result was applied, of workers stopped more than 7 days ago, folders with no worker record older than 7 days, and folders whose repository no longer exists. A stopped worker's unapplied changes stay available for 7 days.
 - Worktree isolation now requires Git 2.40 or later and says so clearly when Git is older.
 
+### Clearer checks, status labels, and exit codes
+- Readiness and `agentmux doctor` checks now report four clear states instead of mixing verified checks and guesses: `✓` verified ok, `?` not verified or check failed (with the reason), `✗` broken or needs fixing, and `-` optional or not applicable.
+- Antigravity login, which AgentMux cannot check without running a turn, now shows `?` instead of `✓`. Unset Claude quota tracking shows `-` (optional) instead of `!`, and cached quota and catalog checks show when they were checked (for example `checked 3 min ago`). `✓` is no longer shown on a header line above a warning for the same agent.
+- A provider CLI that is on `PATH` but crashes or exits non-zero is now reported as `✗ installed but fails to start: <reason>` instead of `not installed` or `installed`, and `setup` skips configuring it.
+- Updated Claude quota setup guidance across `doctor`, readiness, the tray snapshot, and the `providers` tool to explain `agentmux usage claude-statusline install` and piping to `agentmux usage capture-claude --quiet` from a custom statusline script.
+- `agentmux agents list` now shows when a stored default thought level was cleared because it was invalid for the current model.
+- Replaced internal labels in CLI output with plain descriptions: usage windows show as `5-hour` and `weekly` (with Antigravity pool names like `Gemini` and `Claude/GPT`), `current-shell` shows as `broker off (starts when needed)`, and transports (`acp`, `app-server`, `cli`) include short descriptions.
+- `agentmux doctor` and `agentmux agents check` now exit `1` when a check is `✗` (problem) and `0` when checks only have `✓`, `?`, or `-`. `agents` commands keep exit code `3` when a choice is needed, and `--json` output adds a `state` field per check while keeping all existing fields.
+
 ### The command line is stricter and easier to read
 - `--help` (or `-h`) on any command now only prints that command's help. Before, `agentmux setup --help` ran setup and `agentmux broker stop --help` stopped the broker.
 - An unknown command, an unknown or misspelled option (such as `--dryrun`), a missing value or an extra argument now prints a one-line error and the command's usage, and exits with code 2. Exit codes: 0 success, 1 failure, 2 usage error, 3 a choice is needed from you.

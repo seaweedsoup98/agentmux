@@ -4,7 +4,7 @@ import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel
 import {
   AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
 } from './agent-catalog.js';
-import { DEFAULT_TRANSPORT, loadRegistry, registryPath, updateRegistry, type AgentRegistry, type RegisteredAgent } from './agents.js';
+import { DEFAULT_TRANSPORT, loadRegistry, registryPath, updateRegistry, type AgentRegistry, type AgentTransportKind, type RegisteredAgent } from './agents.js';
 import { EXIT_FAILED, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE } from './cli/exit-codes.js';
 import { UsageError } from './cli/types.js';
 import { CLAUDE_MODEL_ID } from './model-policy.js';
@@ -202,10 +202,26 @@ function emit(out: CliOutput, value: Record<string, unknown>, human: string): nu
   return EXIT_OK;
 }
 
+export const TRANSPORT_DESCRIPTIONS: Record<AgentTransportKind, string> = {
+  acp: 'persistent session over Agent Client Protocol',
+  'app-server': 'persistent Codex App Server session',
+  cli: 'one headless CLI process per turn',
+};
+
+export function formatTransport(transport: AgentTransportKind): string {
+  return transport + ' (' + TRANSPORT_DESCRIPTIONS[transport] + ')';
+}
+
 function describe(agent: RegisteredAgent): string {
   const view = agentView(agent);
   return KIND_LABELS[agent.kind].padEnd(13) + (agent.enabled ? 'enabled ' : 'disabled') + '  ' + agent.transport.padEnd(10) +
-    ' model=' + (view.defaults.model ?? '-') + ' thought=' + (view.defaults.thoughtLevel ?? '-');
+    ' model=' + (view.defaults.model ?? '-') + ' effort=' + (view.defaults.thoughtLevel ?? '-') +
+    '  (' + TRANSPORT_DESCRIPTIONS[agent.transport] + ')';
+}
+
+function describeListEntry(agent: RegisteredAgent): string {
+  const line = describe(agent);
+  return agent.notice ? line + '\n  note: ' + agent.notice.message : line;
 }
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
@@ -220,7 +236,7 @@ export async function agentsList(out: CliOutput): Promise<number> {
     ok: true, registryPath: path, registryExists: Boolean(registry),
     agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
     workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux', codex: settings.workerMcp?.codex ?? 'agentmux' },
-  }, agents.length ? agents.map(describe).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
+  }, agents.length ? agents.map(describeListEntry).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
 }
 
 export async function agentsProbe(args: { kind: string; transport?: string }, out: CliOutput): Promise<number> {
@@ -233,7 +249,8 @@ export async function agentsProbe(args: { kind: string; transport?: string }, ou
     ok: true, kind, label: KIND_LABELS[kind], transport, source: result.source,
     agentInfo: result.agentInfo ?? null, catalog: catalogView(result.catalog), ...(result.note ? { note: result.note } : {}),
   }, result.catalog.models.map((m) => m.value + (m.name !== m.value ? '  (' + m.name + ')' : '')).join('\n') +
-    (result.catalog.thoughtLevels.length ? '\nthought levels: ' + result.catalog.thoughtLevels.map((l) => l.value).join(', ') : ''));
+    (result.catalog.thoughtLevels.length ? '\nthought levels: ' + result.catalog.thoughtLevels.map((l) => l.value).join(', ') : '') +
+    '\ntransport: ' + formatTransport(transport));
 }
 
 export async function agentsRegister(
@@ -296,7 +313,13 @@ export async function agentsSetDefault(
   } catch (error) {
     // A miss against the cached catalog triggers one live refresh before asking back.
     if (!(error instanceof CliError) || !['catalog_missing', 'model_unknown', 'thought_unknown'].includes(error.code)) throw error;
-    refreshed = await probe(kind, current.transport, current);
+    try {
+      refreshed = await probe(kind, current.transport, current);
+    } catch (probeError) {
+      // The cached catalog already answered: a refresh that fails must not hide the choice it offers.
+      if (error.code !== 'catalog_missing') throw error;
+      throw probeError;
+    }
     catalog = refreshed.catalog;
     selection = resolveSelection(kind, catalog, modelInput, thoughtInput, current.defaults.model);
   }
@@ -335,8 +358,15 @@ export async function agentsCheck(args: { kinds?: string[]; probeUsage: boolean 
   const kinds = args.kinds?.length ? args.kinds.map(parseKind) : undefined;
   const readiness = await checkReadiness({ ...(kinds ? { kinds } : {}), probeUsage: args.probeUsage });
   const installed = readiness.filter((r) => r.installed);
-  const ready = kinds ? readiness.every((r) => r.ready) : installed.length > 0 && installed.every((r) => r.ready);
-  return emit(out, { ok: true, action: 'checked', ready, readiness }, formatReadiness(readiness));
+  const hasProblem = readiness.some((r) => r.state === 'problem');
+  const ready = kinds
+    ? readiness.every((r) => r.ready)
+    : !hasProblem && installed.length > 0 && installed.every((r) => r.ready);
+  const exitCode = kinds
+    ? (readiness.some((r) => r.state === 'problem' || !r.ready) ? EXIT_FAILED : EXIT_OK)
+    : (hasProblem ? EXIT_FAILED : EXIT_OK);
+  emit(out, { ok: true, action: 'checked', ready, readiness }, formatReadiness(readiness));
+  return exitCode;
 }
 
 export async function agentsToggleOrRemove(action: 'enable' | 'disable' | 'remove', args: { kind: string }, out: CliOutput): Promise<number> {

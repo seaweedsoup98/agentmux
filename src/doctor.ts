@@ -12,6 +12,38 @@ import { isSupportedGitVersion, MIN_GIT_VERSION, parseGitVersion } from './works
 
 export type AuthState = 'ready' | 'required' | 'unknown' | 'not_applicable';
 export type ProviderState = 'ready' | 'installed' | 'auth_required' | 'missing' | 'unhealthy';
+export type CheckState = 'ok' | 'unknown' | 'problem' | 'na';
+
+export function isBrokenProvider(p: Pick<ProviderHealth, 'installation' | 'state'> | undefined): boolean {
+  return Boolean(p && (p.installation === 'broken' || p.state === 'unhealthy'));
+}
+
+export function providerCheckState(
+  p: Pick<ProviderHealth, 'installed' | 'installation' | 'state' | 'auth' | 'warnings'> & {
+    blocks?: { failure: { code: string } }[];
+  },
+): CheckState {
+  if (isBrokenProvider(p)) return 'problem';
+  if (!p.installed || p.state === 'missing') return 'na';
+  if (p.state === 'auth_required' || p.auth === 'required') return 'problem';
+  if (p.blocks?.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED')) {
+    return 'problem';
+  }
+  if (p.auth !== 'ready' || p.state !== 'ready') return 'unknown';
+  if (p.warnings?.length || p.blocks?.length) return 'unknown';
+  return 'ok';
+}
+
+export function hostCheckState(
+  host: Pick<HostHealth, 'installed' | 'broken' | 'mcpConfigured' | 'pluginConfigured' | 'agentmuxServer'>,
+): CheckState {
+  if (host.broken) return 'problem';
+  if (!host.installed) return 'na';
+  const target = host.agentmuxServer;
+  if (target?.status === 'missing_entry' || target?.status === 'other_version') return 'problem';
+  if (host.mcpConfigured || host.pluginConfigured) return 'ok';
+  return 'na';
+}
 
 export interface ProviderHealth {
   provider: ProviderName;
@@ -38,6 +70,8 @@ export interface HostHealth {
   host: ProviderName;
   command: string;
   installed: boolean;
+  broken?: boolean;
+  state?: CheckState;
   version?: string;
   mcpConfigured?: boolean;
   pluginConfigured?: boolean;
@@ -61,11 +95,22 @@ export async function doctorHosts(
   const resolvedProviders = providers ?? await doctorProviders();
   return Promise.all(
     resolvedProviders.map(async (provider) => {
+      if (isBrokenProvider(provider)) {
+        return {
+          host: provider.provider,
+          command: provider.command,
+          installed: false,
+          broken: true,
+          state: 'problem' as const,
+          ...(provider.error ? { detail: provider.error } : {}),
+        };
+      }
       if (!provider.installed) {
         return {
           host: provider.provider,
           command: provider.command,
           installed: false,
+          state: 'na' as const,
         };
       }
 
@@ -73,7 +118,7 @@ export async function doctorHosts(
         detectHostConfig(provider.provider, homeDir, provider.executable ?? provider.command),
         hostAgentmuxTarget(provider.provider, homeDir),
       ]);
-      return {
+      const result: HostHealth = {
         host: provider.provider,
         command: provider.command,
         installed: true,
@@ -81,8 +126,19 @@ export async function doctorHosts(
         ...configured,
         ...(agentmuxServer.status === 'not_registered' ? {} : { agentmuxServer }),
       };
+      return {
+        ...result,
+        state: hostCheckState(result),
+      };
     }),
   );
+}
+
+/** One line for a failed start: a crash prints a stack trace, and the reason sits in its error line. */
+function failureLine(text: string | undefined): string {
+  const lines = (text ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const line = lines.find((entry) => /^(\w*Error|error)\b[:\s]/.test(entry)) ?? lines[0] ?? '';
+  return line.length > 200 ? line.slice(0, 199) + '…' : line;
 }
 
 export async function checkProvider(
@@ -123,7 +179,7 @@ export async function checkProvider(
       installation: 'broken', executable, checkedAt,
       state: 'unhealthy',
       auth: 'not_applicable',
-      error: redactDiagnostic(version.error),
+      error: 'installed but fails to start: ' + redactDiagnostic(version.error),
       ...(warnings ? { warnings } : {}),
       loginHint: loginHint(provider),
       installHint: installHint(provider),
@@ -131,17 +187,22 @@ export async function checkProvider(
   }
 
   if (version.timedOut || version.exitCode !== 0) {
+    const reason = version.timedOut
+      ? 'timed out while running ' + command + ' --version'
+      : redactDiagnostic(
+          failureLine(version.stderr) ||
+            failureLine(version.stdout) ||
+            (version.exitCode === null ? 'process terminated abnormally' : 'exited with code ' + version.exitCode),
+        );
     return {
       provider,
       command,
       available: false,
-      installed: true,
+      installed: false,
       installation: 'broken', executable, checkedAt,
       state: 'unhealthy',
       auth: 'unknown',
-      error: version.timedOut
-        ? 'Timed out while running ' + command + ' --version'
-        : redactDiagnostic(version.stderr || version.stdout || 'Exited with code ' + version.exitCode),
+      error: 'installed but fails to start: ' + reason,
       ...(warnings ? { warnings } : {}),
       loginHint: loginHint(provider),
       installHint: installHint(provider),

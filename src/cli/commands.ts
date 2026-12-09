@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import {
+  TRANSPORT_DESCRIPTIONS,
   agentsCheck,
   agentsList,
   agentsProbe,
@@ -67,7 +68,14 @@ const TRANSPORT_OPTION: OptionSpec = {
   name: 'transport',
   type: 'string',
   arg: '<name>',
-  description: 'Transport override (acp, app-server, cli)',
+  description:
+    'Transport override: acp (' +
+    TRANSPORT_DESCRIPTIONS.acp +
+    '), app-server (' +
+    TRANSPORT_DESCRIPTIONS['app-server'] +
+    '), or cli (' +
+    TRANSPORT_DESCRIPTIONS.cli +
+    ')',
 };
 
 const MODEL_OPTION: OptionSpec = {
