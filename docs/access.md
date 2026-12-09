@@ -51,7 +51,7 @@ Each spawned agent accepts `workspace: shared | worktree | auto`.
 
 Worktrees are created from Git `HEAD`, and the exact base commit is recorded on the agent session. To avoid silently dropping local edits, worktree creation refuses a dirty repository; commit or stash first, or explicitly choose `shared`.
 
-The control tower inspects and integrates isolated writable work explicitly:
+The host inspects and integrates isolated writable work explicitly:
 
 ```text
 workspace(action="status", agent_id="<agent>")
@@ -63,11 +63,11 @@ workspace(action="cleanup", agent_id="<agent>", force=true)
 
 `diff` builds one base-relative patch using a temporary Git index, so committed, staged, unstaged, deleted and untracked files are represented without modifying the agent's real index. `apply` is external-control-tower only, refuses a dirty base repository, runs `git apply --check`, and never performs an automatic merge. Cleanup requires the session to be stopped; dirty isolated worktrees require an explicit `force=true`.
 
-This keeps parallel writers reproducible while leaving integration authority with the interactive control tower.
+This keeps parallel writers reproducible while leaving integration authority with the interactive host.
 
 ## Team scope
 
-Managed agents are team-scoped: they can inspect and send work within their team, read only their own inbox, and stop only themselves or their descendants. An external Codex, Claude Code or Antigravity UI has no inherited agent ID and remains the unrestricted control tower. Managed children inherit cwd and an access ceiling, and the resolved requested cwd must remain within the parent's authorized workspace.
+Managed agents are team-scoped: they can inspect and send work within their team, read only their own inbox, and stop only themselves or their descendants. An external Codex, Claude Code or Antigravity UI has no inherited agent ID and remains the unrestricted host. Managed children inherit cwd and an access ceiling, and the resolved requested cwd must remain within the parent's authorized workspace.
 
 This is a coordination boundary, not an OS-level security sandbox.
 

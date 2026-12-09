@@ -51,7 +51,7 @@ AgentMux does not install missing CLIs, sign in, read OAuth secrets, change subs
 - Failure objects provide a code, execution phase, evidence source, action, retry safety and (when reported) reset/retry time. An HTTP 429 alone does not establish exhausted subscription quota. Cooldowns are keyed by provider, local execution profile and model where applicable; they are conservative observations, not exact account identity or cross-model pool mapping.
 - Automatic retries are limited to safe pre-launch probes (up to two retries within a 30-second probe budget). A native model turn is never automatically replayed. A blocked turn stops dependent queued work and preserves the task, native ID, bounded partial response and tool-activity evidence.
 - AgentMux never switches providers on its own. A failure may suggest another provider; moving the work there is an explicit `recover` with `mode: "handoff"` and a named `provider`.
-- Work recovery is explicit: `retry` only a confirmed pre-launch failure; `resume` with a remaining-work prompt in the original native session; `handoff` with an explicitly selected provider starts a new native session using the same logical worker/workspace and links its job to the old job. After a launch, inspect effects and set `effects_checked=true`; an unknown execution requires the external control tower to confirm termination and effects. Recover linked queued dependencies in order. Do not use an old native ID with a different provider.
+- Work recovery is explicit: `retry` only a confirmed pre-launch failure; `resume` with a remaining-work prompt in the original native session; `handoff` with an explicitly selected provider starts a new native session using the same logical worker/workspace and links its job to the old job. After a launch, inspect effects and set `effects_checked=true`; an unknown execution requires the host to confirm termination and effects. Recover linked queued dependencies in order. Do not use an old native ID with a different provider.
 
 Example `recover` calls (arguments shown as JSON):
 
@@ -63,7 +63,7 @@ Example `recover` calls (arguments shown as JSON):
 
 `recover` refreshes the provider's install and sign-in state first. The first call after login or install can retry only if launch was confirmed not to have happened. A canceled job can be recovered too: one that never started with `retry`, one that had started with `resume` or `handoff` after its effects are checked. Each accepted recovery creates one linked job (`recovery_of` in the reply). Calling `recover` again for the same job returns that recovery while it is pending; once it has failed or been canceled, the call creates a new recovery of it, and once it has succeeded there is nothing left to recover. A `handoff` keeps the worker's role and effort when the new agent supports that effort. When `send` reaches a worker that needs recovery first, its error (`RECOVERY_REQUIRED`) names the job and the mode to use. Inspect changed files with the workspace tool before handing off writes.
 
-## Local diagnostics without a control tower
+## Local diagnostics without a host
 
 ```sh
 agentmux doctor --json
@@ -102,7 +102,7 @@ It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks 
 
 ## Real-provider validation
 
-Normal CI uses deterministic fake provider executables and never consumes Codex, Claude Code or Antigravity quota. Providers reported as `auth_required` are excluded from the default real-provider smoke run rather than making an otherwise valid partial installation fail. To validate installed, authenticated CLIs explicitly:
+Normal CI uses deterministic fake provider executables and never consumes Codex, Claude Code or Antigravity quota. Providers reported as `auth_required` are excluded from the default real-provider smoke run rather than making an otherwise valid partial installation fail. These scripts are for AgentMux developers: they need a checkout of the repository with its dependencies installed (`npm install`), not the published package. To validate installed, authenticated CLIs explicitly, from that checkout:
 
 ```bash
 npm run e2e:real
