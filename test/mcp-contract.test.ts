@@ -3,7 +3,7 @@ import test from 'node:test';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
@@ -270,19 +270,19 @@ test('3 & 6. tool errors use { error, code, next }, unregistered agents return n
     assert.deepEqual(schemaErr.data, schemaErr.structuredContent);
     assert.ok(typeof schemaErr.structuredContent?.next === 'string' && schemaErr.structuredContent.next.length > 0);
 
-    const unregistered = await c1.call('spawn', { provider: 'antigravity', prompt: 'hi' });
+    const unregistered = await c1.call('spawn', { provider: 'antigravity', prompt: 'hi', cwd: root });
     assert.equal(unregistered.isError, false);
     assert.equal(unregistered.data.status, 'needs_input');
     assert.equal(unregistered.data.items[0].reason, 'agent_not_registered');
     assert.match(unregistered.data.items[0].message, /agentmux agents register antigravity --model <name>/);
     assert.doesNotMatch(unregistered.data.instruction, /choose from the candidates/i);
 
-    const disabled = await c1.call('spawn', { provider: 'claude', prompt: 'hi' });
+    const disabled = await c1.call('spawn', { provider: 'claude', prompt: 'hi', cwd: root });
     assert.equal(disabled.isError, true);
     assert.equal(disabled.structuredContent?.code, 'AGENT_DISABLED');
     assert.match(String(disabled.structuredContent?.next), /agents enable claude/);
 
-    const brokerErr = await c1.call('spawn', { provider: 'codex', prompt: 'hi' });
+    const brokerErr = await c1.call('spawn', { provider: 'codex', prompt: 'hi', cwd: root });
     assert.equal(brokerErr.isError, true);
     assert.equal(brokerErr.structuredContent?.code, 'BROKER_UNAVAILABLE');
     assert.match(String(brokerErr.structuredContent?.next), /logs[\\/]broker\.log/);
@@ -733,5 +733,69 @@ test('9. inbox include_read, list host alive status, dead host message_send erro
     await clientA.close().catch(() => undefined);
     await mgrA.shutdown().catch(() => undefined);
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('spawn and list show each worker\'s cwd, a host must pass one, and a spawn_many that starts nothing is an error without a team', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agentmux-contract-cwd-')));
+  const bin = join(root, 'bin');
+  const cwd = join(root, 'repo');
+  await mkdir(bin);
+  await mkdir(cwd);
+  await writeFakeCommand(bin, 'codex', fakeCodexScript());
+  const oldPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + dirname(process.execPath);
+  t.after(() => { if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath; });
+  const store = new StateStore(join(root, 'state.json'));
+  const manager = await AgentManager.create(store, undefined);
+  const client = await connect(manager);
+  try {
+    const missing = await client.call('spawn', { provider: 'codex', prompt: 'review' });
+    assert.equal(missing.isError, true);
+    assert.equal(missing.structuredContent?.code, 'INVALID_INPUT');
+    assert.match(String(missing.structuredContent?.next), /absolute path of the project folder/);
+    const relative = await client.call('spawn', { provider: 'codex', prompt: 'review', cwd: 'repo' });
+    assert.equal(relative.isError, true);
+    assert.equal(relative.structuredContent?.code, 'INVALID_INPUT');
+    assert.equal(Object.keys((await store.load()).agents).length, 0);
+
+    const spawned = await client.call('spawn', { provider: 'codex', prompt: 'review', cwd, access: 'read-only' });
+    assert.equal(spawned.isError, false);
+    assert.equal(spawned.data.cwd, cwd);
+    await waitTerminal(manager, spawned.data.job);
+    const listed = await client.call('list');
+    assert.equal(listed.data.find((w: { id: string }) => w.id === spawned.data.agent).cwd, cwd);
+
+    const many = await client.call('spawn_many', { agents: [
+      { provider: 'codex', prompt: 'a', cwd, access: 'read-only' },
+      { provider: 'codex', prompt: 'b', cwd, access: 'read-only' },
+    ] });
+    assert.equal(many.isError, false);
+    assert.deepEqual(many.data.jobs.map((j: { cwd: string }) => j.cwd), [cwd, cwd]);
+    for (const job of many.data.jobs) await waitTerminal(manager, job.job);
+
+    // Nothing could start: an error with the usual shape and every item's error, and no empty team.
+    const teamsBefore = Object.keys((await store.load()).teams);
+    const none = await client.call('spawn_many', { agents: [
+      { provider: 'codex', prompt: 'a', cwd: join(root, 'missing-a'), access: 'read-only' },
+      { provider: 'codex', prompt: 'b', cwd: join(root, 'missing-b'), access: 'read-only' },
+    ] });
+    assert.equal(none.isError, true);
+    assert.deepEqual(none.data, none.structuredContent);
+    assert.deepEqual(Object.keys(none.data).sort(), ['code', 'error', 'errors', 'next']);
+    assert.match(none.data.error, /No worker was started/);
+    assert.equal(none.data.errors.length, 2);
+    assert.deepEqual(none.data.errors.map((e: { index: number }) => e.index), [0, 1]);
+    for (const e of none.data.errors) assert.deepEqual(Object.keys(e).sort(), ['code', 'error', 'index', 'next']);
+    assert.deepEqual(Object.keys((await store.load()).teams), teamsBefore);
+
+    // A batch a host sent without cwd is refused whole, with the code and next step of that refusal.
+    const missingCwd = await client.call('spawn_many', { agents: [{ provider: 'codex', prompt: 'a' }, { provider: 'codex', prompt: 'b' }] });
+    assert.equal(missingCwd.isError, true);
+    assert.equal(missingCwd.structuredContent?.code, 'INVALID_INPUT');
+    assert.deepEqual(Object.keys((await store.load()).teams), teamsBefore);
+  } finally {
+    await client.close();
+    await manager.shutdown();
   }
 });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { appendEvent } from './events.js';
 import { agentmuxHome, StateStore } from './state.js';
 import {
@@ -343,6 +343,51 @@ export function chooseWorkspace(
   if (requested === 'shared' || requested === 'worktree') return requested;
   if (access === 'read-only') return 'shared';
   return hasRunningSharedWriter ? 'worktree' : 'shared';
+}
+
+/** Where a folder really is: its real path, and the top folder of the git repository around it (none outside git). */
+export interface FolderIdentity {
+  real: string;
+  gitRoot?: string;
+}
+
+/** The real path and git root of a folder. Never throws: a folder that cannot be read keeps its resolved path and no git root. */
+export async function folderIdentity(dir: string): Promise<FolderIdentity> {
+  const real = await realpath(resolve(dir)).catch(() => resolve(dir));
+  try {
+    const top = await git(['-C', real, 'rev-parse', '--show-toplevel']);
+    if (top) return { real, gitRoot: await realpath(top).catch(() => resolve(top)) };
+  } catch {
+    // Not a git repository (or git is not installed): the folder is not isolatable.
+  }
+  return { real };
+}
+
+/** folderIdentity that asks git once per folder. */
+export function folderIdentityCache(): (dir: string) => Promise<FolderIdentity> {
+  const known = new Map<string, Promise<FolderIdentity>>();
+  return (dir) => {
+    const key = resolve(dir);
+    let found = known.get(key);
+    if (!found) known.set(key, found = folderIdentity(key));
+    return found;
+  };
+}
+
+function samePath(a: string, b: string): boolean {
+  return relative(a, b) === '';
+}
+
+function pathContains(outer: string, inner: string): boolean {
+  const rel = relative(outer, inner);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+/** Whether two writers in these folders would write over each other. In git that is the same repository
+ * (its root, not the folder); where either folder is outside git, one folder is the other or holds it. */
+export function writersConflict(a: FolderIdentity, b: FolderIdentity): boolean {
+  if (a.gitRoot && b.gitRoot) return samePath(a.gitRoot, b.gitRoot);
+  return pathContains(a.real, b.real) || pathContains(b.real, a.real);
 }
 
 export async function createWorktree(

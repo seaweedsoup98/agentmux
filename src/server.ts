@@ -40,7 +40,7 @@ function text(value: unknown) {
 }
 
 /** Every tool error has one shape, as text for the model and as structured content. */
-function toolErrorResult(payload: ToolErrorPayload) {
+function toolErrorResult(payload: ToolErrorPayload & { errors?: unknown[] }) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload, isError: true as const };
 }
 
@@ -138,13 +138,13 @@ const spawnFields = {
 const spawnHelp: Record<keyof typeof spawnFields, string> = {
   provider: 'Agent kind.',
   prompt: 'The task.',
-  access: 'Default: workspace-write; read-only under a read-only parent.',
+  access: 'Never above the parent\'s. Default: workspace-write; read-only under a read-only parent.',
   model: 'Default: the registered one.',
   effort: 'Default: the role\'s, else the registered one.',
   name: 'Unique among live workers; usable as agent_id. Default: none.',
   role: 'Role defaults match it exactly. Default: none.',
-  cwd: 'Default: the caller\'s folder.',
-  workspace: 'Default: auto (a worktree if another writer shares cwd).',
+  cwd: 'Absolute; required from a host. Default: the parent\'s folder.',
+  workspace: 'Default: auto (a worktree if another writer is in the same repo).',
   team: 'Team id or name to join. Default: the parent\'s.',
   turn_timeout_ms: 'Per turn. Default: 1800000, or the parent\'s.',
   timeout_ms: 'Old name of turn_timeout_ms. Default: none.',
@@ -220,7 +220,7 @@ export function buildServer(manager: AgentManager): McpServer {
     });
   };
   // The model and thought level the worker was started with (registry defaults apply when none was named).
-  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, worktree: agent.worktreePath });
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, cwd: agent.cwd, worktree: agent.worktreePath });
 
   server.registerTool('message_send', {
     // On a worker the server itself keeps the worker inside its access ceiling.
@@ -279,7 +279,16 @@ export function buildServer(manager: AgentManager): McpServer {
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
       const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, ...toolErrorPayload(r.cause ?? r.error) }]);
       const ok = results.flatMap(r => r.ok ? [r] : []);
-      if (!ok.length) return text({ jobs: [], errors });
+      if (!ok.length) {
+        // Nothing started: an error, not an empty success. One code and next step when every item failed alike.
+        const same = errors.every(e => e.code === errors[0].code && e.next === errors[0].next);
+        return toolErrorResult({
+          error: 'No worker was started: ' + (errors.length === 1 ? errors[0].error : errors.length + ' items failed (see errors).'),
+          code: same ? errors[0].code : 'FAILED',
+          next: same ? errors[0].next : 'Fix what each item in errors names, then retry.',
+          errors,
+        });
+      }
       const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
       const extra = errors.length ? { errors } : {};
       const d = await dispatched(ok.map(r => r.job.id), ctx as never, started, wake === 'each');
@@ -320,7 +329,7 @@ export function buildServer(manager: AgentManager): McpServer {
     try {
       return text((await manager.listSessions()).map(s => s.kind === 'external'
         ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent })
-        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
+        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, cwd: s.worktreeCleanedAt ? s.baseCwd ?? s.cwd : s.cwd, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
     } catch (error) { return failure(error); }
   });
 
