@@ -64,7 +64,7 @@ test('the tool list stays small and annotates read-only host tools', async () =>
   const client = await connect({});
   try {
     const { tools } = await client.request('tools/list', {});
-    assert.deepEqual(tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'providers',
+    assert.deepEqual(tools!.map(t => t.name).sort(), ['cancel', 'inbox', 'kill', 'list', 'message_send', 'providers',
       'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
     const readOnlyTools = tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort();
     assert.deepEqual(readOnlyTools, ['inbox', 'list', 'providers', 'wait']);

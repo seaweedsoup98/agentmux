@@ -108,7 +108,7 @@ An unknown or ambiguous model name, or a level the model does not offer, is aske
 ```text
    Codex / Claude Code / Antigravity      <- the UI you already use
                    |
-                   |  MCP, 12 tools
+                   |  MCP, 13 tools
                    v
                agentmux
                    |

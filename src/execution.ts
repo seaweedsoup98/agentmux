@@ -29,8 +29,13 @@ export class LocalExecutionController implements ExecutionController {
     await this.runtime.submit(request);
   }
 
-  async cancel(jobId: string): Promise<void> {
+  async cancel(jobId: string, waitMs?: number): Promise<void> {
     this.runtime.cancel(jobId);
+    if (waitMs) await this.runtime.waitForRun(jobId, waitMs);
+  }
+
+  async closeAgents(agentIds: string[], waitMs?: number): Promise<void> {
+    await this.runtime.closeAgents(agentIds, waitMs);
   }
 
   async status(): Promise<ExecutionStatus> {

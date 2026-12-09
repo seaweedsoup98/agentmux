@@ -111,7 +111,7 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
   // Observers (tray polls, doctor, status, provider and model checks) do not keep an idle broker
   // alive: only work counts as activity. The next job starts a broker again, and a broker with
   // pending work never stops anyway.
-  if (request.type === 'run' || request.type === 'cancel') lastRequestAt = Date.now();
+  if (request.type === 'run' || request.type === 'cancel' || request.type === 'close-agents') lastRequestAt = Date.now();
 
   if (request.token !== token) {
     reply(socket, { id: request.id, ok: false, error: 'Unauthorized broker request' });
@@ -135,7 +135,14 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
     }
     if (request.type === 'cancel') {
       const canceled = runtime.cancel(request.jobId);
-      reply(socket, { id: request.id, ok: true, owner, canceled });
+      const ended = waitMs(request.waitMs) ? await runtime.waitForRun(request.jobId, waitMs(request.waitMs)) : undefined;
+      reply(socket, { id: request.id, ok: true, owner, canceled, ...(ended === undefined ? {} : { ended }) });
+      return;
+    }
+    if (request.type === 'close-agents') {
+      if (!Array.isArray(request.agentIds) || !request.agentIds.every((id) => typeof id === 'string')) throw new Error('Invalid agent ids');
+      const ended = await runtime.closeAgents(request.agentIds, waitMs(request.waitMs));
+      reply(socket, { id: request.id, ok: true, owner, ended });
       return;
     }
     if (request.type === 'providers') {
@@ -170,6 +177,11 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
       error: message,
     });
   }
+}
+
+/** A requested wait for processes to end, at most a minute. */
+function waitMs(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(value, 60_000) : 0;
 }
 
 function reply(socket: net.Socket, response: BrokerResponse): void {

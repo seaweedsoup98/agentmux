@@ -23,6 +23,7 @@ import {
   trayStartAction,
   trayUninstallAction,
 } from '../tray-cli.js';
+import { CANCEL_COMMAND } from './cancel.js';
 import { EXIT_OK } from './exit-codes.js';
 import {
   runBrokerStopHandler,
@@ -495,6 +496,7 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) => runBrokerStopHandler(ctx.io),
     },
     WAIT_COMMAND,
+    CANCEL_COMMAND,
     {
       path: ['usage'],
       summary: 'Manage Claude Code quota statusline capture',

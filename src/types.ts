@@ -275,7 +275,10 @@ export interface ExecutionController {
   /** Connect to (or start) the execution owner. Called before a job is recorded, so a failure records nothing. */
   prepare?(): Promise<ExecutionOwner>;
   submit(request: ExecutionRequest): Promise<void>;
-  cancel(jobId: string): Promise<void>;
+  /** Ask the owner to end a running job's turn. With waitMs, resolve once that run has ended, or after waitMs. */
+  cancel(jobId: string, waitMs?: number): Promise<void>;
+  /** Close the agent processes kept for these stopped workers. With waitMs, resolve once they have exited, or after waitMs. */
+  closeAgents?(agentIds: string[], waitMs?: number): Promise<void>;
   status(): Promise<ExecutionStatus>;
   shutdown(): Promise<void>;
   providers?(options?: import('./provider-health.js').ProviderHealthOptions): Promise<import('./provider-health.js').RuntimeProviderHealth[]>;

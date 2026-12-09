@@ -4,22 +4,23 @@
 
 ## MCP tools
 
-The MCP server exposes 12 tools (about 2k tokens of definitions):
+The MCP server exposes 13 tools (about 2k tokens of definitions):
 
 - `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
 - `send` — continue the same provider-native conversation; the reply arrives the same way
 - `wait` — block up to 45 seconds for jobs (only for `continuation: "wait"` or an overdue result); returns each result or the current activity
 - `list` — list your workers and named host sessions
-- `kill` — cancel a worker's running and queued work and stop it, along with the workers it started
+- `cancel` — stop a running turn, by job id or by worker; the worker stays and its next `send` continues the same native session
+- `kill` — stop a worker for good, with its running and queued work and the workers it started; waits up to 10 seconds for them to end and lists the workers stopped with it
 - `recover` — explicitly retry, resume or hand off an interrupted job (see [Recovery](operations.md#provider-compatibility-and-recovery))
 - `message_send` / `inbox` — messages between workers, their parent (`"parent"`) and named hosts; `inbox` marks what it returns as read (`include_read` shows the newest 50 read ones again)
 - `session_register` — optionally name an independently opened host for messaging
 - `providers` — registered agents with their default model and effort, models and effort levels; install, sign-in and cooldown state, and remaining quota with `usage=true`
 - `workspace` — status, diff, apply or clean up a worker's isolated worktree (see [Workspace isolation](access.md#workspace-isolation))
 
-Every argument's description says its default. A worker's `name` stands for its id in `send`, `message_send`, `kill`, `recover` and `workspace`; no two live workers you can see share one. Host session names are looked up apart from worker names.
+Every argument's description says its default. A worker's `name` stands for its id in `send`, `message_send`, `cancel`, `kill`, `recover` and `workspace`; no two live workers you can see share one. Host session names are looked up apart from worker names.
 
-Replies are compact JSON: a finished job is its response (or error and recovery action), its native session ID and any warnings; a running job is one activity line. A failed call returns `isError` with `{ error, code, next }`: `code` is one of `INVALID_INPUT`, `NOT_FOUND`, `AMBIGUOUS_NAME`, `DUPLICATE_NAME`, `PERMISSION_DENIED`, `SELF_SEND`, `HOST_DEAD`, `SESSION_CONFLICT`, `AGENT_DISABLED`, `BROKER_UNAVAILABLE`, `JOB_NOT_STARTED` or `FAILED`, and `next` says what to do. A model or agent the user must choose, or an agent kind that is not registered, is not an error: the reply is `status: needs_input` and nothing starts. `agentmux doctor` and `agentmux agents list` cover diagnostics and model catalogs from the command line.
+Replies are compact JSON: a finished job is its response (or error and recovery action), its native session ID and any warnings; a running job is one activity line. A failed call returns `isError` with `{ error, code, next }`: `code` is one of `INVALID_INPUT`, `NOT_FOUND`, `AMBIGUOUS_NAME`, `DUPLICATE_NAME`, `PERMISSION_DENIED`, `SELF_SEND`, `HOST_DEAD`, `SESSION_CONFLICT`, `AGENT_DISABLED`, `BROKER_UNAVAILABLE`, `JOB_NOT_STARTED`, `NOT_RUNNING`, `AGENT_STOPPED`, `RECOVERY_REQUIRED`, `NOT_RECOVERABLE`, `EFFECTS_NOT_CHECKED` or `FAILED`, and `next` says what to do. A model or agent the user must choose, or an agent kind that is not registered, is not an error: the reply is `status: needs_input` and nothing starts. `agentmux doctor` and `agentmux agents list` cover diagnostics and model catalogs from the command line.
 
 ## How results arrive
 
@@ -180,6 +181,7 @@ agentmux setup           MCP and skills for installed hosts, register each agent
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux broker stop     Stop an idle broker of any version; list a busy one's jobs
 agentmux wait <job...> [--any] [--timeout <duration>] [--state F]   Block until the jobs finish, then print their results
+agentmux cancel <job or worker> [--json]   Stop a running turn; the worker stays
 agentmux usage capture-claude [--quiet]   Claude statusline feed (stdin JSON)
 agentmux usage claude-statusline install|remove|status   Set or remove the AgentMux statusline in Claude Code
 agentmux plugins [install|status]    Optional native plugins

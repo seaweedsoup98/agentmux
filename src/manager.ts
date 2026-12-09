@@ -26,11 +26,11 @@ import * as spawning from './manager/spawn.js';
 import * as turns from './manager/turns.js';
 import * as worktrees from './manager/worktrees.js';
 import type { SpawnManyResult, SpawnOptions, TeamCreateOptions } from './manager/spawn.js';
-import type { RecoverOptions } from './manager/turns.js';
+import type { KillResult, RecoverOptions } from './manager/turns.js';
 import type { EventsOptions, InboxOptions, WaitOptions } from './manager/mail.js';
 
 export type { SpawnOptions, TeamCreateOptions } from './manager/spawn.js';
-export type { RecoverOptions } from './manager/turns.js';
+export type { KillResult, RecoverOptions } from './manager/turns.js';
 export type { InboxOptions, EventsOptions } from './manager/mail.js';
 export type { WorkspaceApplyOptions, WorkspaceDiffOptions } from './manager/worktrees.js';
 
@@ -259,8 +259,14 @@ export class AgentManager {
     return mail.list(this.ctx);
   }
 
-  kill(agentId: string): Promise<AgentSession> {
+  /** Stop a worker for good, with the workers it started; waits up to 10 s for their processes. */
+  kill(agentId: string): Promise<KillResult> {
     return turns.kill(this.ctx, agentId);
+  }
+
+  /** Stop one turn (a job, or a worker's running turn); the worker stays. Waits up to 10 s for it to end. */
+  cancel(target: string): Promise<{ job: AgentJob; ended: boolean }> {
+    return turns.cancel(this.ctx, target);
   }
 }
 

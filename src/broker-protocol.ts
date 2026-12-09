@@ -53,7 +53,10 @@ export function compareVersions(a: string | undefined, b: string | undefined): n
 export type BrokerRequest =
   | { id: string; token: string; type: 'hello' }
   | { id: string; token: string; type: 'run'; request: ExecutionRequest }
-  | { id: string; token: string; type: 'cancel'; jobId: string }
+  /** waitMs (AgentMux 0.7): answer once the job's run has ended, or after waitMs. Older brokers answer at once. */
+  | { id: string; token: string; type: 'cancel'; jobId: string; waitMs?: number }
+  /** AgentMux 0.7: close the agent processes kept for stopped workers; older brokers reject it and close them on their own. */
+  | { id: string; token: string; type: 'close-agents'; agentIds: string[]; waitMs?: number }
   | { id: string; token: string; type: 'status' }
   | { id: string; token: string; type: 'providers'; options?: ProviderHealthOptions }
   | { id: string; token: string; type: 'models'; provider: ProviderName; query?: string }
@@ -69,6 +72,8 @@ export interface BrokerResponse {
   entry?: string;
   activeJobs?: number;
   canceled?: boolean;
+  /** cancel and close-agents with waitMs: whether the run or the processes ended within it. */
+  ended?: boolean;
   stopped?: boolean;
   /** stop-idle: idle worker processes closed with the broker (AgentMux 0.7 and later). */
   closedWorkers?: number;

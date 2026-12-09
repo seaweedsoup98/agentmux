@@ -335,15 +335,29 @@ export function buildServer(manager: AgentManager): McpServer {
     } catch (error) { return failure(error); }
   });
 
+  server.registerTool('cancel', {
+    description: 'Stop a running turn. The worker stays; send continues its session.',
+    inputSchema: listed(z.object({ job_id: z.string().min(1).describe('Job id, or worker id or name.') })),
+  }, async ({ job_id }) => {
+    try {
+      const { job, ended } = await manager.cancel(job_id);
+      return text({ ...brief(job), ...(ended ? {} : { note: 'Still ending after 10 s; list shows when it has.' }) });
+    } catch (error) { return failure(error); }
+  });
+
   server.registerTool('kill', {
-    description: 'Cancel a worker\'s running and queued work and stop it.',
+    description: 'Stop a worker for good, with the workers it started. Waits up to 10 s.',
     inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.') })),
   }, async ({ agent_id }) => {
-    try { const agent = await manager.kill(agent_id); return text({ agent: agent.id, status: agent.status }); } catch (error) { return failure(error); }
+    try {
+      const { agent, children, stillRunning } = await manager.kill(agent_id);
+      return text(clean({ agent: agent.id, status: agent.status, children: children.length ? children : undefined,
+        still_running: stillRunning.length ? stillRunning : undefined }));
+    } catch (error) { return failure(error); }
   });
 
   server.registerTool('recover', {
-    description: 'Recover an interrupted job: retry (confirmed pre-launch failures only), resume (prompt: the remaining work) or handoff (new native session). Never replay blindly; set effects_checked after inspecting what the job did.',
+    description: 'Recover a failed, blocked or canceled job: retry (only if it never started), resume (same session) or handoff (new session). Set effects_checked after inspecting what it did.',
     inputSchema: listed(z.object({
       job_id: z.string().min(1).describe('Job id, or a worker id or name (its blocked or latest job).'),
       mode: z.enum(['retry', 'resume', 'handoff']).describe('How to recover.'),
@@ -355,7 +369,7 @@ export function buildServer(manager: AgentManager): McpServer {
   }, async ({ job_id, mode, prompt, provider, model, effects_checked }, ctx) => {
     try {
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
-      return text({ ...brief(job), ...await dispatched([job], ctx as never) });
+      return text({ ...brief(job), recovery_of: job.recoveryOf, ...await dispatched([job], ctx as never) });
     } catch (error) { return failure(error); }
   });
 

@@ -344,10 +344,10 @@ test('3 & 6. tool errors use { error, code, next }, unregistered agents return n
   assert.doesNotMatch(emptyCandidatesInstr, /candidates/i);
 
   // An error thrown without a code keeps its message and still has a code and a next step.
-  const plain = toolErrorPayload(new Error('Agent is stopped'));
+  const plain = toolErrorPayload(new Error('State file is locked'));
   assert.deepEqual(Object.keys(plain).sort(), ['code', 'error', 'next']);
   assert.equal(plain.code, 'FAILED');
-  assert.equal(plain.error, 'Agent is stopped');
+  assert.equal(plain.error, 'State file is locked');
   assert.ok(plain.next.length > 0);
 });
 

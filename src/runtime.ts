@@ -36,7 +36,10 @@ export class JobRuntime {
   private scanning = false;
   private closing = false;
   private scanTimer?: ReturnType<typeof setInterval>;
-  private readonly scheduled = new Set<string>();
+  /** Runs this owner started, by job id: a cancel that waits for the run to end awaits it. */
+  private readonly scheduled = new Map<string, Promise<void>>();
+  /** Agent processes being closed, by worker: the scheduler and a kill share one close. */
+  private readonly closingAgents = new Map<string, Promise<void>>();
   private readonly registry = new ProviderRegistry();
   private readonly usageProbes = new Map<ProviderName,Promise<UsageProbe>>();
 
@@ -92,6 +95,30 @@ export class JobRuntime {
     return Object.values(this.transports).some((t) => t?.cancel(jobId));
   }
 
+  /** Wait up to waitMs for this owner's run of a job to end: true once it has (or none runs here). */
+  async waitForRun(jobId: string, waitMs: number): Promise<boolean> {
+    const run = this.scheduled.get(jobId);
+    return run ? within(run, waitMs) : true;
+  }
+
+  /** Close the agent processes kept for these stopped workers. With waitMs, true once they have
+   * exited, false when the time passed first. */
+  async closeAgents(agentIds: string[], waitMs = 0): Promise<boolean> {
+    const closing = Promise.all(agentIds.map((id) => this.closeAgent(id)));
+    return waitMs ? within(closing, waitMs) : true;
+  }
+
+  private closeAgent(agentId: string): Promise<void> {
+    let closing = this.closingAgents.get(agentId);
+    if (!closing) {
+      closing = Promise.all(Object.values(this.transports).map((t) => t?.closeAgent(agentId).catch(() => undefined)))
+        .then(() => undefined)
+        .finally(() => { this.closingAgents.delete(agentId); });
+      this.closingAgents.set(agentId, closing);
+    }
+    return closing;
+  }
+
   startScheduler(): void {
     if (this.scanTimer || this.closing) return;
     this.scanTimer = setInterval(() => { void this.scan(); }, 500);
@@ -131,7 +158,7 @@ export class JobRuntime {
             (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.cancel(job.id);
       }
       for (const agent of Object.values(state.agents)) {
-        if (agent.status === 'stopped' && agent.transport && agent.transport !== 'cli') void this.transports[agent.transport]?.closeAgent(agent.id);
+        if (agent.status === 'stopped' && agent.transport && agent.transport !== 'cli') void this.closeAgent(agent.id);
       }
       const seen = new Set<string>();
       // Insertion order is preserved by the JSON store and transactions.
@@ -142,12 +169,11 @@ export class JobRuntime {
         if (!agent || agent.status === 'stopped' || agent.recoveryRequired || agent.blockedByJobId || !job.request ||
             !this.ownsQueued(job) || this.scheduled.has(job.id) ||
             (agent.activeJobId && agent.activeJobId !== job.id)) continue;
-        this.scheduled.add(job.id);
         const request = { agentId: job.agentId, jobId: job.id, ...job.request };
-        void this.execute(request).finally(() => {
+        this.scheduled.set(job.id, this.execute(request).finally(() => {
           this.scheduled.delete(job.id);
           void this.scan();
-        }).catch(() => undefined);
+        }).catch(() => undefined));
       }
     } catch {
       // A transient state read must not kill the scheduler.
@@ -161,6 +187,7 @@ export class JobRuntime {
     let cancelMonitor: ReturnType<typeof setInterval> | undefined;
     let failureProvider: AgentSession['provider'] | undefined;
     let checkpoint: JobCheckpoint = { launchAttempted: false, updatedAt: new Date().toISOString() };
+    let canceledNote: string | undefined;
 
     try {
       let prepared = await this.store.transaction((state) => {
@@ -190,6 +217,7 @@ export class JobRuntime {
         job.provider = agent.provider;
         job.activity={label:'checking provider',at:job.startedAt};
         job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
+        if (!firstRun && (!agent.transport || agent.transport === 'cli')) canceledNote = canceledTurnNote(state, job);
         appendEvent(state, {
           type: 'job.started',
           createdAt: job.startedAt,
@@ -271,7 +299,7 @@ export class JobRuntime {
         ? await claudeWorkerMcpConfig(this.store.path) : {};
       const mcpConfig = workerMcp.path;
       const runRequest: RunRequest = {
-        prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
         ...(mcpConfig ? { mcpConfig } : {}),
       };
       const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
@@ -691,6 +719,30 @@ export class JobRuntime {
     // recorded as unknown (like the CLI path) rather than as an agent failure.
     await Promise.all(Object.values(this.transports).map((t) => t?.closeAll().catch(() => undefined)));
   }
+}
+
+/** Whether a promise settles within ms. */
+function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    const done = () => { clearTimeout(timer); resolve(true); };
+    promise.then(done, done);
+  });
+}
+
+/** A CLI session keeps the request of a canceled turn but not its unfinished answer (Claude Code, tried
+ * on Windows). The next turn says so, with what AgentMux captured of that answer. */
+function canceledTurnNote(state: AgentmuxState, job: AgentJob): string | undefined {
+  let previous: AgentJob | undefined;
+  for (const other of Object.values(state.jobs)) {
+    if (other.id === job.id) break;
+    if (other.agentId === job.agentId && other.startedAt) previous = other;
+  }
+  if (previous?.status !== 'canceled' || !previous.checkpoint?.launchAttempted) return undefined;
+  const partial = previous.checkpoint.partialResponse?.trim();
+  return '[AgentMux: your previous turn was canceled before it finished.' + (partial
+    ? ' This session did not keep what you had written so far, which was:]\n' + partial.slice(-4096) + '\n[End of the canceled turn.]'
+    : ']') + '\n\n';
 }
 
 function defaultTransports(): Partial<Record<'acp' | 'app-server', TurnTransport>> {
