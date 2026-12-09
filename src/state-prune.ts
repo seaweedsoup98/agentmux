@@ -27,11 +27,13 @@ export const RETENTION = {
 
 const age = (now: number, at?: string) => (at ? now - Date.parse(at) : 0);
 
+/** Returns the ids of the jobs it removed, whose body files (job-body.ts) go with them. */
 export function pruneState(
   state: AgentmuxState,
   now = Date.now(),
   hostAlive: (host: HostSession) => boolean = hostProcessPresent,
-): void {
+): string[] {
+  const jobs = Object.keys(state.jobs);
   // Workers first: their jobs and inbox go with them.
   pruneWorkers(state, now);
   pruneJobs(state, now);
@@ -46,6 +48,7 @@ export function pruneState(
 
   pruneTeams(state, now);
   pruneHosts(state, now, hostAlive);
+  return jobs.filter((id) => !Object.hasOwn(state.jobs, id));
 }
 
 function hasWorktree(agent: AgentSession): boolean {

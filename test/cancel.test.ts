@@ -36,7 +36,7 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, prompt, id, pid
 if (prompt.includes('FAIL')) { console.error('boom'); process.exit(1); }
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: id }));
 if (prompt.includes('SLOW')) {
-  console.log(JSON.stringify({ type: 'assistant', session_id: id, message: { content: [{ type: 'text', text: 'half of the answer' }, { type: 'tool_use', id: 't1', name: 'Read', input: {} }] } }));
+  console.log(JSON.stringify({ type: 'assistant', session_id: id, message: { content: [{ type: 'text', text: prompt.includes('LONG') ? 'L'.repeat(5000) + ' tail of the long answer' : 'half of the answer' }, { type: 'tool_use', id: 't1', name: 'Read', input: {} }] } }));
   setTimeout(() => {}, 120000);
 } else {
   console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: id, result: 'done' }));
@@ -144,6 +144,24 @@ test('CLI: cancel ends the turn, the worker stays, and the next send resumes its
     const third = await x.manager.send('writer', 'one more');
     assert.equal((await terminal(x, third.id)).status, 'succeeded');
     assert.equal((await calls(x)).at(-1)!.prompt, 'one more');
+  });
+});
+
+test('CLI: the next turn gets the whole unfinished answer of a canceled turn, which the state keeps only the head of', async () => {
+  await fixture(async (x) => {
+    const { job } = await x.manager.spawn({ provider: 'claude', cwd: x.cwd, prompt: 'SLOW LONG task', access: 'read-only', name: 'long' });
+    await writing(x, job.id);
+    const whole = 'L'.repeat(5000) + ' tail of the long answer';
+    const canceled = await x.manager.cancel('long');
+    assert.equal(canceled.job.response, whole, 'cancel returns the whole partial answer');
+    const stored = (await x.store.load()).jobs[job.id];
+    assert.equal(stored.checkpoint?.partialResponse, 'L'.repeat(400));
+    assert.equal(stored.body?.chars['checkpoint.partialResponse'], whole.length);
+    const next = await x.manager.send('long', 'continue please');
+    assert.equal((await terminal(x, next.id)).status, 'succeeded');
+    const resumed = (await calls(x)).at(-1)!;
+    assert.match(resumed.prompt, /^\[AgentMux: your previous turn was canceled before it finished\./);
+    assert.ok(resumed.prompt.includes('L tail of the long answer\n[End of the canceled turn.]'), 'the note carries the end of the answer');
   });
 });
 

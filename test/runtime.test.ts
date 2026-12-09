@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
+import { fullJob } from '../src/job-body.js';
 import { JobRuntime } from '../src/runtime.js';
 import { StateStore } from '../src/state.js';
 import { writeFakeCommand } from './helpers.js';
@@ -294,8 +295,11 @@ main().catch((err) => { console.error(err); process.exitCode = 1; });
     assert.equal(job?.failure?.code, 'QUOTA_EXHAUSTED');
     assert.equal(job?.failure?.source, 'structured');
     assert.equal(job?.nativeSessionId, 'claude-fail-stream');
-    assert.equal(job?.stderr?.includes('EARLY_STDERR_HEAD'), false);
-    assert.equal(job?.stderr?.includes('LATE_STDERR_TAIL'), true);
+    // The state keeps the head of the stderr tail; its file has all of it.
+    assert.equal(job?.stderr?.length, 400);
+    const stderr = (await fullJob(store, job!)).stderr;
+    assert.equal(stderr?.includes('EARLY_STDERR_HEAD'), false);
+    assert.equal(stderr?.includes('LATE_STDERR_TAIL'), true);
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in previousEnv)) delete process.env[key];
     Object.assign(process.env, previousEnv);

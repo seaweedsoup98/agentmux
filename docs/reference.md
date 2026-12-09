@@ -201,7 +201,7 @@ agentmux tray uninstall | start
 | Variable | Effect |
 | --- | --- |
 | `AGENTMUX_HOME` | Directory for state, worktrees, settings and `logs/broker.log` (default `~/.agentmux`) |
-| `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json` and `agents.json` sit in its folder) |
+| `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json`, `agents.json` and `jobs/` sit in its folder) |
 | `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job |
 | `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
 | `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) |

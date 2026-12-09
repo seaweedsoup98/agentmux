@@ -1,6 +1,7 @@
 // Messages, inbox, wait, and the read-only views: status, result, list, events.
 import { appendEvent } from '../events.js';
-import { readableMessage } from '../delivery.js';
+import { readableMessage, readableMessages } from '../delivery.js';
+import { fullJob } from '../job-body.js';
 import { findHostById, findHostByName, hostProcessPresent, nameKey } from '../host-sessions.js';
 import { describeJob, type JobProgress } from '../progress.js';
 import { ToolError } from '../tool-error.js';
@@ -182,8 +183,8 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
     const state=await ctx.store.load(),target=resolveInboxTarget(ctx,state,options.agentId);
     const messages=selectInbox(state,target,unreadOnly);
     if(messages.length){
-      if(!options.markRead||!messages.some((m)=>!m.readAt))return messages.map(m=>readableMessage(state,m));
-      return ctx.store.transaction(fresh=>{
+      if(!options.markRead||!messages.some((m)=>!m.readAt))return readableMessages(ctx.store,state,messages);
+      const read=await ctx.store.transaction(fresh=>{
         const id=resolveInboxTarget(ctx,fresh,options.agentId);
         const selected=selectInbox(fresh,id,unreadOnly);
         const now=new Date().toISOString();
@@ -194,8 +195,9 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
               actorAgentId:resolveActor(ctx,fresh),messageId:message.id});
           }
         }
-        return selected.map(m=>readableMessage(fresh,m));
+        return {state:fresh,selected};
       });
+      return readableMessages(ctx.store,read.state,read.selected);
     }
     const remaining=deadline-Date.now();
     if(remaining<=0)return [];
@@ -204,7 +206,7 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
 }
 
 export async function acknowledgeMessages(ctx: ManagerContext, messageIds: string[]): Promise<AgentMessage[]> {
-  return ctx.store.transaction((state) => {
+  const read = await ctx.store.transaction((state) => {
     const caller = resolveCaller(ctx, state);
     const now = new Date().toISOString();
     const messages = messageIds.map((messageId) => {
@@ -227,10 +229,11 @@ export async function acknowledgeMessages(ctx: ManagerContext, messageIds: strin
           messageId: message.id,
         });
       }
-      return readableMessage(state, message);
+      return message;
     });
-    return messages;
+    return { state, messages };
   });
+  return readableMessages(ctx.store, read.state, read.messages);
 }
 
 /** The event log (events.jsonl). Diagnostic: no MCP tool and no delivery path reads it. */
@@ -261,7 +264,7 @@ export async function result(ctx: ManagerContext, jobId: string): Promise<AgentJ
   if (!job) throw new ToolError('NOT_FOUND', 'Unknown job: ' + jobId, 'Use a job id that spawn, send or recover returned.');
   const agent = requireAgent(state, job.agentId);
   assertCallerCanAccessAgent(ctx, state, agent);
-  return publicJob(job);
+  return publicJob(await fullJob(ctx.store, job));
 }
 
 export async function wait(
@@ -338,12 +341,14 @@ export async function wait(
       const ended=()=>jobs.filter(job=>!isPendingJob(job)).map(job=>job.id);
       // A worker's message to the caller ends the wait too: it may be a question the worker is blocked on.
       const notes=options.markRead!==false&&unreadNotes(ctx,state).length?await takeNotes(ctx):[];
+      // The jobs that ended with their whole text (job-body.ts).
+      const whole=()=>Promise.all(stored.map(async job=>publicJob(await fullJob(ctx.store,job))));
       if(terminal||notes.length){
         if(options.markRead!==false)await markReceiptsRead(ctx,terminal?ids:ended());
-        return {jobs,timedOut:false,progress,...(notes.length?{messages:notes}:{})};
+        return {jobs:await whole(),timedOut:false,progress,...(notes.length?{messages:notes}:{})};
       }
       const remaining=deadline-Date.now();
-      if(remaining<=0){if(options.markRead!==false)await markReceiptsRead(ctx,ended());return {jobs,timedOut:true,progress};}
+      if(remaining<=0){if(options.markRead!==false)await markReceiptsRead(ctx,ended());return {jobs:await whole(),timedOut:true,progress};}
       await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
     }
   } finally {
