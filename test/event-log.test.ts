@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { receiptBody } from '../src/delivery.js';
 import { appendEvent } from '../src/events.js';
 import { AgentManager } from '../src/manager.js';
 import { rememberUsage, usageKey } from '../src/provider-health.js';
@@ -190,7 +191,8 @@ test('a terminal job event still creates the result receipt in the same transact
   const receipt = state.messages.msg_done_j_1;
   assert.equal(receipt?.toAgentId, 'h_host');
   assert.equal(receipt?.kind, 'job_result');
-  assert.match(receipt?.body ?? '', /all done/);
+  assert.equal(receipt?.body, 'codex job j_1 succeeded', 'the state keeps the head line; the output stays on the job');
+  assert.equal(receiptBody(state, receipt!), 'codex job j_1 succeeded\nall done');
   assert.deepEqual((await logLines(store.eventLogPath)).map((e) => [e.type, e.messageId]),
     [['job.succeeded', undefined], ['message.sent', 'msg_done_j_1']]);
 });

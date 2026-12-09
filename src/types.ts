@@ -32,6 +32,7 @@ export const EVENT_TYPES = [
   'message.woken',
   'message.wake_failed',
   'message.read',
+  'message.delivery_failed',
   'delegation.created',
   'delegation.accepted',
   'delegation.completed',
@@ -49,6 +50,28 @@ export type AgentEventDetailValue = string | number | boolean | null;
 
 export const DELEGATION_STATUSES = ['pending', 'active', 'completed', 'canceled'] as const;
 export type DelegationStatus = (typeof DELEGATION_STATUSES)[number];
+
+/** How a job's result (and a worker's messages) reach the host that dispatched the work, decided when
+ * the host's call returned: see host-push.ts. Only 'queue' is delivered by the execution owner. */
+export interface DeliveryRoute {
+  route: 'queue' | 'background' | 'wait';
+  /** The Codex thread a 'queue' route delivers to. */
+  threadId?: string;
+}
+
+/** The state of delivering one message to a Codex thread (route 'queue'), kept on the message. */
+export interface MessageDelivery {
+  /** The execution owner (instanceId) that is sending the message, and since when: a claim older than a minute may be taken over. */
+  claimedBy?: string;
+  claimedAt?: string;
+  attempts?: number;
+  lastError?: string;
+  /** No new attempt before this. */
+  nextAttemptAt?: string;
+  deliveredAt?: string;
+  /** The attempts ran out: the message stays unread for inbox and wait. */
+  gaveUpAt?: string;
+}
 
 export interface AgentTeam {
   id: string;
@@ -94,6 +117,8 @@ export interface AgentSession {
   recoveryRequired?: boolean;
   blockedByJobId?: string;
   latestJobId?: string;
+  /** The route of the latest job dispatched to this worker by a host: its messages to "parent" take it. */
+  delivery?: DeliveryRoute;
   createdAt: string;
   updatedAt: string;
   error?: string;
@@ -122,6 +147,8 @@ export interface AgentJob {
   warnings?: string[];
   /** Address of the caller for the durable terminal receipt. */
   replyToId?: string;
+  /** How its result reaches the host that dispatched it; absent for jobs dispatched before this was stored. */
+  delivery?: DeliveryRoute;
   /** Retained only for interrupted work, not a provider conversation dump. */
   recoveryPrompt?: string;
   recoveryOf?: string;
@@ -161,6 +188,8 @@ export interface AgentMessage {
   kind?: 'job_result';
   jobId?: string;
   jobStatus?: JobStatus;
+  /** Set while the execution owner delivers the message to a Codex thread. */
+  delivery?: MessageDelivery;
 }
 
 /** Opt-in named mailbox (or anonymous caller mailbox) per MCP connection. */

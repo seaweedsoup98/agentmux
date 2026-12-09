@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendEvent } from '../src/events.js';
 import { brief } from '../src/server.js';
+import { receiptBody } from '../src/delivery.js';
 import type { AgentmuxState } from '../src/types.js';
 
 const at = '2026-12-07T00:00:00.000Z';
@@ -38,6 +39,8 @@ test('a finished job reports what AgentMux refused, in wait replies and in its r
   state.hostSessions = { h_1: { id: 'h_1' } } as never;
   appendEvent(state, { type: 'job.succeeded', createdAt: at, agentId: 'a_w', jobId: 'j_w' });
   assert.match(state.messages.msg_done_j_w.body, /\nWarnings: AgentMux denied what read-only access does not cover: Edit README\.md/);
+  assert.match(receiptBody(state, state.messages.msg_done_j_w), /^antigravity job j_w succeeded\ndone\nWarnings: AgentMux denied/, 'a reader sees the output between the head line and the warnings');
+  assert.doesNotMatch(state.messages.msg_done_j_w.body, /done/, 'the state keeps the head line and the warnings only');
   assert.deepEqual(brief(state.jobs.j_w).warnings, [warning]);
   assert.equal(brief({ ...state.jobs.j_w, warnings: [] }).warnings, undefined);
 });

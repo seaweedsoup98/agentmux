@@ -1,8 +1,8 @@
-import { isPendingJob,type AgentmuxState } from './types.js';
+import { isPendingJob,type AgentMessage,type AgentmuxState } from './types.js';
 import { redactDiagnostic } from './compatibility.js';
 import { appendEvent } from './events.js';
 
-/** How much of a job's output a receipt carries. */
+/** How much of a job's output a receipt carries when it is read. */
 export const RECEIPT_OUTPUT_CHARS=2000;
 
 /** The note that says text was cut, and how to get all of it. */
@@ -12,7 +12,9 @@ export function truncationNote(shown:number,total:number,jobId:string):string{
 
 /** Deliver a job's outcome once the job has reached a terminal state.
  * The runtime records one durable receipt with the terminal transition.
- * No extra model call and no wake/replay. The deterministic ID deduplicates. */
+ * No extra model call and no wake/replay. The deterministic ID deduplicates.
+ * The receipt stores only its head line (and the warnings): the output stays in the job and is
+ * filled in when the receipt is read (receiptBody), so state.json does not hold it twice. */
 export function recordJobOutcome(state: AgentmuxState, jobId: string, createdAt: string): void {
   const job=state.jobs[jobId],recipient=job?.replyToId;
   // A message whose wake turn never reached the provider goes back to the inbox: the turn did not deliver it.
@@ -22,18 +24,37 @@ export function recordJobOutcome(state: AgentmuxState, jobId: string, createdAt:
     const id='msg_done_'+job.id;
     if(!state.messages[id]){
       const worker=state.agents[job.agentId];
-      const output=job.status==='succeeded'?job.response:job.error??job.failure?.message??job.checkpoint?.partialResponse;
-      // The receipt carries the first 2000 characters; the note is there only when the output was cut.
-      const whole=output?redactDiagnostic(output,Infinity):undefined;
-      const preview=whole?whole.slice(0,RECEIPT_OUTPUT_CHARS):undefined;
-      const cut=whole&&whole.length>RECEIPT_OUTPUT_CHARS?[truncationNote(RECEIPT_OUTPUT_CHARS,output!.length,job.id)]:[];
       const warnings=job.warnings?.length?['Warnings: '+redactDiagnostic(job.warnings.join(' | '),1000)]:[];
-      const body=[(job.provider??worker?.provider??'worker')+' job '+job.id+' '+job.status,
-        ...(preview?[preview]:[]),...cut,...warnings].join('\n');
+      const body=[(job.provider??worker?.provider??'worker')+' job '+job.id+' '+job.status,...warnings].join('\n');
       state.messages[id]={id,fromAgentId:job.agentId,toAgentId:recipient,teamId:worker?.teamId,
         body,createdAt,wakeRequested:false,kind:'job_result',jobId:job.id,jobStatus:job.status};
       appendEvent(state,{type:'message.sent',createdAt,teamId:worker?.teamId,
         agentId:recipient,actorAgentId:job.agentId,messageId:id,jobId:job.id,detail:{kind:'job_result',status:job.status}});
     }
   }
+}
+
+/** The text of a message as a reader sees it. A job receipt is stored as its head line (plus warnings);
+ * here the job's output is put between them: the first RECEIPT_OUTPUT_CHARS characters, and the note
+ * only when the output was cut. Any other message, and a receipt an earlier version stored with its
+ * output already in it, or whose job is gone, is returned as stored. */
+export function receiptBody(state:AgentmuxState,message:AgentMessage):string{
+  if(message.kind!=='job_result'||!message.jobId)return message.body;
+  const job=state.jobs[message.jobId];
+  if(!job)return message.body;
+  const head=message.body.split('\n',1)[0],rest=message.body.slice(head.length);
+  // What follows the head line in the new format is only the warnings line.
+  if(rest&&!rest.startsWith('\nWarnings: '))return message.body;
+  const output=job.status==='succeeded'?job.response:job.error??job.failure?.message??job.checkpoint?.partialResponse;
+  const whole=output?redactDiagnostic(output,Infinity):undefined;
+  if(!whole)return message.body;
+  const cut=whole.length>RECEIPT_OUTPUT_CHARS?['\n'+truncationNote(RECEIPT_OUTPUT_CHARS,output!.length,job.id)]:[];
+  return head+'\n'+whole.slice(0,RECEIPT_OUTPUT_CHARS)+cut.join('')+rest;
+}
+
+/** A copy of the message with its text as a reader sees it (see receiptBody). */
+export function readableMessage(state:AgentmuxState,message:AgentMessage):AgentMessage{
+  const copy=structuredClone(message);
+  copy.body=receiptBody(state,message);
+  return copy;
 }

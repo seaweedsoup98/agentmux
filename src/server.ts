@@ -25,7 +25,7 @@ const INSTRUCTIONS =
   '"wait": call wait with the job ids until they finish. ' +
   'Pass cwd, the absolute project folder. Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
   'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
-  'Report the worker\'s actual outcome, not only the job status. Workers message their parent with message_send to "parent".';
+  'Report the worker\'s actual outcome, not only the job status. A reply, a wake or a wait may carry a worker\'s own message (a question, a request): answer it with message_send to that worker. Workers message their parent with message_send to "parent".';
 
 const WORKER_INSTRUCTIONS =
   'You are an AgentMux worker. Use message_send to "parent" to report back and inbox to read messages.';
@@ -55,7 +55,7 @@ export function brief(job: AgentJob, progress?: JobProgress) {
   });
 }
 
-function message(m: AgentMessage) {
+export function messageItem(m: AgentMessage) {
   return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt, read_at: m.readAt });
 }
 
@@ -171,8 +171,6 @@ export function buildServer(manager: AgentManager): McpServer {
   (server as unknown as { createToolError(message: string): unknown }).createToolError = (message: string) =>
     toolErrorResult({ error: message, code: 'INVALID_INPUT', next: 'Fix the arguments to match the tool schema, then retry.' });
   const push = new HostPush(server, manager);
-  const previousClose = server.server.onclose;
-  server.server.onclose = () => { push.stop(); previousClose?.(); };
 
   type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; envelope?: RequestEnvelope; notify: (n: never) => Promise<void> } };
   /** How the result of dispatched jobs reaches this host. Nothing blocks here: the reply is the same shape
@@ -197,7 +195,7 @@ export function buildServer(manager: AgentManager): McpServer {
         } } as never);
       } }),
     }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0, { markRead: false }); throw error; });
-    return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])) };
+    return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])), ...(result.messages?.length ? { messages: result.messages.map(messageItem) } : {}) };
   }
   /** turn_timeout_ms, or its old name timeout_ms (0.6 hosts and skills still send it). */
   const options = ({ turn_timeout_ms, timeout_ms, ...input }: { turn_timeout_ms?: number; timeout_ms?: number } & Record<string, unknown>) => {
@@ -249,7 +247,7 @@ export function buildServer(manager: AgentManager): McpServer {
     })),
   }, async ({ wait_ms, include_read }, ctx) => {
     try {
-      return text((await manager.inbox({ unreadOnly: !include_read, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(message));
+      return text((await manager.inbox({ unreadOnly: !include_read, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(messageItem));
     } catch (error) { return failure(error); }
   });
 
@@ -310,7 +308,7 @@ export function buildServer(manager: AgentManager): McpServer {
 
   server.registerTool('wait', {
     ...readOnly,
-    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result. Marks the results it returns as read.',
+    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result. Marks the results it returns as read. Also returns early with messages workers sent you (messages; answer with message_send).',
     inputSchema: listed(z.object({
       job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
       timeout_ms: z.number().int().min(0).max(60_000).optional().describe('0 reads their state now. Default: 45000.'),
