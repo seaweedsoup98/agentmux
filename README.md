@@ -118,7 +118,7 @@ An unknown or ambiguous model name, or a level the model does not offer, is aske
 ```
 
 - The MCP server starts with your host. A small local broker owns the jobs, so work continues if the host closes, and it exits when idle.
-- Twelve small tools, about 1.5k tokens of definitions; replies are compact JSON.
+- Twelve small tools, about 2k tokens of definitions; replies are compact JSON.
 - A follow-up to a worker continues the same native conversation.
 - Workers can start their own workers, up to 4 levels deep, never with more access than their parent.
 - Jobs, messages and results live in a local state file. AgentMux stores no provider credentials.

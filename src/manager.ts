@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { loadRegistry, registryPath } from './agents.js';
 import { LocalExecutionController } from './execution.js';
 import { inspectProviderModels } from './models.js';
 import { ProviderRegistry, type ProviderHealthOptions } from './provider-health.js';
@@ -127,7 +128,8 @@ export class AgentManager {
   async providers(options: ProviderHealthOptions = {}) {
     if (this.execution.providers) return this.execution.providers(options);
     const state = await this.store.load();
-    return new ProviderRegistry().all(state, await this.store.usage(state), options);
+    const agentRegistry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
+    return new ProviderRegistry().all(state, await this.store.usage(state), options, agentRegistry);
   }
 
   async models(provider: ProviderName, query?: string) {

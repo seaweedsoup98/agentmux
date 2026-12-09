@@ -49,7 +49,8 @@ export class JobRuntime {
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
     const state=await this.store.load();
-    const health=await this.registry.all(state, await this.store.usage(state), options);
+    const agentRegistry=await loadRegistry(registryPath(this.store.path)).catch(()=>undefined);
+    const health=await this.registry.all(state, await this.store.usage(state), options, agentRegistry);
     if(!options.usage)return health;
     return Promise.all(health.map(async item=>{
       if(item.provider==='claude'||!item.executable||!item.installed||item.auth==='required')return item;

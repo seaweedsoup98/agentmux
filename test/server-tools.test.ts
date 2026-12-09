@@ -59,6 +59,7 @@ test('the tool list stays small', async () => {
     assert.deepEqual(tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'providers',
       'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
     assert.ok(JSON.stringify(tools).length < 8000, 'tool schemas cost ' + JSON.stringify(tools).length + ' characters');
+    assert.ok(!JSON.stringify(tools).includes('"$schema"'), 'no tool repeats the $schema line');
   } finally { await client.close(); }
 });
 

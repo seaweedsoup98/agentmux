@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NeedsInputError, resolveSelection } from '../src/model-policy.js';
+import { ToolError } from '../src/tool-error.js';
 import type { AgentRegistry } from '../src/agents.js';
 import { claudeStaticCatalog } from '../src/agent-catalog.js';
 
@@ -77,4 +78,45 @@ test('an informal level matches the model\'s own levels before the union', () =>
   codex.catalog!.modelThoughtLevels = { 'gpt-big': ['low', 'medium', 'high', 'xhigh'], 'gpt-mini': ['low', 'max'] };
   assert.equal(resolveSelection(reg, 'codex', { model: 'gpt-big', effort: 'extra' }).thoughtLevel, 'xhigh');
   assert.equal(resolveSelection(reg, 'codex', { model: 'gpt-mini', effort: 'max' }).thoughtLevel, 'max');
+});
+
+test('role defaults apply only on an exact case-insensitive trimmed match, never by substring', () => {
+  const reg = registry();
+  reg.roleDefaults = { review: { thoughtLevel: 'low' }, reviewer: { thoughtLevel: 'medium' } };
+  assert.equal(resolveSelection(reg, 'codex', { role: 'preview builder' }).thoughtLevel, 'xhigh');
+  assert.equal(resolveSelection(reg, 'codex', { role: 'code reviewer' }).thoughtLevel, 'xhigh');
+  assert.equal(resolveSelection(reg, 'codex', { role: '  Review  ' }).thoughtLevel, 'low');
+  assert.equal(resolveSelection(reg, 'codex', { role: 'REVIEWER' }).thoughtLevel, 'medium');
+});
+
+test('unregistered agent returns needs_input and platform messages omit tray outside win32', () => {
+  const reg = registry();
+  const asked = reason(() => resolveSelection(reg, 'antigravity', {}, 'linux'));
+  assert.equal(asked?.reason, 'agent_not_registered');
+  assert.deepEqual(asked?.candidates, []);
+  assert.match(asked?.message ?? '', /agentmux agents register antigravity --model <name>/);
+  assert.doesNotMatch(asked?.message ?? '', /tray/i);
+
+  const askedWin = reason(() => resolveSelection(reg, 'antigravity', {}, 'win32'));
+  assert.equal(askedWin?.reason, 'agent_not_registered');
+  assert.match(askedWin?.message ?? '', /tray/i);
+
+  reg.agents.codex!.enabled = false;
+  assert.throws(() => resolveSelection(reg, 'codex', {}, 'linux'), (err: unknown) => {
+    assert.ok(err instanceof ToolError);
+    assert.equal(err.code, 'AGENT_DISABLED');
+    assert.doesNotMatch(err.message, /tray/i);
+    return true;
+  });
+
+  reg.agents.codex!.enabled = true;
+  reg.agents.codex!.defaults = {};
+  const unsetLinux = reason(() => resolveSelection(reg, 'codex', {}, 'linux'));
+  assert.equal(unsetLinux?.reason, 'model_unset');
+  assert.doesNotMatch(unsetLinux?.message ?? '', /tray/i);
+
+  reg.agents.codex!.catalog = { models: [], thoughtLevels: [], modes: [], current: {}, configIds: {}, observedAt: at };
+  const unavailableLinux = reason(() => resolveSelection(reg, 'codex', {}, 'linux'));
+  assert.equal(unavailableLinux?.reason, 'catalog_unavailable');
+  assert.doesNotMatch(unavailableLinux?.message ?? '', /tray/i);
 });

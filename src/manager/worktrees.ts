@@ -16,6 +16,7 @@ import {
   requireAgent,
   resolveActor,
   resolveCaller,
+  resolveWorker,
   type ManagerContext,
 } from './context.js';
 import { kill } from './turns.js';
@@ -30,7 +31,7 @@ export interface WorkspaceApplyOptions {
 
 export async function workspaceStatus(ctx: ManagerContext, agentId: string) {
   const state = await ctx.store.load();
-  const agent = requireAgent(state, agentId);
+  const agent = resolveWorker(ctx, state, agentId, { allowStopped: true });
   assertCallerCanAccessAgent(ctx, state, agent);
   const workspace = requireWorktree(agent);
   return inspectWorktree(
@@ -46,7 +47,7 @@ export async function workspaceDiff(
   options: WorkspaceDiffOptions = {},
 ) {
   const state = await ctx.store.load();
-  const agent = requireAgent(state, agentId);
+  const agent = resolveWorker(ctx, state, agentId, { allowStopped: true });
   assertCallerCanAccessAgent(ctx, state, agent);
   const workspace = requireWorktree(agent);
   return diffWorktree(
@@ -63,7 +64,7 @@ export async function workspaceApply(
   options: WorkspaceApplyOptions = {},
 ) {
   const state = await ctx.store.load();
-  const agent = requireAgent(state, agentId);
+  const agent = resolveWorker(ctx, state, agentId, { allowStopped: true });
   assertCallerCanManageWorktree(ctx, state, agent, 'apply');
   if (agentHasPending(state, agent.id) || agent.recoveryRequired) {
     throw new Error('Cannot apply work while a turn is pending or its execution outcome is unknown');
@@ -82,7 +83,7 @@ export async function workspaceApply(
 
   const now = new Date().toISOString();
   const needsStop = await ctx.store.transaction((fresh) => {
-    const target = requireAgent(fresh, agentId);
+    const target = requireAgent(fresh, agent.id);
     if (agentHasPending(fresh, target.id) || target.recoveryRequired) {
       throw new Error('Agent started running while workspace apply was in progress');
     }
@@ -108,7 +109,7 @@ export async function workspaceApply(
   });
 
   if (needsStop) {
-    await kill(ctx, agentId);
+    await kill(ctx, agent.id);
   }
 
   const cleaned = await cleanupWorktree(
@@ -118,7 +119,7 @@ export async function workspaceApply(
   );
   const cleanedAt = new Date().toISOString();
   await ctx.store.transaction((fresh) => {
-    const target = requireAgent(fresh, agentId);
+    const target = requireAgent(fresh, agent.id);
     target.worktreeCleanedAt = cleanedAt;
     target.updatedAt = cleanedAt;
     appendEvent(fresh, {
@@ -151,7 +152,7 @@ export async function workspaceCleanup(
   force = false,
 ) {
   const state = await ctx.store.load();
-  const agent = requireAgent(state, agentId);
+  const agent = resolveWorker(ctx, state, agentId, { allowStopped: true });
   assertCallerCanManageWorktree(ctx, state, agent, 'cleanup');
   if (agentHasPending(state, agent.id) || agent.recoveryRequired) {
     throw new Error(
@@ -167,12 +168,12 @@ export async function workspaceCleanup(
   );
 
   if (agent.status !== 'stopped') {
-    await kill(ctx, agentId);
+    await kill(ctx, agent.id);
   }
 
   const now = new Date().toISOString();
   await ctx.store.transaction((fresh) => {
-    const target = requireAgent(fresh, agentId);
+    const target = requireAgent(fresh, agent.id);
     target.worktreeCleanedAt = now;
     target.updatedAt = now;
     appendEvent(fresh, {

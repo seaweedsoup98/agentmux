@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import { appendEvent } from '../events.js';
 import { makeFailure, recoveryPrompt } from '../compatibility.js';
+import { ToolError } from '../tool-error.js';
 import { isPendingJob } from '../types.js';
 import type { AgentJob, AgentSession, AgentmuxState, ProviderName } from '../types.js';
 import {
@@ -17,6 +18,7 @@ import {
   requireAgent,
   resolveActor,
   resolveCaller,
+  resolveWorker,
   type ManagerContext,
 } from './context.js';
 import { selectModel } from './selection.js';
@@ -35,14 +37,18 @@ export interface RecoverOptions {
 export async function send(ctx: ManagerContext, agentId: string, prompt: string): Promise<AgentJob> {
   await prepareExecution(ctx);
   const job = await ctx.store.transaction((state) => {
-    const agent = requireAgent(state, agentId);
+    const agent = resolveWorker(ctx, state, agentId);
     const caller = resolveCaller(ctx, state);
+    // Its own turn is the one running now: a queued follow-up could only run after it ends.
+    if (caller?.id === agent.id) {
+      throw new ToolError('SELF_SEND', 'A worker cannot send a turn to itself; nothing was queued.', 'Continue in your current turn, or message "parent" or a teammate.');
+    }
     assertCallerCanAccessAgent(ctx, state, agent);
     if (caller && caller.id !== agent.id) {
       try {
         assertCallerCanControlAgent(ctx, state, agent);
       } catch {
-        throw new Error('Managed agents must use message_send for peer coordination');
+        throw new ToolError('PERMISSION_DENIED', 'Managed agents must use message_send for peer coordination', 'Use message_send to message this worker.');
       }
       assertAccessCeiling(caller.access, agent.access);
     }
@@ -61,9 +67,12 @@ export async function recover(ctx: ManagerContext, options: RecoverOptions): Pro
     : undefined;
   await prepareExecution(ctx);
   const created = await ctx.store.transaction(async state => {
-    const old=state.jobs[options.jobId];
-    if (!old) throw new Error('Unknown job: '+options.jobId);
-    const agent=requireAgent(state,old.agentId);
+    // A job id, or a worker id or name for its blocked (else latest) job.
+    let old = Object.hasOwn(state.jobs, options.jobId) ? state.jobs[options.jobId] : undefined;
+    if (!old && /^j_/.test(options.jobId)) throw new ToolError('NOT_FOUND', 'Unknown job: ' + options.jobId, 'Use a job id that spawn, send or recover returned.');
+    const agent = old ? requireAgent(state, old.agentId) : resolveWorker(ctx, state, options.jobId);
+    old ??= state.jobs[agent.blockedByJobId ?? agent.latestJobId ?? ''];
+    if (!old) throw new ToolError('NOT_FOUND', 'Worker ' + agent.id + ' has no job to recover', 'Call list to see its jobs.');
     const caller=resolveCaller(ctx,state);
     assertCallerCanControlAgent(ctx,state,agent);
     if (caller) {
@@ -178,7 +187,7 @@ export function queueTurn(
 
 export async function kill(ctx: ManagerContext, agentId: string): Promise<AgentSession> {
   const { agent, jobIds } = await ctx.store.transaction((state) => {
-    const target = requireAgent(state, agentId);
+    const target = resolveWorker(ctx, state, agentId);
     assertCallerCanControlAgent(ctx, state, target);
     const now = new Date().toISOString();
     // The workers this worker started stop with it: nobody is left to receive their results.
@@ -253,8 +262,12 @@ export async function dispatch(ctx: ManagerContext, request: {
     const cause = error instanceof Error ? error.message : String(error);
     const notStarted = await ctx.store.transaction((state) => failNotStarted(state, request.jobId, cause));
     if (notStarted) {
-      throw new Error('Job ' + request.jobId + ' was recorded but not started: ' + cause.replace(/\.?\s*$/, '.') +
-        ' It is marked failed and is safe to retry (recover with mode "retry").');
+      throw new ToolError(
+        'JOB_NOT_STARTED',
+        'Job ' + request.jobId + ' was recorded but not started: ' + cause.replace(/\.?\s*$/, '.') +
+          ' It is marked failed and is safe to retry (recover with mode "retry").',
+        'Recover job "' + request.jobId + '" with mode "retry".',
+      );
     }
   }
 }

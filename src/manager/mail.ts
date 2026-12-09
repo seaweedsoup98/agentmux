@@ -1,7 +1,8 @@
 // Messages, inbox, wait, and the read-only views: status, result, list, events.
 import { appendEvent } from '../events.js';
-import { findHost } from '../host-sessions.js';
+import { findHostById, findHostByName, hostProcessPresent, nameKey } from '../host-sessions.js';
 import { describeJob, type JobProgress } from '../progress.js';
+import { ToolError } from '../tool-error.js';
 import { isPendingJob } from '../types.js';
 import type {
   AgentEvent,
@@ -10,6 +11,7 @@ import type {
   AgentMessage,
   AgentSession,
   AgentmuxState,
+  HostSession,
 } from '../types.js';
 import {
   assertAccessCeiling,
@@ -21,6 +23,7 @@ import {
   requireAgent,
   resolveActor,
   resolveCaller,
+  visibleAgents,
   type ManagerContext,
 } from './context.js';
 import { notifyJob, queueTurn } from './turns.js';
@@ -87,6 +90,27 @@ function storeMessage(
   }
 }
 
+/** A live worker the caller can see, or a named host session, by name. Worker and host names are
+ * separate, so a name that is both is refused rather than guessed (a worker sees only its own host). */
+function recipientByName(
+  ctx: ManagerContext,
+  state: AgentmuxState,
+  caller: AgentSession | undefined,
+  name: string,
+): { host?: HostSession; target?: AgentSession } {
+  const key = nameKey(name);
+  const workers = visibleAgents(ctx, state).filter((a) => a.status !== 'stopped' && a.name && nameKey(a.name) === key);
+  const host = findHostByName(state, name);
+  const hostVisible = host && (!caller || caller.supervisorSessionId === host.id);
+  if (workers.length > 1 || (workers.length === 1 && hostVisible)) {
+    const ids = [...workers.map((w) => 'worker ' + w.id), ...(hostVisible ? ['host session ' + host.id] : [])];
+    throw new ToolError('AMBIGUOUS_NAME', '"' + name + '" names ' + ids.join(' and ') + '.', 'Retry with the id of the one you mean.');
+  }
+  if (workers.length) return { target: workers[0] };
+  if (host) return { host };
+  throw new ToolError('NOT_FOUND', 'Unknown agent: ' + name, 'Call list for the ids and names of your workers and named host sessions.');
+}
+
 export async function messageSend(
   ctx: ManagerContext,
   toAgentId: string,
@@ -95,17 +119,27 @@ export async function messageSend(
 ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
   if (wake) await prepareExecution(ctx);
   const result: {message:AgentMessage;wakeJob?:AgentJob;wakeError?:string} = await ctx.store.transaction((state) => {
+    const caller = resolveCaller(ctx, state);
+    let host: HostSession | undefined;
+    let target: AgentSession | undefined;
     // "parent" is a worker's parent agent, or the host that started it.
-    if(toAgentId==='parent'){
-      const caller=resolveCaller(ctx,state);
-      if(!caller)throw new Error('"parent" is only defined for managed workers');
-      toAgentId=caller.parentAgentId??caller.supervisorSessionId??'';
-      if(!toAgentId)throw new Error('This worker has no parent to message');
+    if (toAgentId === 'parent') {
+      if (!caller) throw new Error('"parent" is only defined for managed workers');
+      const parentId = caller.parentAgentId ?? caller.supervisorSessionId;
+      if (!parentId) throw new Error('This worker has no parent to message');
+      host = findHostById(state, parentId);
+      if (!host) target = requireAgent(state, parentId);
+    } else {
+      host = findHostById(state, toAgentId);
+      if (!host && Object.hasOwn(state.agents, toAgentId)) target = state.agents[toAgentId];
+      else if (!host) ({ host, target } = recipientByName(ctx, state, caller, toAgentId));
     }
-    const host=findHost(state,toAgentId);
+
     if(host){
-      const caller=resolveCaller(ctx,state);
-      if(caller&&caller.supervisorSessionId!==host.id)throw new Error('Managed workers may message only their own external supervisor mailbox');
+      if(caller&&caller.supervisorSessionId!==host.id)throw new ToolError('PERMISSION_DENIED','Managed workers may message only their own external supervisor mailbox','Message "parent" or a teammate instead.');
+      // Mail to a named host that is gone would wait unread: say so now instead.
+      if(host.name&&!hostProcessPresent(host))throw new ToolError('HOST_DEAD','Host session "'+host.name+'" ('+host.id+') is not connected; nothing was stored.',
+        'Ask the user to reopen that host and register "'+host.name+'" again with session_register, then retry.');
       const sender=resolveActor(ctx,state);
       if(!sender)throw new Error('Send to an external session through an attached MCP connection');
       const message:AgentMessage={id:newId('msg'),teamId:caller?.teamId,fromAgentId:sender,toAgentId:host.id,
@@ -116,9 +150,11 @@ export async function messageSend(
       return {message:structuredClone(message),
         ...(wake?{wakeError:'Independent native hosts receive via inbox; MCP cannot start a turn in their UI. No model turn was launched.'}:{})};
     }
-    const target = requireAgent(state, toAgentId);
-    assertCallerCanAccessAgent(ctx, state, target);
-    return storeMessage(ctx, state, target, body, wake, new Date().toISOString());
+    if (caller && caller.id === target!.id) {
+      throw new ToolError('SELF_SEND', 'A worker cannot message itself; nothing was stored.', 'Continue in your current turn, or message "parent" or a teammate.');
+    }
+    assertCallerCanAccessAgent(ctx, state, target!);
+    return storeMessage(ctx, state, target!, body, wake, new Date().toISOString());
   });
   if (result.wakeJob) {
     // The message is stored either way; a wake turn that was not started is reported, not thrown.
@@ -141,7 +177,7 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
     const state=await ctx.store.load(),target=resolveInboxTarget(ctx,state,options.agentId);
     const messages=selectInbox(state,target,unreadOnly);
     if(messages.length){
-      if(!options.markRead)return structuredClone(messages);
+      if(!options.markRead||!messages.some((m)=>!m.readAt))return structuredClone(messages);
       return ctx.store.transaction(fresh=>{
         const id=resolveInboxTarget(ctx,fresh,options.agentId);
         const selected=selectInbox(fresh,id,unreadOnly);
@@ -217,7 +253,7 @@ export async function status(
 export async function result(ctx: ManagerContext, jobId: string): Promise<AgentJob> {
   const state = await ctx.store.load();
   const job = state.jobs[jobId];
-  if (!job) throw new Error('Unknown job: ' + jobId);
+  if (!job) throw new ToolError('NOT_FOUND', 'Unknown job: ' + jobId, 'Use a job id that spawn, send or recover returned.');
   const agent = requireAgent(state, job.agentId);
   assertCallerCanAccessAgent(ctx, state, agent);
   return publicJob(job);
@@ -234,7 +270,7 @@ export async function wait(
   const deadline = Date.now() + timeout;
   const getJobs = (state: AgentmuxState) => ids.map((id) => {
     const job = state.jobs[id];
-    if (!job) throw new Error('Unknown job: ' + id);
+    if (!job) throw new ToolError('NOT_FOUND', 'Unknown job: ' + id, 'Use a job id that spawn, send or recover returned.');
     assertCallerCanAccessAgent(ctx, state, requireAgent(state, job.agentId));
     return job;
   });
@@ -328,13 +364,7 @@ export async function runtimeStatus(ctx: ManagerContext) {
 
 export async function list(ctx: ManagerContext): Promise<AgentSession[]> {
   const state = await ctx.store.load();
-  const caller = resolveCaller(ctx, state);
-  return Object.values(state.agents)
-    .filter((agent) => {
-      if (!caller) return true;
-      if (!caller.teamId) return agent.id === caller.id;
-      return agent.teamId === caller.teamId;
-    })
+  return visibleAgents(ctx, state)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .map((agent) => structuredClone(agent));
 }
@@ -347,7 +377,7 @@ function resolveInboxTarget(ctx:ManagerContext,state:AgentmuxState,requestedAgen
   }
   const address=requestedAgentId??(ctx.mcpConnection?ctx.hostSessionId:undefined);
   if(!address)throw new Error('External supervisors must specify agent_id for inbox');
-  const host=findHost(state,address);
+  const host=findHostById(state,address)??(Object.hasOwn(state.agents,address)?undefined:findHostByName(state,address));
   if(host){
     if(host.id!==ctx.hostSessionId||host.connectionId!==ctx.connectionId||host.disconnectedAt)
       throw new Error('Only the addressed external MCP connection may read its inbox');
@@ -356,17 +386,21 @@ function resolveInboxTarget(ctx:ManagerContext,state:AgentmuxState,requestedAgen
   return requireAgent(state,address).id;
 }
 
+/** Read messages are shown again only this many, newest last. */
+const INBOX_WITH_READ_LIMIT = 50;
+
 function selectInbox(
   state: AgentmuxState,
   agentId: string,
   unreadOnly: boolean,
 ): AgentMessage[] {
-  return Object.values(state.messages)
+  const selected = Object.values(state.messages)
     .filter(
       (message) =>
         message.toAgentId === agentId && (!unreadOnly || !message.readAt),
     )
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return unreadOnly ? selected : selected.slice(-INBOX_WITH_READ_LIMIT);
 }
 
 function selectEvents(

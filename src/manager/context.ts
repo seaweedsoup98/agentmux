@@ -1,7 +1,8 @@
 // Shared by the AgentManager modules: the context type, caller identity, access checks, lookups and ids.
 import { randomUUID } from 'node:crypto';
-import { ensureHost } from '../host-sessions.js';
+import { ensureHost, findHost, nameKey } from '../host-sessions.js';
 import type { StateStore } from '../state.js';
+import { ToolError } from '../tool-error.js';
 import { isPendingJob } from '../types.js';
 import type {
   AccessMode,
@@ -63,7 +64,7 @@ export function assertCallerCanAccessAgent(
   if (!caller || caller.id === target.id) return;
 
   if (!caller.teamId || caller.teamId !== target.teamId) {
-    throw new Error('Managed agents can only access agents in their own team');
+    throw new ToolError('PERMISSION_DENIED', 'Managed agents can only access agents in their own team', 'Message "parent" with message_send to ask for this.');
   }
 }
 
@@ -75,7 +76,7 @@ export function assertCallerCanAccessTeam(
   const caller = resolveCaller(ctx, state);
   if (!caller) return;
   if (!caller.teamId || caller.teamId !== teamId) {
-    throw new Error('Managed agents can only access their own team');
+    throw new ToolError('PERMISSION_DENIED', 'Managed agents can only access their own team', 'Message "parent" with message_send to ask for this.');
   }
 }
 
@@ -95,18 +96,60 @@ export function assertCallerCanControlAgent(
     current = state.agents[current.parentAgentId];
   }
 
-  throw new Error('Managed agents can only stop themselves or their descendants');
+  throw new ToolError('PERMISSION_DENIED', 'Managed agents can only stop themselves or their descendants', 'Message "parent" with message_send to ask for this.');
 }
 
 export function requireAgent(state: AgentmuxState, agentId: string): AgentSession {
   const agent = state.agents[agentId];
-  if (!agent) throw new Error('Unknown agent: ' + agentId);
+  if (!agent) throw new ToolError('NOT_FOUND', 'Unknown agent: ' + agentId, 'Call list for the ids and names of your workers.');
   return agent;
+}
+
+/** The workers a caller can see: all of them for a host, its team (or only itself) for a worker. */
+export function visibleAgents(ctx: ManagerContext, state: AgentmuxState): AgentSession[] {
+  const caller = resolveCaller(ctx, state);
+  return Object.values(state.agents).filter((agent) => {
+    if (!caller) return true;
+    if (!caller.teamId) return agent.id === caller.id;
+    return agent.teamId === caller.teamId;
+  });
+}
+
+/** A worker by id, or by the name of a live one the caller can see (with allowStopped, a stopped one
+ * when no live one has the name). Host session names are never read as worker names. */
+export function resolveWorker(
+  ctx: ManagerContext,
+  state: AgentmuxState,
+  idOrName: string,
+  options: { allowStopped?: boolean } = {},
+): AgentSession {
+  if (Object.hasOwn(state.agents, idOrName)) return state.agents[idOrName];
+  const named = visibleAgents(ctx, state).filter((a) => a.name && nameKey(a.name) === nameKey(idOrName));
+  const live = named.filter((a) => a.status !== 'stopped');
+  const matches = live.length || !options.allowStopped ? live : named;
+  if (matches.length > 1) {
+    throw new ToolError('AMBIGUOUS_NAME', 'Workers ' + matches.map((a) => a.id).join(', ') + ' are all named "' + idOrName + '"', 'Retry with the id of the one you mean.');
+  }
+  if (matches.length) return matches[0];
+  const host = findHost(state, idOrName);
+  throw new ToolError('NOT_FOUND', 'Unknown agent: ' + idOrName + (host ? ' (a host session, not a worker)' : ''),
+    host ? 'Use message_send to message a host session.' : 'Call list for the ids and names of your workers.');
+}
+
+/** A team by id or name. */
+export function resolveTeam(state: AgentmuxState, idOrName: string): AgentTeam {
+  if (Object.hasOwn(state.teams, idOrName)) return state.teams[idOrName];
+  const matches = Object.values(state.teams).filter((t) => t.name && nameKey(t.name) === nameKey(idOrName));
+  if (matches.length > 1) {
+    throw new ToolError('AMBIGUOUS_NAME', 'Teams ' + matches.map((t) => t.id).join(', ') + ' are all named "' + idOrName + '"', 'Retry with the team id.');
+  }
+  if (matches.length) return matches[0];
+  throw new ToolError('NOT_FOUND', 'Unknown team: ' + idOrName, 'Use the team shown by list for a worker of that team, or leave team out.');
 }
 
 export function requireTeam(state: AgentmuxState, teamId: string): AgentTeam {
   const team = state.teams[teamId];
-  if (!team) throw new Error('Unknown team: ' + teamId);
+  if (!team) throw new ToolError('NOT_FOUND', 'Unknown team: ' + teamId, 'Use the team shown by list for a worker of that team, or leave team out.');
   return team;
 }
 

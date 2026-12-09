@@ -65,7 +65,7 @@ export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: bo
       continue;
     }
     if (p.interactive && no(await p.ask('Register ' + label + ' as a worker agent? [Y/n] ', 'y'))) {
-      actions.push({ item: label, status: 'skipped', detail: 'not registered; spawning it will ask you to register it' });
+      actions.push({ item: label, status: 'skipped', detail: 'not registered, so it cannot be spawned; to use it later run agentmux agents register ' + kind + ' --model <name>' });
       continue;
     }
     if (dryRun) { actions.push({ item: label, status: 'planned', detail: 'read its model list (no prompt), choose a default model and level, register' }); continue; }

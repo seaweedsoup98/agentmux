@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
+import { BrokerUnavailableError } from './broker-client.js';
+import { brokerLogPath } from './broker-log.js';
 import { AgentManager } from './manager.js';
 import { progressLine, type JobProgress } from './progress.js';
-import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession } from './types.js';
-import { NeedsInputError } from './model-policy.js';
+import { ToolError, type ToolErrorPayload } from './tool-error.js';
+import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession, type ProviderName } from './types.js';
+import { NeedsInputError, type NeedsInput } from './model-policy.js';
 import { usageStatus } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation, type RequestEnvelope } from './host-push.js';
@@ -31,6 +34,11 @@ function text(value: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
 
+/** Every tool error has one shape, as text for the model and as structured content. */
+function toolErrorResult(payload: ToolErrorPayload) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload, isError: true as const };
+}
+
 /** What a calling model needs about a job: the outcome when it is done, one activity line while it runs. */
 export function brief(job: AgentJob, progress?: JobProgress) {
   const done = !isPendingJob(job);
@@ -44,20 +52,72 @@ export function brief(job: AgentJob, progress?: JobProgress) {
 }
 
 function message(m: AgentMessage) {
-  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt });
+  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt, read_at: m.readAt });
+}
+
+/** What the host should do with a needs_input reply: worded for what the items hold, and the tray only where it exists. */
+export function needsInputInstruction(items: NeedsInput[], platform: NodeJS.Platform = process.platform): string {
+  const tray = platform === 'win32';
+  const kinds = [...new Set(items.map((i) => i.agent))];
+  const all = (reason: NeedsInput['reason']) => items.length > 0 && items.every((i) => i.reason === reason);
+  if (all('agent_not_registered')) {
+    return 'Nothing was started. Ask the user to register ' + kinds.join(' and ') + ' (' +
+      kinds.map((k) => '`agentmux agents register ' + k + ' --model <name>`').join(', ') + (tray ? ', or in the AgentMux tray' : '') +
+      ') or to choose a registered agent, then retry.';
+  }
+  if (all('catalog_unavailable')) {
+    return 'Nothing was started. The model list is unknown: ask the user to run ' +
+      kinds.map((k) => '`agentmux agents refresh ' + k + '`').join(', ') + (tray ? ' (or refresh it in the AgentMux tray)' : '') + ', then retry.';
+  }
+  if (all('thought_level_unknown')) {
+    return items.some((i) => i.thoughtLevels.length > 0)
+      ? 'Nothing was started. Ask the user to choose one of the listed thoughtLevels (or omit effort), then retry.'
+      : 'Nothing was started. This model takes no effort setting: ask the user whether to continue without one, then retry without effort.';
+  }
+  if (items.length > 0 && items.every((i) => i.candidates.length > 0)) {
+    return 'Nothing was started. Ask the user to choose from the candidates (or name a model), then retry with the chosen id.';
+  }
+  return 'Nothing was started. Ask the user what each item\'s message asks' +
+    (items.some((i) => i.candidates.length > 0) ? ' (choosing from its candidates where it lists them)' : '') + ', then retry.';
+}
+
+/** The { error, code, next } of a failed call. Codes come from where the error is thrown (ToolError);
+ * the broker error is mapped here; any other error is FAILED, and its message says what went wrong. */
+export function toolErrorPayload(error: unknown): ToolErrorPayload {
+  if (error instanceof ToolError) return { error: error.message, code: error.code, next: error.next };
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof BrokerUnavailableError) {
+    return { error: message, code: 'BROKER_UNAVAILABLE', next: 'Nothing was started. Read ' + brokerLogPath() + ' for the cause, fix it, then retry.' };
+  }
+  return { error: message, code: 'FAILED', next: 'Fix what the error names, then retry; list shows worker and job state.' };
 }
 
 function failure(error: unknown) {
-  // An unresolved model is a question for the user, not a tool error.
+  // An unresolved model or an unregistered agent is a question for the user, not a tool error.
   if (error instanceof NeedsInputError) {
-    return text({ status: 'needs_input', instruction: 'Nothing was started. Ask the user to choose from the candidates (or name a model), then retry with the chosen id.', items: error.items });
+    return text({ status: 'needs_input', instruction: needsInputInstruction(error.items), items: error.items });
   }
-  return { content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }], isError: true as const };
+  return toolErrorResult(toolErrorPayload(error));
 }
 
-const spawnProvider = z.enum([...PROVIDERS, 'agy']).transform(provider => provider === 'agy' ? 'antigravity' : provider);
-const spawnItem = {
-  provider: spawnProvider,
+/** The one place an agent kind is read from tool input: "agy" is AGY's command name for antigravity. */
+export function normalizeProvider(provider: ProviderName | 'agy'): ProviderName {
+  return provider === 'agy' ? 'antigravity' : provider;
+}
+const providerInput = z.enum([...PROVIDERS, 'agy']).transform(normalizeProvider);
+
+/** A tool's input schema without the "$schema" line: MCP reads JSON Schema 2020-12 when none is named,
+ * and every host pays for the tool list in every conversation. Validation stays zod's. */
+function listed<T extends z.ZodType>(schema: T): T {
+  const input = () => {
+    const { $schema: _, ...json } = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' });
+    return json;
+  };
+  return { '~standard': { ...schema['~standard'], jsonSchema: { input, output: input } } } as unknown as T;
+}
+
+const spawnFields = {
+  provider: providerInput,
   prompt: z.string().min(1),
   access: z.enum(ACCESS_MODES).optional(),
   model: z.string().min(1).optional(),
@@ -66,8 +126,28 @@ const spawnItem = {
   role: z.string().min(1).max(200).optional(),
   cwd: z.string().optional(),
   workspace: z.enum(WORKSPACE_MODES).optional(),
+  team: z.string().min(1).max(80).optional(),
+  turn_timeout_ms: z.number().int().min(1000).max(7_200_000).optional(),
   timeout_ms: z.number().int().min(1000).max(7_200_000).optional(),
 };
+const spawnHelp: Record<keyof typeof spawnFields, string> = {
+  provider: 'Agent kind.',
+  prompt: 'The task.',
+  access: 'Default: workspace-write; read-only under a read-only parent.',
+  model: 'Default: the registered one.',
+  effort: 'Default: the role\'s, else the registered one.',
+  name: 'Unique among live workers; usable as agent_id. Default: none.',
+  role: 'Role defaults match it exactly. Default: none.',
+  cwd: 'Default: the caller\'s folder.',
+  workspace: 'Default: auto (a worktree if another writer shares cwd).',
+  team: 'Team id or name to join. Default: the parent\'s.',
+  turn_timeout_ms: 'Per turn. Default: 1800000, or the parent\'s.',
+  timeout_ms: 'Old name of turn_timeout_ms. Default: none.',
+};
+/** spawn documents each field; spawn_many items refer to it, which keeps the tool list small. */
+const spawnItem = Object.fromEntries(
+  Object.entries(spawnFields).map(([key, schema]) => [key, schema.describe(spawnHelp[key as keyof typeof spawnFields])]),
+) as typeof spawnFields;
 
 export function buildServer(manager: AgentManager): McpServer {
   manager.attachMcp();
@@ -76,6 +156,10 @@ export function buildServer(manager: AgentManager): McpServer {
     { name: 'agentmux', version },
     { capabilities: { experimental: { [CHANNEL_CAPABILITY]: {} } }, instructions: INSTRUCTIONS },
   );
+  // Arguments that fail the input schema never reach a handler: the SDK reports them through this
+  // method, so they take the same shape as every other tool error.
+  (server as unknown as { createToolError(message: string): unknown }).createToolError = (message: string) =>
+    toolErrorResult({ error: message, code: 'INVALID_INPUT', next: 'Fix the arguments to match the tool schema, then retry.' });
   const push = new HostPush(server, manager);
   const previousClose = server.server.onclose;
   server.server.onclose = () => { push.stop(); previousClose?.(); };
@@ -106,7 +190,13 @@ export function buildServer(manager: AgentManager): McpServer {
     }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0); throw error; });
     return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])) };
   }
-  const options = ({ timeout_ms, ...input }: { timeout_ms?: number } & Record<string, unknown>) => ({ ...input, timeoutMs: timeout_ms });
+  /** turn_timeout_ms, or its old name timeout_ms (0.6 hosts and skills still send it). */
+  const options = ({ turn_timeout_ms, timeout_ms, ...input }: { turn_timeout_ms?: number; timeout_ms?: number } & Record<string, unknown>) => {
+    if (turn_timeout_ms !== undefined && timeout_ms !== undefined) {
+      throw new ToolError('INVALID_INPUT', 'Pass turn_timeout_ms or its old name timeout_ms, not both.', 'Retry with turn_timeout_ms only.');
+    }
+    return { ...input, timeoutMs: turn_timeout_ms ?? timeout_ms };
+  };
   // Quota windows when parsed; a report that could not be parsed is shown as is, never guessed at.
   const quotaView = (p: RuntimeProviderHealth) => {
     const status = usageStatus(p.usage);
@@ -120,11 +210,11 @@ export function buildServer(manager: AgentManager): McpServer {
     });
   };
   // The model and thought level the worker was started with (registry defaults apply when none was named).
-  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, worktree: agent.worktreePath });
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, worktree: agent.worktreePath });
 
   server.registerTool('spawn', {
-    description: 'Start a coding-agent worker (Codex, Claude Code or AGY). Returns at once; continuation says how the result reaches you. Children inherit the caller cwd and access.',
-    inputSchema: z.object(spawnItem),
+    description: 'Use when the user names Codex, Claude Code or AGY (Antigravity) as a worker, reviewer or subagent. Returns at once; continuation says how the result reaches you.',
+    inputSchema: listed(z.object(spawnItem)),
   }, async (input, ctx) => {
     try {
       const started = Date.now();
@@ -137,16 +227,16 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('spawn_many', {
-    description: 'Start up to 16 workers that run in parallel (concurrent writers get separate worktrees). Returns at once; continuation says how the results reach you.',
-    inputSchema: z.object({
-      agents: z.array(z.object(spawnItem)).min(1).max(16),
-      wake: z.enum(['all', 'each']).optional().describe('With continuation "background": "all" (default) wakes you once when every job has ended, "each" as each one ends. Codex and channel hosts get each result as it ends.'),
-    }),
+    description: 'Like spawn, for up to 16 workers in parallel (concurrent writers get separate worktrees). Use when the user names Codex, Claude Code or AGY (Antigravity) as workers.',
+    inputSchema: listed(z.object({
+      agents: z.array(z.object(spawnFields)).min(1).max(16).describe('Each takes the arguments of spawn.'),
+      wake: z.enum(['all', 'each']).optional().describe('"background" continuation: wake once when all end, or as each ends. Default: all.'),
+    })),
   }, async ({ agents, wake }, ctx) => {
     try {
       const started = Date.now();
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
-      const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, error: r.error }]);
+      const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, ...toolErrorPayload(r.cause ?? r.error) }]);
       const ok = results.flatMap(r => r.ok ? [r] : []);
       if (!ok.length) return text({ jobs: [], errors });
       const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
@@ -158,8 +248,8 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('send', {
-    description: 'Send a follow-up to an existing worker (same native session). Returns at once; continuation says how the reply reaches you.',
-    inputSchema: z.object({ agent_id: z.string().min(1), prompt: z.string().min(1) }),
+    description: 'Send a follow-up to a worker (same native session). Returns at once, like spawn.',
+    inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.'), prompt: z.string().min(1).describe('The follow-up.') })),
   }, async ({ agent_id, prompt }, ctx) => {
     try {
       const started = Date.now();
@@ -171,36 +261,43 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('wait', {
-    description: 'Block up to timeout_ms (default 45s) for jobs to finish; timeout_ms 0 reads their state now. Only when continuation is "wait" or a result is overdue. A timeout does not cancel jobs.',
-    inputSchema: z.object({ job_ids: z.array(z.string().min(1)).min(1).max(32), timeout_ms: z.number().int().min(0).max(60_000).optional() }),
+    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result.',
+    inputSchema: listed(z.object({
+      job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
+      timeout_ms: z.number().int().min(0).max(60_000).optional().describe('0 reads their state now. Default: 45000.'),
+    })),
   }, async ({ job_ids, timeout_ms }, ctx) => {
     try { return text(await settle(job_ids, timeout_ms ?? INLINE_WAIT_MS, ctx as never)); } catch (error) { return failure(error); }
   });
 
   server.registerTool('list', {
-    description: 'List your workers and named host sessions.',
-    inputSchema: z.object({}),
+    description: 'List your workers and named host sessions (alive: host still connected).',
+    inputSchema: listed(z.object({})),
   }, async () => {
     try {
       return text((await manager.listSessions()).map(s => s.kind === 'external'
-        ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host' })
-        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
+        ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent })
+        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('kill', {
     description: 'Cancel a worker\'s running and queued work and stop it.',
-    inputSchema: z.object({ agent_id: z.string().min(1) }),
+    inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.') })),
   }, async ({ agent_id }) => {
     try { const agent = await manager.kill(agent_id); return text({ agent: agent.id, status: agent.status }); } catch (error) { return failure(error); }
   });
 
   server.registerTool('recover', {
-    description: 'Recover an interrupted job: retry (confirmed pre-launch failures only), resume (needs a prompt with the remaining work) or handoff (new native session). Never replay blindly; set effects_checked after inspecting what the job already did.',
-    inputSchema: z.object({
-      job_id: z.string().min(1), mode: z.enum(['retry', 'resume', 'handoff']), prompt: z.string().min(1).max(65536).optional(),
-      provider: z.enum(PROVIDERS).optional(), model: z.string().min(1).optional(), effects_checked: z.boolean().default(false),
-    }),
+    description: 'Recover an interrupted job: retry (confirmed pre-launch failures only), resume (prompt: the remaining work) or handoff (new native session). Never replay blindly; set effects_checked after inspecting what the job did.',
+    inputSchema: listed(z.object({
+      job_id: z.string().min(1).describe('Job id, or a worker id or name (its blocked or latest job).'),
+      mode: z.enum(['retry', 'resume', 'handoff']).describe('How to recover.'),
+      prompt: z.string().min(1).max(65536).optional().describe('The remaining work; required for resume. Default: the original task.'),
+      provider: providerInput.optional().describe('Required for handoff. Default: none.'),
+      model: z.string().min(1).optional().describe('handoff only. Default: the registered one.'),
+      effects_checked: z.boolean().default(false).describe('Default: false.'),
+    })),
   }, async ({ job_id, mode, prompt, provider, model, effects_checked }, ctx) => {
     try {
       const started = Date.now();
@@ -212,8 +309,12 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('message_send', {
-    description: 'Send a message to a worker, to "parent", or to a named host session. wake=true starts a turn for an idle managed worker.',
-    inputSchema: z.object({ to_agent_id: z.string().min(1), message: z.string().min(1).max(65_536), wake: z.boolean().default(false) }),
+    description: 'Send a message to a worker, to "parent", or to a live named host session.',
+    inputSchema: listed(z.object({
+      to_agent_id: z.string().min(1).describe('Worker or host session id or name, or "parent".'),
+      message: z.string().min(1).max(65_536).describe('The text.'),
+      wake: z.boolean().default(false).describe('Also start a turn of an idle worker. Default: false.'),
+    })),
   }, async ({ to_agent_id, message: body, wake }) => {
     try {
       const sent = await manager.messageSend(to_agent_id, body, wake);
@@ -222,44 +323,56 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('inbox', {
-    description: 'Read your unread messages (marked read). wait_ms long-polls up to 60s without model calls.',
-    inputSchema: z.object({ wait_ms: z.number().int().min(0).max(60_000).default(0) }),
-  }, async ({ wait_ms }, ctx) => {
+    description: 'Read your unread messages (marked read).',
+    inputSchema: listed(z.object({
+      wait_ms: z.number().int().min(0).max(60_000).default(0).describe('Long-poll up to this. Default: 0.'),
+      include_read: z.boolean().default(false).describe('Also show read ones (newest 50). Default: false.'),
+    })),
+  }, async ({ wait_ms, include_read }, ctx) => {
     try {
-      return text((await manager.inbox({ unreadOnly: true, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(message));
+      return text((await manager.inbox({ unreadOnly: !include_read, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(message));
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('session_register', {
-    description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Pass a previous session_id only to reconnect after the old host exited.',
-    inputSchema: z.object({ name: z.string().min(1).max(80), provider: z.enum(PROVIDERS), session_id: z.string().min(1).optional() }),
+    description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
+    inputSchema: listed(z.object({
+      name: z.string().min(1).max(80).describe('The name others message.'),
+      provider: providerInput.describe('This host\'s agent kind.'),
+      session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
+    })),
   }, async ({ name, provider, session_id }) => {
     try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
     catch (error) { return failure(error); }
   });
 
   server.registerTool('providers', {
-    description: 'Check which agents are installed, signed in or cooling down, and (usage=true) their remaining quota. No model calls.',
-    inputSchema: z.object({ refresh: z.boolean().optional(), usage: z.boolean().optional() }),
+    description: 'Registered agents (defaults, models, effort levels), install, sign-in, cooldowns and quota. No model calls.',
+    inputSchema: listed(z.object({
+      refresh: z.boolean().optional().describe('Check again. Default: false.'),
+      usage: z.boolean().optional().describe('Read quota. Default: false.'),
+    })),
   }, async ({ refresh, usage }) => {
     try {
       return text((await manager.providers({ refresh, usage })).map(p => clean({
-        provider: p.provider, available: p.available, availability: p.availability, auth: p.auth, version: p.version,
-        default_model: p.defaultModel, blocked_until: p.blocks[0]?.until, ...quotaView(p),
+        provider: p.provider, registered: p.registered, enabled: p.enabled, available: p.available, availability: p.availability,
+        auth: p.auth, version: p.version, transport: p.transport, default_model: p.defaultModel, default_effort: p.defaultEffort,
+        models: p.models, effort_levels: p.effortLevels, model_effort_levels: p.modelEffortLevels,
+        blocked_until: p.blocks[0]?.until, ...quotaView(p),
         error: p.error,
       })));
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('workspace', {
-    description: 'Manage a worker\'s isolated worktree: status, diff (summary; patch <=64 KiB or named files), apply (3-way merge; removes worktree and stops worker; conflicts="markers" writes markers) or cleanup.',
-    inputSchema: z.object({
-      action: z.enum(['status', 'diff', 'apply', 'cleanup']),
-      agent_id: z.string().min(1),
-      force: z.boolean().default(false),
-      files: z.array(z.string().min(1)).optional(),
-      conflicts: z.enum(['abort', 'markers']).optional(),
-    }),
+    description: 'Manage a worker\'s isolated worktree: status, diff (summary; patch <=64 KiB or named files), apply (3-way merge; removes worktree and stops worker) or cleanup.',
+    inputSchema: listed(z.object({
+      action: z.enum(['status', 'diff', 'apply', 'cleanup']).describe('What to do.'),
+      agent_id: z.string().min(1).describe('Worker id or name.'),
+      force: z.boolean().default(false).describe('cleanup: drop unapplied changes. Default: false.'),
+      files: z.array(z.string().min(1)).optional().describe('diff: patch only these. Default: all, if <=64 KiB.'),
+      conflicts: z.enum(['abort', 'markers']).optional().describe('apply: on conflict, abort or write markers. Default: abort.'),
+    })),
   }, async ({ action, agent_id, force, files, conflicts }) => {
     try {
       switch (action) {

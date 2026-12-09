@@ -40,11 +40,13 @@ test('independent named hosts exchange attributed messages and explicit receipts
     assert.equal(reply.message.fromAgentId,y.id);
     assert.equal((await a.inbox({markRead:true}))[0]?.body,'found counterexample');
     assert.equal(Object.keys((await store.load()).jobs).length,0);
+    const pending=await a.messageSend('review','pending before exit');
     await b.shutdown();
-    const offline=await a.messageSend(y.id,'offline message');
+    await assert.rejects(a.messageSend(y.id,'offline message'),/not connected/);
+    await assert.rejects(a.messageSend('review','offline message'),/not connected/);
     const reattached=await c.registerSession({name:'review',provider:'antigravity',sessionId:y.id});
     assert.equal(reattached.id,y.id);
-    assert.equal((await c.inbox())[0]?.id,offline.message.id);
+    assert.equal((await c.inbox())[0]?.id,pending.message.id);
     await assert.rejects(b.inbox(),/no longer owns/);
   }finally{
     await a.shutdown();await b.shutdown();await c.shutdown();

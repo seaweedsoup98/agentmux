@@ -2,6 +2,7 @@ import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
 import { discoverExecutable, profileKey } from './discovery.js';
 import { classifyFailure, makeFailure } from './compatibility.js';
 import { CLAUDE_USAGE_SETUP, normalizeUsage } from './usage.js';
+import type { AgentRegistry, AgentTransportKind, RegisteredAgent } from './agents.js';
 import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
 
 export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
@@ -15,6 +16,13 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   /** What the user can do to get quota data, when none is observed. */
   usageSetup?: string;
   defaultModel?: string;
+  registered?: boolean;
+  enabled?: boolean;
+  transport?: AgentTransportKind;
+  defaultEffort?: string;
+  models?: string[];
+  effortLevels?: string[];
+  modelEffortLevels?: Record<string, string[]>;
 }
 const HEALTH_TTL = 30_000;
 const MISSING_TTL = 5_000;
@@ -75,23 +83,53 @@ export class ProviderRegistry {
   }
 
   /** `quota` is StateStore.usage(): the stored quota by profile. */
-  async all(state: AgentmuxState, quota: Record<string, UsageSnapshot>, options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
+  async all(
+    state: AgentmuxState,
+    quota: Record<string, UsageSnapshot>,
+    options: ProviderHealthOptions = {},
+    agentRegistry?: AgentRegistry,
+  ): Promise<RuntimeProviderHealth[]> {
     return Promise.all(PROVIDERS.map(async provider => {
       const health = await this.inspect(provider, options);
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
       const usage = normalizeUsage(quota[usageKey(provider)]);
       const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
-      return { ...health, profile, blocks, usage, usageFreshness, defaultModel:state.providerDefaults?.[provider],
+      const entry = agentRegistry?.agents[provider];
+      const blocked = blocks.some(b => b.failure.scope === 'provider');
+      return {
+        ...health,
+        profile,
+        blocks,
+        usage,
+        usageFreshness,
+        defaultModel: agentRegistry ? entry?.defaults.model : state.providerDefaults?.[provider],
+        ...(agentRegistry ? registration(entry) : {}),
         ...(provider === 'claude' && !usage?.windows.length ? { usageSetup: CLAUDE_USAGE_SETUP } : {}),
-        availability: blocks.some(b => b.failure.scope === 'provider') ? 'blocked' : health.availability ?? 'unknown',
-        available: health.available && !blocks.some(b => b.failure.scope === 'provider'),
+        availability: blocked ? 'blocked' : health.availability ?? 'unknown',
+        // With agents.json only a registered, enabled agent can be spawned; without it every installed CLI can.
+        available: health.available && !blocked && (!agentRegistry || Boolean(entry?.enabled)),
         usageHint: provider === 'codex' ? 'Use providers(usage=true) for the native App Server rate limits.'
           : provider === 'claude' ? 'Observed stream events or optional official statusline feed; unavailable usage stays unknown.'
           : 'Use providers(usage=true) for the native /usage report when supported; no percentage is inferred from text.',
       };
     }));
   }
+}
+
+/** What agents.json holds for one kind: whether it can be spawned, its defaults, and the models and levels it offers. */
+function registration(entry: RegisteredAgent | undefined): Partial<RuntimeProviderHealth> {
+  if (!entry) return { registered: false, enabled: false };
+  const perModel = entry.catalog?.modelThoughtLevels;
+  return {
+    registered: true,
+    enabled: entry.enabled,
+    transport: entry.transport,
+    defaultEffort: entry.defaults.thoughtLevel,
+    models: entry.catalog?.models.map((m) => m.value),
+    effortLevels: entry.catalog?.thoughtLevels.map((l) => l.value),
+    modelEffortLevels: perModel && Object.keys(perModel).length ? perModel : undefined,
+  };
 }
 
 export function activeBlock(state: AgentmuxState, provider: ProviderName, model?: string, now = Date.now()): ProviderBlock | undefined {
