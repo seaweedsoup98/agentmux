@@ -795,3 +795,26 @@ test('AgentManager apply removes worktree, stops worker, sweeps orphans, and let
     else process.env.AGENTMUX_HOME = previousHome;
   }
 });
+
+test('a snapshot sees a same-size edit made in the same second as the index entries', async () => {
+  // Linux git compares stat times to the second. A copied index is newer than its entries, so
+  // without the racy-index handling git would trust the stale stat and keep the old content.
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-racy-'));
+  const gitRepo = join(root, 'repo');
+  await initRepo(gitRepo);
+  await run('git', ['-C', gitRepo, 'config', 'core.checkStat', 'minimal']);
+  await run('git', ['-C', gitRepo, 'config', 'core.trustctime', 'false']);
+  const file = join(gitRepo, 'a.txt');
+  await writeFile(file, 'w0\n');
+  await run('git', ['-C', gitRepo, 'add', 'a.txt']);
+  await run('git', ['-C', gitRepo, 'commit', '-m', 'base']);
+
+  const before = await stat(file);
+  await writeFile(file, 'w1\n');
+  await utimes(file, before.atime, before.mtime);
+  const later = new Date(Date.now() + 5000);
+  await utimes(join(gitRepo, '.git', 'index'), later, later);
+
+  const snapshot = await snapshotWorkingTree(gitRepo);
+  assert.equal(await run('git', ['-C', gitRepo, 'cat-file', '-p', snapshot + ':a.txt']), 'w1');
+});

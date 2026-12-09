@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { appendEvent } from './events.js';
@@ -318,6 +318,10 @@ export async function snapshotWorkingTree(
   try {
     if (await exists(realIndexPath)) {
       await copyFile(realIndexPath, tempIndexPath);
+      // The copy is new, so git would trust every cached stat older than it and miss an edit made in
+      // the same second at the same size. An index time of 1 s makes those entries racy: git then
+      // compares their content. (0 would mean "unknown" and turn the check off.)
+      await utimes(tempIndexPath, 1, 1);
     }
     await git(['-C', root, 'add', '-A'], env);
     const tree = await git(['-C', root, 'write-tree'], env);
