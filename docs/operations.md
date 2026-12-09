@@ -77,8 +77,8 @@ Optional Claude statusline integration: `agentmux usage claude-statusline instal
 
 ## Runtime limits
 
-- Normal delegation: `spawn` or `spawn_many` returns at once; follow the reply's `continuation` (run the `wait_command` in the background, or let the queued message or channel event arrive). Independent batches automatically get a team.
-- Defaults: 30-minute execution deadline per turn, nesting depth at most 4, at most 16 pending turns per agent and 32 pending jobs across the state (`AGENTMUX_MAX_PENDING_JOBS` overrides the last).
+- Normal delegation: `spawn` or `spawn_many` returns at once; follow the reply's `continuation` (run the `wait_command` in the background, let the queued message arrive, or call `wait`). Independent batches automatically get a team.
+- Defaults: 30-minute execution deadline per turn, nesting depth at most 2 (when worker spawning is on), at most 16 pending turns per agent and 32 pending jobs across the state (`AGENTMUX_MAX_PENDING_JOBS` overrides the last).
 - Prompts travel over UTF-8 stdin, not command-line arguments; the broker uses one shared scheduler and persistent JSON state.
 - `queued` is persisted but not started, `running` is claimed, and `unknown` means execution may have had side effects before the broker disappeared. Never blindly replay unknown work.
 - A `wait` timeout does not cancel the job. Use `kill` to request termination and cancel queued turns, then verify completion before workspace cleanup.

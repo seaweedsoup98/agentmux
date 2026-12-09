@@ -119,6 +119,16 @@ test('terminal receipt covers queued cancellation, failed and unknown execution 
   assert.equal(Object.keys(state.messages).length,3);
 });
 
+test('a receipt says it was cut only when it was',()=>{
+  const now=new Date().toISOString();
+  const state:AgentmuxState={version:5,agents:{a:{id:'a',provider:'codex',cwd:'.',access:'read-only',status:'idle',createdAt:now,updatedAt:now}},jobs:{},teams:{},messages:{},delegations:{},events:[],nextEventSeq:1,hostSessions:{h:{id:'h',ownerPid:process.pid,connectionId:'conn',createdAt:now,updatedAt:now}}};
+  state.jobs.j_short={id:'j_short',agentId:'a',status:'succeeded',response:'short answer',replyToId:'h',createdAt:now,finishedAt:now};
+  state.jobs.j_long={id:'j_long',agentId:'a',status:'succeeded',response:'z'.repeat(2500),replyToId:'h',createdAt:now,finishedAt:now};
+  for(const id of ['j_short','j_long'])appendEvent(state,{type:'job.succeeded',createdAt:now,agentId:'a',jobId:id});
+  assert.equal(state.messages.msg_done_j_short.body,'codex job j_short succeeded\nshort answer');
+  assert.ok(state.messages.msg_done_j_long.body.endsWith('z'.repeat(2000)+'\n[first 2000 of 2500 characters; the full text: wait(job_ids=["j_long"], timeout_ms=0)]'));
+});
+
 test('external host default model is stored without launching any provider',async()=>{
   const root=await mkdtemp(join(tmpdir(),'agentmux-mcp-default-')),store=new StateStore(join(root,'state.json'));
   const a=await AgentManager.create(store,undefined);
@@ -130,4 +140,35 @@ test('external host default model is stored without launching any provider',asyn
     assert.equal((await store.load()).providerDefaults?.claude,undefined);
     await assert.rejects(a.setModelDefault('claude','--dangerously-skip-permissions'),/native model/);
   }finally{await a.shutdown();await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
+});
+
+test('a wait that times out marks the results it returns and leaves the running job\'s for later',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agentmux-partial-wait-')),bin=join(root,'bin'),cwd=join(root,'repo');
+  await mkdir(bin);await mkdir(cwd);
+  await writeFakeCommand(bin,'codex',[
+    '#!/usr/bin/env node',
+    "const p=require('node:fs').readFileSync(0,'utf8');",
+    "console.log(JSON.stringify({type:'thread.started',thread_id:'native-'+process.env.AGENTMUX_AGENT_ID}));",
+    "const end=()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'answer to '+p}}));console.log(JSON.stringify({type:'turn.completed'}));};",
+    "if(p==='slow')setTimeout(end,3000);else end();"
+  ].join('\n'));
+  const old=process.env.PATH;process.env.PATH=bin+delimiter+dirname(process.execPath);
+  const store=new StateStore(join(root,'state.json')),a=await AgentManager.create(store,undefined);
+  const ended=async(id:string)=>{for(let i=0;i<300;i++){const j=(await store.load()).jobs[id];if(j&&j.status!=='queued'&&j.status!=='running')return;await new Promise(r=>setTimeout(r,50));}throw new Error(id+' did not end');};
+  try{
+    a.attachMcp();
+    const fast=await a.spawn({provider:'codex',cwd,prompt:'fast',access:'read-only'});
+    const slow=await a.spawn({provider:'codex',cwd,prompt:'slow',access:'read-only'});
+    await ended(fast.job.id);
+    const result=await a.wait([fast.job.id,slow.job.id],100);
+    assert.equal(result.timedOut,true);
+    assert.equal(result.jobs[0].response,'answer to fast');
+    assert.ok((await store.load()).messages['msg_done_'+fast.job.id].readAt,'the result wait returned is not delivered again');
+    await ended(slow.job.id);
+    const unread=await a.inbox();
+    assert.deepEqual(unread.map(m=>m.jobId),[slow.job.id],'the job that was still running is delivered later');
+  }finally{
+    process.env.PATH=old;
+    await a.shutdown();await rm(root,{recursive:true,force:true}).catch(()=>undefined);
+  }
 });

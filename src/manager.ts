@@ -239,6 +239,12 @@ export class AgentManager {
     return mail.wait(this.ctx, jobIds, timeoutMs, options);
   }
 
+  /** Progress of jobs without waiting or marking anything read. */
+  async jobProgress(jobIds: string[]): Promise<JobProgress[]> {
+    await this.reconcile();
+    return mail.jobProgress(this.ctx, jobIds);
+  }
+
   async shutdown(): Promise<void> {
     await hosts.disconnectHost(this.ctx);
     await this.execution.shutdown();

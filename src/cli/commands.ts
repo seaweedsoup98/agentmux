@@ -126,7 +126,7 @@ export const WAIT_COMMAND: CommandSpec = {
   path: ['wait'],
   summary: 'Block until jobs finish and print results',
   description:
-    'Used by hosts as a background shell command so they are woken when worker jobs finish.',
+    'Used by hosts as a background shell command so they are woken when worker jobs finish. Only a host marks the results it receives read: pass --host with the host session id; without it the results are printed and nothing is marked.',
   positionals: [
     { name: 'job_id', description: 'Job ID(s) to wait for', required: true, variadic: true },
   ],
@@ -140,8 +140,14 @@ export const WAIT_COMMAND: CommandSpec = {
       description: 'Max wait time (e.g. 30, 30s, 30m, 2h; default 2h)',
     },
     { name: 'state', type: 'string', arg: '<path>', description: 'Path to state.json' },
+    {
+      name: 'host',
+      type: 'string',
+      arg: '<id>',
+      description: 'Host session id the results are addressed to; only its receipts are marked read',
+    },
   ],
-  examples: ['agentmux wait j_123 --timeout 30m', 'agentmux wait j_1 j_2 --any'],
+  examples: ['agentmux wait j_123 --timeout 30m', 'agentmux wait j_1 j_2 --any --host h_abc'],
   run: async (ctx) => {
     const { parseDurationMs, executeWait } = await import('../wait-cli.js');
     const timeoutRaw = ctx.options.timeout as string | undefined;
@@ -150,6 +156,7 @@ export const WAIT_COMMAND: CommandSpec = {
       {
         jobIds: ctx.positionals,
         any: ctx.options.any === true,
+        host: ctx.options.host as string | undefined,
         timeoutMs,
         statePath: ctx.options.state as string | undefined,
       },

@@ -176,7 +176,7 @@ test('a client on protocol revision 2026-07-28 is recognized from each request',
   }
 });
 
-test('a host that cannot be woken still gets the result in the spawn call', async () => {
+test('a host that cannot be woken gets the job at once and calls wait itself', async () => {
   const waits: number[] = [];
   const client = await connect({
     async spawn() { return { agent: { id: 'a_1', provider: 'codex', model: 'gpt-x' }, job: { ...done, status: 'queued', response: undefined } } as never; },
@@ -184,9 +184,25 @@ test('a host that cannot be woken still gets the result in the spawn call', asyn
   }, 'codex-mcp-client');
   try {
     const result = await client.request('tools/call', { name: 'spawn', arguments: { provider: 'codex', prompt: 'review' } });
-    assert.deepEqual(JSON.parse(result.content![0].text), { job: 'j_1', agent: 'a_1', provider: 'codex', status: 'succeeded', response: 'looks good', session: 'thread-1', model: 'gpt-x' });
-    assert.equal(waits.length, 1);
-    assert.ok(waits[0] <= 45_000 && waits[0] > 44_000, 'the inline wait counts the time spawn took: ' + waits[0]);
+    assert.deepEqual(JSON.parse(result.content![0].text), { job: 'j_1', agent: 'a_1', provider: 'codex', status: 'queued', model: 'gpt-x', continuation: 'wait' });
+    assert.equal(waits.length, 0, 'spawn does not hold the host');
+  } finally { await client.close(); }
+});
+
+test('a woken worker\'s job comes back with a continuation, and no channel is offered', async () => {
+  const client = await connect({
+    async messageSend() {
+      return { message: { id: 'msg_1' }, wakeJob: { ...done, status: 'queued', response: undefined, replyToId: 'h_1' } } as never;
+    },
+    async inbox() { return []; },
+  }, 'claude-code', '2026-07-28');
+  try {
+    const sent = JSON.parse((await client.request('tools/call', { name: 'message_send', arguments: { to_agent_id: 'reviewer', message: 'also check b.ts', wake: true } })).content![0].text);
+    assert.equal(sent.wake_job, 'j_1');
+    assert.equal(sent.continuation, 'background');
+    assert.match(sent.wait_command, / wait --host h_1 (--state "[^"]+" )?j_1$/);
+    const discovered = await client.request('server/discover', {}) as { capabilities?: { experimental?: Record<string, unknown> } };
+    assert.equal(discovered.capabilities?.experimental?.['claude/channel'], undefined);
   } finally { await client.close(); }
 });
 

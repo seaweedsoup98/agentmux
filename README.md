@@ -93,7 +93,7 @@ Handing off returns at once and the result comes back to the host by itself, so 
 | Native session it keeps | `thread_id` | `session_id` | `conversation_id` |
 | As your host, results arrive as | a queued message in the same thread | a background `agentmux wait` command | a background `agentmux wait` command |
 
-Claude Code can receive results as channel events instead (opt-in). Managed workers and other MCP clients wait in the call. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
+Other MCP clients and `codex exec` get the job at once and call `wait` for the result. To approve the background wait once in Claude Code, add the allow rule `Bash(agentmux wait:*)`: the command starts with `agentmux wait` when the `agentmux` on your PATH is the same install as the MCP server. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
 
 **Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each agent with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
 
@@ -149,7 +149,7 @@ Writable workers that run in parallel are isolated in Git worktrees; the control
 
 ## Documentation
 
-- [Install](docs/install.md): setup paths, native plugins, Claude Code channel, local checkout
+- [Install](docs/install.md): setup paths, native plugins, approving the background wait, local checkout
 - [Reference](docs/reference.md): tools, result delivery, models, messaging, CLI, environment variables
 - [Access and safety](docs/access.md): access modes per provider, worker permissions, worktrees
 - [Operations](docs/operations.md): doctor, recovery, limits, upgrades, tray, live validation

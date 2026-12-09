@@ -47,6 +47,9 @@ export interface EventsOptions {
 export interface WaitOptions {
   onProgress?:(jobs:JobProgress[])=>void|Promise<void>;
   signal?:AbortSignal;
+  /** Mark the caller's receipts of the jobs that have ended as read. Default: true. A caller whose reply
+   * will not be seen (a canceled call) turns it off. */
+  markRead?:boolean;
 }
 
 function storeMessage(
@@ -329,9 +332,11 @@ export async function wait(
         await Promise.resolve().then(()=>options.onProgress!(progress)).catch(()=>undefined);
         lastReport=now;lastKey=key;
       }
-      if(terminal){await markReceiptsRead(ctx,ids);return {jobs,timedOut:false,progress};}
+      // What the caller is told here it does not need again from inbox, also when others still run.
+      const ended=()=>jobs.filter(job=>!isPendingJob(job)).map(job=>job.id);
+      if(terminal){if(options.markRead!==false)await markReceiptsRead(ctx,ids);return {jobs,timedOut:false,progress};}
       const remaining=deadline-Date.now();
-      if(remaining<=0)return {jobs,timedOut:true,progress};
+      if(remaining<=0){if(options.markRead!==false)await markReceiptsRead(ctx,ended());return {jobs,timedOut:true,progress};}
       await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
     }
   } finally {
@@ -345,10 +350,11 @@ export async function wait(
   }
 }
 
-/** A caller that received a job's result through wait does not need the same result again from inbox. */
+/** A caller that received a job's result through wait does not need the same result again from inbox.
+ * Only receipts addressed to the caller are marked. */
 async function markReceiptsRead(ctx:ManagerContext,jobIds:string[]):Promise<void>{
   const me=ctx.callerAgentId??(ctx.mcpConnection?ctx.hostSessionId:undefined);
-  if(!me)return;
+  if(!me||!jobIds.length)return;
   await ctx.store.transaction(state=>{
     const now=new Date().toISOString();
     for(const id of jobIds){
@@ -360,6 +366,18 @@ async function markReceiptsRead(ctx:ManagerContext,jobIds:string[]):Promise<void
 
 export async function runtimeStatus(ctx: ManagerContext) {
   return ctx.execution.status();
+}
+
+/** The progress of jobs the caller can see, read-only: no receipt is marked and nothing waits. */
+export async function jobProgress(ctx: ManagerContext, jobIds: string[]): Promise<JobProgress[]> {
+  const state = await ctx.store.load();
+  return jobIds.flatMap((id) => {
+    const job = state.jobs[id];
+    const agent = job ? state.agents[job.agentId] : undefined;
+    if (!job || !agent) return [];
+    try { assertCallerCanAccessAgent(ctx, state, agent); } catch { return []; }
+    return [describeJob(job, agent)];
+  });
 }
 
 export async function list(ctx: ManagerContext): Promise<AgentSession[]> {
