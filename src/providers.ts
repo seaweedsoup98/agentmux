@@ -114,10 +114,16 @@ function codexSandbox(access: AccessMode): string {
   return 'workspace-write';
 }
 
+/** `codex exec` refuses a folder outside git that Codex does not trust. A read-only worker cannot change
+ * anything there, so it skips that check; a writer keeps it, since git is how the user undoes its edits. */
+function codexExecArgs(access: AccessMode): string[] {
+  return ['exec', '--json', '--sandbox', codexSandbox(access), ...(access === 'read-only' ? ['--skip-git-repo-check'] : [])];
+}
+
 const codex: ProviderAdapter = {
   name: 'codex',
   start(request): CommandSpec {
-    const args = ['exec', '--json', '--sandbox', codexSandbox(request.access)];
+    const args = codexExecArgs(request.access);
     if (request.model) args.push('--model', request.model);
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');
@@ -126,7 +132,7 @@ const codex: ProviderAdapter = {
     return { command: 'codex', args, cwd: request.cwd, stdin: request.prompt };
   },
   resume(request, nativeSessionId): CommandSpec {
-    const args = ['exec', '--json', '--sandbox', codexSandbox(request.access)];
+    const args = codexExecArgs(request.access);
     if (request.model) args.push('--model', request.model);
     if (request.effort) {
       args.push('-c', 'model_reasoning_effort="' + request.effort + '"');

@@ -81,6 +81,7 @@ test('Codex resume reapplies execution policy before the resume subcommand', () 
     '--json',
     '--sandbox',
     'read-only',
+    '--skip-git-repo-check',
     '--model',
     'gpt-test',
     '-c',
@@ -90,6 +91,17 @@ test('Codex resume reapplies execution policy before the resume subcommand', () 
     '-',
   ]);
   assert.equal(command.stdin, 'continue');
+});
+
+test('a read-only Codex worker runs outside git; a writer keeps Codex\'s trust check', () => {
+  const codex = getProvider('codex');
+  const base = { prompt: 'p', cwd: '/tmp/not-git' };
+  assert.ok(codex.start({ ...base, access: 'read-only' }).args.includes('--skip-git-repo-check'));
+  assert.ok(codex.resume({ ...base, access: 'read-only' }, 't').args.includes('--skip-git-repo-check'));
+  for (const access of ['workspace-write', 'full'] as const) {
+    assert.ok(!codex.start({ ...base, access }).args.includes('--skip-git-repo-check'), access);
+    assert.ok(!codex.resume({ ...base, access }, 't').args.includes('--skip-git-repo-check'), access);
+  }
 });
 
 test('Claude adapter applies model and effort on start and resume', () => {

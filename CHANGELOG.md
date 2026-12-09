@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Codex outside a git repository
+- A read-only Codex worker now runs in a folder that is not a git repository: it can change nothing there, so AgentMux passes Codex's `--skip-git-repo-check`. Before, Codex refused with "Not inside a trusted directory".
+- A Codex worker that edits files still needs a git repository or a folder Codex trusts, because git is how you undo its edits. That refusal is now the error code `WORKSPACE_UNTRUSTED`, which says to run `git init` in the folder or trust it in Codex.
+
 ### Finished jobs no longer keep their whole output in the state file
 - When a job ends, its long text (the answer, stderr, the error, the task kept for `recover`, and a canceled turn's partial answer) moves to `~/.agentmux/jobs/<job id>.json`. `state.json`, which every change rewrites, keeps the first 400 characters of each and their full lengths (`body.chars`). The file is written before the state, so a crash loses nothing.
 - `wait`, `agentmux wait`, a result receipt (`inbox`, the Codex queue), `recover`, `cancel` and the note a turn after a canceled one gets read the whole text from the file. `list` and `status` show the first 400 characters. If the file is gone, readers get those 400 characters and a note that the rest is gone, never an error; `recover` then asks for the task as `prompt`.
