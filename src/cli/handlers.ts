@@ -7,15 +7,25 @@ import {
   removeClaudeStatusline,
   statuslineText,
 } from '../claude-statusline.js';
-import { doctorHosts, doctorProviders } from '../doctor.js';
+import {
+  doctorGit,
+  doctorHosts,
+  doctorProviders,
+  hostCheckState,
+  isBrokenProvider,
+  providerCheckState,
+  type CheckState,
+  type GitHealth,
+  type HostHealth,
+} from '../doctor.js';
 import { installNativePlugins } from '../plugin-install.js';
-import { rememberUsage } from '../provider-health.js';
-import { checkReadiness, formatReadiness } from '../readiness.js';
+import { rememberUsage, type RuntimeProviderHealth } from '../provider-health.js';
+import { checkMark, checkReadiness, formatAge, formatReadiness, type AgentReadiness } from '../readiness.js';
 import { JobRuntime } from '../runtime.js';
 import { parseHostList, resolveRuntimeSpec, runSetup, type RuntimeSpec } from '../setup.js';
 import { StateStore } from '../state.js';
 import type { ProviderName } from '../types.js';
-import { parseClaudeStatusline } from '../usage.js';
+import { claudeUsageSetup, formatUsageWindowLabel, parseClaudeStatusline } from '../usage.js';
 import { EXIT_FAILED, EXIT_OK } from './exit-codes.js';
 import { formatCommand } from './shell-quote.js';
 import { UsageError, type CliIo } from './types.js';
@@ -32,6 +42,126 @@ export function parseHostsOption(rawValues: readonly string[] | undefined): Prov
     throw new UsageError('--hosts requires at least one host');
   }
   return parsed;
+}
+
+export interface DoctorCheck {
+  id: string;
+  category: 'provider' | 'host' | 'agent' | 'broker' | 'git';
+  target?: string;
+  name: string;
+  state: CheckState;
+  detail: string;
+  checkedAt?: string;
+  step?: string;
+}
+
+/** Git matters only for worktree isolation: missing is optional, too old is a problem. */
+function gitDoctorCheck(git: GitHealth): DoctorCheck {
+  const state: CheckState = !git.installed ? 'na' : git.supported ? 'ok' : 'problem';
+  const detail = !git.installed
+    ? 'not installed (needed only for worktree isolation)'
+    : git.supported
+      ? (git.version ?? 'installed')
+      : (git.version ? git.version + ': ' : '') + (git.error ?? 'worktree isolation needs git ' + git.requiredVersion + ' or later');
+  return { id: 'git', category: 'git', name: 'git', state, detail };
+}
+
+export function formatExecutionEnvironment(env: string): string {
+  if (env === 'current-shell') return 'broker off (starts when needed)';
+  if (env === 'broker') return 'broker running';
+  return env;
+}
+
+function buildDoctorChecks(
+  providers: RuntimeProviderHealth[],
+  hosts: HostHealth[],
+  readiness: AgentReadiness[],
+  executionEnvironment: string,
+  brokerNote: string | undefined,
+): DoctorCheck[] {
+  const checks: DoctorCheck[] = [];
+  for (const p of providers) {
+    const state = providerCheckState(p);
+    const broken = isBrokenProvider(p);
+    const detail = broken
+      ? p.error ?? 'installed but fails to start'
+      : !p.installed || p.state === 'missing'
+        ? 'not installed'
+        : p.state === 'auth_required' || p.auth === 'required'
+          ? 'login required'
+          : p.blocks.length
+            ? p.blocks.map((b) => 'blocked (' + (b.model ?? 'profile') + '): ' + b.failure.code + ' until ' + b.until).join('; ')
+            : p.auth !== 'ready' || p.state !== 'ready'
+              ? p.provider === 'antigravity'
+                ? 'login not checked (AGY has no free login check; the first run reports it)'
+                : 'auth unknown' + (p.error ? ': ' + p.error : '')
+              : p.warnings?.length
+                ? p.warnings.join('; ')
+                : 'ready' + (p.version ? ' (' + p.version + ')' : '');
+    const step = broken || !p.installed
+      ? p.installHint
+      : p.auth === 'required'
+        ? p.loginHint
+        : undefined;
+    checks.push({
+      id: 'provider:' + p.provider,
+      category: 'provider',
+      target: p.provider,
+      name: 'cli',
+      state,
+      detail,
+      ...(p.checkedAt ? { checkedAt: p.checkedAt } : {}),
+      ...(step ? { step } : {}),
+    });
+  }
+  for (const h of hosts) {
+    const state = hostCheckState(h);
+    const target = h.agentmuxServer;
+    const detail = h.broken
+      ? h.detail ?? 'installed but fails to start'
+      : !h.installed
+        ? 'not installed'
+        : target?.status === 'other_version' || target?.status === 'missing_entry'
+          ? 'launches ' +
+            (target.status === 'missing_entry' ? 'a missing file ' : 'AgentMux ' + target.version + ' at ') +
+            (target.entry ?? target.command) +
+            '; run agentmux setup from this version and restart the host'
+          : h.mcpConfigured
+            ? 'configured'
+            : h.pluginConfigured
+              ? 'plugin'
+              : 'not configured';
+    checks.push({
+      id: 'host:' + h.host,
+      category: 'host',
+      target: h.host,
+      name: 'mcp',
+      state,
+      detail,
+    });
+  }
+  checks.push({
+    id: 'broker',
+    category: 'broker',
+    name: 'broker',
+    state: brokerNote ? 'unknown' : executionEnvironment === 'broker' ? 'ok' : 'na',
+    detail: brokerNote ? 'broker check failed: ' + brokerNote : formatExecutionEnvironment(executionEnvironment),
+  });
+  for (const r of readiness) {
+    for (const c of r.checks) {
+      checks.push({
+        id: 'agent:' + r.kind + ':' + c.name,
+        category: 'agent',
+        target: r.kind,
+        name: c.name,
+        state: c.state,
+        detail: c.detail,
+        ...(c.checkedAt ? { checkedAt: c.checkedAt } : {}),
+        ...(c.step ? { step: c.step } : {}),
+      });
+    }
+  }
+  return checks;
 }
 
 export async function runDoctorHandler(args: { json: boolean; usage: boolean }, io: CliIo): Promise<number> {
@@ -61,19 +191,26 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
   const pathDifferences = providers
     .filter((p) => localProviders.find((x) => x.provider === p.provider)?.executable !== p.executable)
     .map((p) => p.provider);
+  const readiness = await checkReadiness({ statePath: store.path, providers: localProviders, probeUsage: false });
+  const checks = buildDoctorChecks(providers, hosts, readiness, executionEnvironment, brokerNote);
+  const git = await doctorGit();
+  const gitCheck = gitDoctorCheck(git);
+  checks.push(gitCheck);
+  const exitCode = checks.some((c) => c.state === 'problem') ? EXIT_FAILED : EXIT_OK;
   if (args.json) {
     io.stdout(
       JSON.stringify(
-        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote },
+        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote, git, readiness, checks },
         null,
         2,
       ) + '\n',
     );
-    return EXIT_OK;
+    return exitCode;
   }
   printDoctor(io, providers, hosts);
-  io.stdout('\nExecution environment: ' + executionEnvironment + '\n');
-  if (brokerNote) io.stdout('Broker diagnostic: ' + brokerNote + '\n');
+  io.stdout('\nExecution environment: ' + formatExecutionEnvironment(executionEnvironment) + '\n');
+  io.stdout(checkMark(gitCheck.state) + ' Git: ' + gitCheck.detail + '\n');
+  if (brokerNote) io.stdout('? Broker diagnostic: ' + brokerNote + '\n');
   if (pathDifferences.length) {
     io.stdout(
       'CLI paths differ from current shell: ' +
@@ -83,33 +220,45 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
   }
   for (const p of providers) {
     for (const b of p.blocks) {
-      io.stdout(p.provider + ' blocked (' + (b.model ?? 'profile') + '): ' + b.failure.code + ' until ' + b.until + '\n');
+      io.stdout('✗ ' + label(p.provider) + ' blocked (' + (b.model ?? 'profile') + '): ' + b.failure.code + ' until ' + b.until + '\n');
     }
     if (options.usage) {
+      if (!p.installed || isBrokenProvider(p)) continue;
       for (const w of p.usage?.windows ?? []) {
+        const observed = w.observedAt ?? p.usage?.observedAt;
+        const age = formatAge(observed);
+        const checked = age ? ' (checked ' + age + ')' : observed ? ' (checked ' + observed + ')' : '';
+        const wMark = w.usedPercent === undefined ? '?' : '✓';
         io.stdout(
-          p.provider +
+          wMark +
             ' ' +
-            w.pool +
-            '/' +
-            w.window +
+            label(p.provider) +
+            ' ' +
+            formatUsageWindowLabel(w, p.provider) +
             ': ' +
             (w.usedPercent === undefined ? 'unknown' : w.usedPercent + '% used') +
             (w.resetsAt ? ' resets ' + w.resetsAt : '') +
-            '; observed ' +
-            (w.observedAt ?? p.usage?.observedAt) +
+            checked +
             '\n',
         );
       }
       if (p.usage?.report && !p.usage.windows.length) {
-        io.stdout(p.provider + ' quota: usage unparsed; native report follows\n' + p.usage.report + '\n');
+        io.stdout('? ' + label(p.provider) + ' quota: usage unparsed; native report follows\n' + p.usage.report + '\n');
       }
-      if (p.usageNote) io.stdout(p.provider + ': ' + p.usageNote + '\n');
-      if (!p.usage) io.stdout(p.provider + ' quota: unknown' + (p.usageSetup ? ' (' + p.usageSetup + ')' : '') + '\n');
+      if (p.usageNote) io.stdout('? ' + label(p.provider) + ': ' + p.usageNote + '\n');
+      if (!p.usage) {
+        if (p.provider === 'claude' && p.authMethod === 'api') {
+          io.stdout('- Claude Code quota: not available (API-key billing has no plan windows to track)\n');
+        } else if (p.provider === 'claude') {
+          io.stdout('- Claude Code quota: optional — ' + (p.usageSetup ?? claudeUsageSetup()) + '\n');
+        } else {
+          io.stdout('? ' + label(p.provider) + ' quota: unknown' + (p.usageSetup ? ' (' + p.usageSetup + ')' : '') + '\n');
+        }
+      }
     }
   }
-  io.stdout('\nAgents\n' + formatReadiness(await checkReadiness({ providers: localProviders, probeUsage: false })) + '\n');
-  return EXIT_OK;
+  io.stdout('\nAgents\n' + formatReadiness(readiness) + '\n');
+  return exitCode;
 }
 
 export async function runBrokerStopHandler(io: CliIo): Promise<number> {
@@ -341,21 +490,37 @@ export async function runPluginsShowHandler(io: CliIo): Promise<number> {
 
 function printDoctor(
   io: CliIo,
-  providers: Awaited<ReturnType<typeof doctorProviders>>,
-  hosts: Awaited<ReturnType<typeof doctorHosts>>,
+  providers: RuntimeProviderHealth[],
+  hosts: HostHealth[],
 ): void {
   io.stdout('agentmux doctor\n\nProviders\n');
   for (const provider of providers) {
+    const state = providerCheckState(provider);
+    const broken = isBrokenProvider(provider);
+    const mark = checkMark(state);
     const version = provider.version ? '  ' + provider.version : '';
-    const auth = provider.auth === 'unknown' ? ' (auth unknown)' : '';
-    io.stdout(pad(label(provider.provider), 16) + pad(provider.state, 16) + version + auth + '\n');
-    if (provider.state === 'missing' && provider.installHint) {
+    let statusText: string;
+    if (broken) {
+      statusText = provider.error ?? 'installed but fails to start';
+    } else if (!provider.installed || provider.state === 'missing') {
+      statusText = 'not installed';
+    } else {
+      const auth =
+        provider.auth === 'unknown'
+          ? provider.provider === 'antigravity'
+            ? ' (login not checked)'
+            : ' (auth unknown' + (provider.error ? ': ' + provider.error : '') + ')'
+          : '';
+      statusText = pad(provider.state, 16) + version + auth;
+    }
+    io.stdout(mark + ' ' + pad(label(provider.provider), 16) + statusText + '\n');
+    if ((provider.state === 'missing' || broken) && provider.installHint) {
       io.stdout('  install: ' + provider.installHint + '\n');
     }
-    if (provider.state === 'auth_required' && provider.loginHint) {
+    if (!broken && provider.state === 'auth_required' && provider.loginHint) {
       io.stdout('  login: ' + provider.loginHint + '\n');
     }
-    if (provider.error && provider.state !== 'missing') {
+    if (!broken && provider.error && provider.state !== 'missing' && provider.auth !== 'unknown') {
       io.stdout('  note: ' + provider.error + '\n');
     }
     for (const warning of provider.warnings ?? []) {
@@ -365,14 +530,18 @@ function printDoctor(
 
   io.stdout('\nMCP hosts\n');
   for (const host of hosts) {
-    const status = !host.installed
-      ? 'not installed'
-      : host.mcpConfigured
-        ? 'configured'
-        : host.pluginConfigured
-          ? 'plugin'
-          : 'not configured';
-    io.stdout(pad(label(host.host), 16) + status + '\n');
+    const state = hostCheckState(host);
+    const mark = checkMark(state);
+    const status = host.broken
+      ? host.detail ?? 'installed but fails to start'
+      : !host.installed
+        ? 'not installed'
+        : host.mcpConfigured
+          ? 'configured'
+          : host.pluginConfigured
+            ? 'plugin'
+            : 'not configured';
+    io.stdout(mark + ' ' + pad(label(host.host), 16) + status + '\n');
     const target = host.agentmuxServer;
     if (target?.status === 'other_version' || target?.status === 'missing_entry') {
       io.stdout(

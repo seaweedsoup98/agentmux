@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { runCommand } from './command.js';
 import { jsonObject, object, redactDiagnostic } from './compatibility.js';
 import { terminateTree } from './process.js';
-import type { UsageSnapshot, UsageWindow } from './types.js';
+import type { ProviderName, UsageSnapshot, UsageWindow } from './types.js';
 
 type Obj = Record<string,unknown>;
 export interface UsageProbe { snapshot?: UsageSnapshot; note?: string }
@@ -181,8 +181,64 @@ export function usageStatus(snapshot:UsageSnapshot|undefined):'windows'|'unparse
   return snapshot?.report?'unparsed':'none';
 }
 
-/** Claude has no quota RPC: it is seen only in worker stream events or a statusline feed the user wires up. */
-export const CLAUDE_USAGE_SETUP='Claude quota appears after a Claude worker turn reports rate limits. For continuous updates, pipe the native statusline JSON to `agentmux usage capture-claude` from your Claude Code statusline command (AgentMux does not change that setting).';
+/** Shared guidance for optional Claude quota tracking (used by readiness, doctor, tray snapshot, and providers tool). */
+export function claudeUsageSetup(options: { hasCustomStatusline?: boolean } = {}): string {
+  if (options.hasCustomStatusline) {
+    return 'Claude has no quota API; your statusline already runs its own command, so pipe its stdin JSON to `agentmux usage capture-claude --quiet` from that script';
+  }
+  return 'Claude quota appears after a Claude worker run; for continuous updates, run `agentmux usage claude-statusline install` or pipe stdin JSON to `agentmux usage capture-claude --quiet` from your own statusline script';
+}
+
+/** Claude has no quota RPC: it is seen only in worker stream events or a statusline feed the user sets up. */
+export const CLAUDE_USAGE_SETUP=claudeUsageSetup();
+
+/** Human-readable name for a usage window's time span ('5-hour', 'weekly', etc.). */
+export function formatUsageWindowName(window: Pick<UsageWindow, 'window' | 'durationMinutes'>): string {
+  switch (window.window) {
+    case 'five_hour': return '5-hour';
+    case 'seven_day':
+    case 'weekly': return 'weekly';
+    case 'daily': return 'daily';
+    case 'monthly': return 'monthly';
+    case 'spend_limit': return 'spend limit';
+  }
+  const mins = window.durationMinutes;
+  if (typeof mins === 'number' && Number.isFinite(mins) && mins > 0) {
+    const rounded = Math.round(mins);
+    if (rounded === 300) return '5-hour';
+    if (rounded === 10080) return 'weekly';
+    if (rounded === 1440) return 'daily';
+    if (rounded >= 28 * 1440) return 'monthly';
+    if (rounded % 1440 === 0) return (rounded / 1440) + '-day';
+    if (rounded % 60 === 0) return (rounded / 60) + '-hour';
+    return rounded + '-min';
+  }
+  if (window.window === 'primary') return '5-hour';
+  if (window.window === 'secondary') return 'weekly';
+  return window.window.replace(/_/g, ' ');
+}
+
+/** Human-readable pool name, omitted when it only repeats the provider name. */
+export function formatUsagePoolName(pool: string, provider?: ProviderName): string | undefined {
+  const normalized = pool.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (provider === 'codex' && normalized === 'codex') return undefined;
+  if (provider === 'claude' && (normalized === 'claude' || normalized === 'gateway-spend')) return undefined;
+  if (normalized === 'gemini') return 'Gemini';
+  if (normalized === 'claude-gpt') return 'Claude/GPT';
+  if (normalized === 'antigravity') return 'Antigravity';
+  return pool;
+}
+
+/** Human-readable label for a usage window, including pool names for AGY pools (e.g. 'Gemini 5-hour', 'Claude/GPT weekly'). */
+export function formatUsageWindowLabel(
+  window: Pick<UsageWindow, 'pool' | 'window' | 'durationMinutes'>,
+  provider?: ProviderName,
+): string {
+  const span = formatUsageWindowName(window);
+  const pool = formatUsagePoolName(window.pool, provider);
+  return pool ? pool + ' ' + span : span;
+}
 
 /** /usage is a CLI-handled command, not an agent turn. Require the explicit
  * slash-command switch so a user setting cannot send /usage to the model. */
