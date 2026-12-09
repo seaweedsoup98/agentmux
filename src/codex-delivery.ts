@@ -1,5 +1,5 @@
 import { redactDiagnostic } from './compatibility.js';
-import { readableMessage } from './delivery.js';
+import { readableMessages } from './delivery.js';
 import { discoverExecutable } from './discovery.js';
 import { appendEvent } from './events.js';
 import { chunks, codexQueue, queueLimit, render, type QueueRunner } from './host-push.js';
@@ -90,11 +90,13 @@ export class QueueDelivery {
       const due = Object.values(state.messages).filter((m) => ready(m, now)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       for (const message of due) {
         const thread = queueThread(state, message);
-        if (thread) byThread.set(thread, [...(byThread.get(thread) ?? []), readableMessage(state, message)]);
+        if (thread) byThread.set(thread, [...(byThread.get(thread) ?? []), message]);
       }
       if (!byThread.size) return;
       const codex = await this.codexPath();
-      for (const [thread, batch] of byThread) await this.deliverThread(thread, batch, codex).catch(() => undefined);
+      for (const [thread, batch] of byThread) {
+        await this.deliverThread(thread, await readableMessages(this.store, state, batch), codex).catch(() => undefined);
+      }
     } catch {
       // A transient state read or lock failure: the next pass retries, and nothing was marked.
     } finally {

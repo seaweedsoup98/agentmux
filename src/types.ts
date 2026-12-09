@@ -172,6 +172,18 @@ export interface AgentJob {
   cancelRequestedAt?: string;
   waitingFor?: string[];
   waitUntil?: number;
+  /** Set once the job has ended with a text field longer than 400 characters: the whole text is in
+   * jobs/<id>.json next to the state file, and the field here keeps its first 400 characters (job-body.ts). */
+  body?: JobBody;
+}
+
+/** Where the text of a finished job went. */
+export interface JobBody {
+  /** The full length of each field that was cut, by its path: response, stderr, error, recoveryPrompt,
+   * failure.message, checkpoint.partialResponse. */
+  chars: Partial<Record<string, number>>;
+  /** Only on a copy from fullJob: the file could not be read, so the cut fields end with a note that says so. */
+  missing?: boolean;
 }
 
 export interface AgentMessage {

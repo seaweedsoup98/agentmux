@@ -2,6 +2,7 @@ import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from '
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
+import { bodyFileContent, deleteJobBodies, jobBodyPath, longFields, readBodyText, summarize, sweepJobBodies } from './job-body.js';
 import { pruneState } from './state-prune.js';
 import type {
   AgentDelegation,
@@ -16,6 +17,8 @@ import type {
 
 /** events.jsonl is rotated before it grows past this; one older file is kept. */
 export const EVENT_LOG_MAX_BYTES = 4 * 1024 * 1024;
+/** How often a store looks for body files no job has (job-body.ts). */
+const BODY_SWEEP_MS = 60 * 60_000;
 export type UsageStore = Record<string, UsageSnapshot>;
 
 interface LegacyStateV1 {
@@ -64,14 +67,16 @@ export function agentmuxHome(): string {
   return process.env.AGENTMUX_HOME ?? join(homedir(), '.agentmux');
 }
 
-/** state.json holds the records (workers, jobs, messages, hosts). The event log and provider quota
- * live next to it, so a log line or a statusline refresh does not rewrite the whole file. They sit in
- * the state file's folder, like agents.json, so a state path of its own keeps its own copies. */
+/** state.json holds the records (workers, jobs, messages, hosts). The event log, provider quota and the
+ * text of finished jobs (jobs/, see job-body.ts) live next to it, so a log line or a statusline refresh
+ * does not rewrite the whole file, and the file a transaction rewrites stays small. They sit in the state
+ * file's folder, like agents.json, so a state path of its own keeps its own copies. */
 export class StateStore {
   readonly path: string;
   readonly lockPath: string;
   readonly eventLogPath: string;
   readonly usagePath: string;
+  private bodiesSweptAt = 0;
 
   constructor(path = join(agentmuxHome(), 'state.json')) {
     this.path = path;
@@ -91,8 +96,9 @@ export class StateStore {
     try {
       const state = await this.loadUnlocked();
       const result = await mutate(state);
-      pruneState(state);
+      const pruned = pruneState(state);
       await this.moveUsage(state).catch(() => undefined);
+      await this.moveJobBodies(state);
       // appendEvent stages events in state.events, and an AgentMux 0.6 process still appends its own
       // there. They go to events.jsonl only after the state is written, so the log never shows a
       // change that was not committed (a crash in between loses them instead). Appending under the
@@ -101,6 +107,12 @@ export class StateStore {
       await this.writeUnlocked(state);
       // The change is committed; failing now would make the caller retry it. The log is diagnostic.
       if (events.length) await this.appendEvents(events).catch(() => undefined);
+      // The files of removed jobs go once the state no longer names them; one left by a crash is swept later.
+      if (pruned.length) await deleteJobBodies(this.path, pruned);
+      if (Date.now() - this.bodiesSweptAt >= BODY_SWEEP_MS) {
+        this.bodiesSweptAt = Date.now();
+        await sweepJobBodies(this.path, state.jobs);
+      }
       return result;
     } finally {
       await release();
@@ -147,6 +159,25 @@ export class StateStore {
     } finally {
       await release();
     }
+  }
+
+  /** The long text of every job that has ended goes to its file in jobs/, and the state keeps its head
+   * (job-body.ts). This covers every way a job ends, and the jobs a 0.6 process or an earlier version
+   * stored whole. The file is written before the state that holds only the head, so a crash loses no
+   * text; a file that cannot be written leaves the text in the state for the next transaction. */
+  private async moveJobBodies(state: AgentmuxState): Promise<void> {
+    await Promise.all(Object.values(state.jobs).map(async (job) => {
+      const moved = longFields(job);
+      if (!moved) return;
+      try {
+        // A job cut before (only if a field changed since) keeps the text already in its file.
+        const earlier = job.body ? await readBodyText(this.path, job.id) : undefined;
+        await writeAtomic(jobBodyPath(this.path, job.id), bodyFileContent(job.id, { ...earlier, ...moved }));
+      } catch {
+        return;
+      }
+      summarize(job, moved);
+    }));
   }
 
   /** Quota an older version stored in state.json moves to usage.json once; usage.json wins after that. */

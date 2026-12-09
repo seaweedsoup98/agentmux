@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Finished jobs no longer keep their whole output in the state file
+- When a job ends, its long text (the answer, stderr, the error, the task kept for `recover`, and a canceled turn's partial answer) moves to `~/.agentmux/jobs/<job id>.json`. `state.json`, which every change rewrites, keeps the first 400 characters of each and their full lengths (`body.chars`). The file is written before the state, so a crash loses nothing.
+- `wait`, `agentmux wait`, a result receipt (`inbox`, the Codex queue), `recover`, `cancel` and the note a turn after a canceled one gets read the whole text from the file. `list` and `status` show the first 400 characters. If the file is gone, readers get those 400 characters and a note that the rest is gone, never an error; `recover` then asks for the task as `prompt`.
+- A job's file is deleted with the job. Files no job refers to (left by a crash, or by AgentMux 0.6, which removes old jobs without knowing their files) are deleted once they are a day old.
+- Jobs stored whole by an earlier version are moved on the next change to the state. The format version stays 5, and AgentMux 0.6 reads the 400-character heads.
+
 ### `agentmux uninstall`
 - New `agentmux uninstall` removes what setup installed: the AgentMux entry in each host's MCP config, the skills, the Antigravity worker profile, AgentMux's variables in Codex `env_vars`, the Claude Code statusline when AgentMux set it, the Windows tray (files, autostart value, Start menu shortcut) and the AgentMux 0.6 backup files next to your configs. The copies of your configs in `~/.agentmux/backups/` stay with the rest of `~/.agentmux`, so the files uninstall changes can be restored. Your own statusline, other MCP servers, other `env_vars`, Run values and shortcuts stay.
 - An enabled native AgentMux plugin is removed with the host's own command (Claude Code, Antigravity); for Codex the command says what to remove. An idle broker is stopped; a busy one keeps running and its jobs are listed. Worktrees that workers made in your repositories are removed when no work is left in them; the others are kept and listed with the worker and what is left.

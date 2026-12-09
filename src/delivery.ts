@@ -1,6 +1,7 @@
-import { isPendingJob,type AgentMessage,type AgentmuxState } from './types.js';
+import { isPendingJob,type AgentJob,type AgentMessage,type AgentmuxState } from './types.js';
 import { redactDiagnostic } from './compatibility.js';
 import { appendEvent } from './events.js';
+import { fullJob } from './job-body.js';
 
 /** How much of a job's output a receipt carries when it is read. */
 export const RECEIPT_OUTPUT_CHARS=2000;
@@ -37,10 +38,11 @@ export function recordJobOutcome(state: AgentmuxState, jobId: string, createdAt:
 /** The text of a message as a reader sees it. A job receipt is stored as its head line (plus warnings);
  * here the job's output is put between them: the first RECEIPT_OUTPUT_CHARS characters, and the note
  * only when the output was cut. Any other message, and a receipt an earlier version stored with its
- * output already in it, or whose job is gone, is returned as stored. */
-export function receiptBody(state:AgentmuxState,message:AgentMessage):string{
+ * output already in it, or whose job is gone, is returned as stored. The output is that of `job`, by
+ * default the job in the state; readableMessages passes the job with its whole text (job-body.ts). */
+export function receiptBody(state:AgentmuxState,message:AgentMessage,job?:AgentJob):string{
   if(message.kind!=='job_result'||!message.jobId)return message.body;
-  const job=state.jobs[message.jobId];
+  job??=state.jobs[message.jobId];
   if(!job)return message.body;
   const head=message.body.split('\n',1)[0],rest=message.body.slice(head.length);
   // What follows the head line in the new format is only the warnings line.
@@ -52,9 +54,18 @@ export function receiptBody(state:AgentmuxState,message:AgentMessage):string{
   return head+'\n'+whole.slice(0,RECEIPT_OUTPUT_CHARS)+cut.join('')+rest;
 }
 
-/** A copy of the message with its text as a reader sees it (see receiptBody). */
-export function readableMessage(state:AgentmuxState,message:AgentMessage):AgentMessage{
+/** A copy of the message with its text as a reader sees it (see receiptBody). For a job receipt, use
+ * readableMessages: the state keeps only the head of a finished job's long output. */
+export function readableMessage(state:AgentmuxState,message:AgentMessage,job?:AgentJob):AgentMessage{
   const copy=structuredClone(message);
-  copy.body=receiptBody(state,message);
+  copy.body=receiptBody(state,message,job);
   return copy;
+}
+
+/** Copies of the messages with their text as a reader sees it, a receipt with its job's whole output. */
+export async function readableMessages(store:{readonly path:string},state:AgentmuxState,messages:AgentMessage[]):Promise<AgentMessage[]>{
+  return Promise.all(messages.map(async(message)=>{
+    const job=message.kind==='job_result'&&message.jobId?state.jobs[message.jobId]:undefined;
+    return readableMessage(state,message,job&&await fullJob(store,job));
+  }));
 }

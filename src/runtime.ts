@@ -2,6 +2,7 @@ import { ProcessRunner } from './process.js';
 import { getProvider } from './providers.js';
 import { appendEvent } from './events.js';
 import { StateStore } from './state.js';
+import { fullJob } from './job-body.js';
 import { isPendingJob } from './types.js';
 import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observeProviderLine, redactDiagnostic, recoveryPrompt, replyQuotaFailure } from './compatibility.js';
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
@@ -211,6 +212,7 @@ export class JobRuntime {
     let failureProvider: AgentSession['provider'] | undefined;
     let checkpoint: JobCheckpoint = { launchAttempted: false, updatedAt: new Date().toISOString() };
     let canceledNote: string | undefined;
+    let canceledTurn: AgentJob | undefined;
 
     try {
       let prepared = await this.store.transaction((state) => {
@@ -240,7 +242,7 @@ export class JobRuntime {
         job.provider = agent.provider;
         job.activity={label:'checking provider',at:job.startedAt};
         job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
-        if (!firstRun && (!agent.transport || agent.transport === 'cli')) canceledNote = canceledTurnNote(state, job);
+        if (!firstRun && (!agent.transport || agent.transport === 'cli')) canceledTurn = previousCanceledTurn(state, job);
         appendEvent(state, {
           type: 'job.started',
           createdAt: job.startedAt,
@@ -252,6 +254,8 @@ export class JobRuntime {
       });
       if (!prepared) return;
       failureProvider = prepared.provider;
+      // Its whole partial answer: the state keeps only the head (job-body.ts).
+      if (canceledTurn) canceledNote = canceledTurnNote(await fullJob(this.store, canceledTurn));
 
       // Normal broker operation uses one shared scanner, not one JSON poll per worker.
       // Direct runtime calls still need a cancellation monitor.
@@ -755,16 +759,20 @@ function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
   });
 }
 
-/** A CLI session keeps the request of a canceled turn but not its unfinished answer (Claude Code, tried
- * on Windows). The next turn says so, with what AgentMux captured of that answer. */
-function canceledTurnNote(state: AgentmuxState, job: AgentJob): string | undefined {
+/** The turn of this worker before `job`, when it was canceled after it launched: a copy. */
+function previousCanceledTurn(state: AgentmuxState, job: AgentJob): AgentJob | undefined {
   let previous: AgentJob | undefined;
   for (const other of Object.values(state.jobs)) {
     if (other.id === job.id) break;
     if (other.agentId === job.agentId && other.startedAt) previous = other;
   }
-  if (previous?.status !== 'canceled' || !previous.checkpoint?.launchAttempted) return undefined;
-  const partial = previous.checkpoint.partialResponse?.trim();
+  return previous?.status === 'canceled' && previous.checkpoint?.launchAttempted ? structuredClone(previous) : undefined;
+}
+
+/** A CLI session keeps the request of a canceled turn but not its unfinished answer (Claude Code, tried
+ * on Windows). The next turn says so, with what AgentMux captured of that answer. */
+function canceledTurnNote(previous: AgentJob): string {
+  const partial = previous.checkpoint?.partialResponse?.trim();
   return '[AgentMux: your previous turn was canceled before it finished.' + (partial
     ? ' This session did not keep what you had written so far, which was:]\n' + partial.slice(-4096) + '\n[End of the canceled turn.]'
     : ']') + '\n\n';
