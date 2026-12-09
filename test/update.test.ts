@@ -212,6 +212,13 @@ test('setup --refresh updates outdated items and never installs a missing one', 
       assert.deepEqual(result.extras, []);
       assert.match(formatSetup(result), /fully quit and reopen Codex, Claude Code, Antigravity/);
 
+      // An unreadable settings.json does not mean AgentMux set a statusline: refresh leaves it alone.
+      await writeFile(p.settings, '{ not json');
+      const unreadable = await runSetup(setupOptions(m, win.shell, { refresh: true }));
+      assert.equal(unreadable.ok, true, JSON.stringify([unreadable.actions, unreadable.extras]));
+      assert.equal(await readFile(p.settings, 'utf8'), '{ not json');
+      assert.deepEqual(unreadable.extras, []);
+
       // Choices belong to setup without --refresh.
       const usage = captureIo();
       assert.equal(await runCli(['setup', '--refresh', '--hosts', 'codex', '--tray'], usage.io), EXIT_USAGE);
