@@ -80,6 +80,17 @@ agentmux doctor --json
 
 `status` and `doctor` read host config files to see what is registered; they never run a host's `mcp list` or `mcp get`, which would start every MCP server you configured.
 
+## Upgrade
+
+```bash
+agentmux update --check          # the running and latest versions (npm's answer is kept for 6 hours)
+agentmux update                  # asks, then installs the latest version and refreshes what setup installed
+```
+
+`agentmux update` works from a global install. It runs `npm install -g "@jiho.ko/agentmux@<latest>"` with your npm config, then the new version's `agentmux setup --refresh`: that updates only what is already installed and out of date (host entries, skills, the Codex `env_vars`, the statusline AgentMux set, the tray, which keeps its autostart setting), asks nothing, installs nothing new and leaves agent registrations alone. It also stops an idle older broker and does the 0.6 cleanup, like setup. Without a terminal, only `--yes` updates. Through npx there is nothing to update (npx runs the version you name), and a source checkout updates with git. Doing it by hand is the same: `npm install -g "@jiho.ko/agentmux@latest"`, then `agentmux setup`. Either way, fully quit and reopen your hosts afterwards.
+
+The Windows tray shows **Update to x.y.z** when a newer version is published (it checks at most every 6 hours, in the background) and runs `agentmux update --yes` in a console window after you confirm.
+
 ## Without a global install (npx)
 
 If you prefer not to install globally, run setup through npx:

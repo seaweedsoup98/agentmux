@@ -45,6 +45,8 @@ agentmux setup
 
 Setup은 오래된 것만 고치고, 이전 버전의 broker가 쉬고 있으면 종료합니다. 그다음 host를 완전히 종료했다가 다시 엽니다.
 
+전역 설치에서는 `agentmux update`가 이 둘을 한 번에 합니다. 최신 버전을 설치하고, 그 버전의 `setup --refresh`로 이미 설치된 것만 업데이트합니다(`agentmux update --check`는 확인만 합니다).
+
 ### 제거
 
 ```powershell
@@ -153,6 +155,8 @@ agentmux agents set-default codex --model "6 luna" --thought medium
 ## Windows tray
 
 `agentmux tray install`은 상태, 경고, provider별 남은 quota와 등록 상태가 들어 있는 우클릭 메뉴를 추가합니다. 작업을 맡기거나 무언가를 승인하지는 않습니다. [docs/operations.md](docs/operations.md#windows-tray)(영문)를 참고하세요.
+
+새 AgentMux가 나오면 메뉴에 **Update to x.y.z**가 나타납니다. 확인하면 콘솔 창에서 `agentmux update --yes`가 실행되고, 그 setup이 tray를 다시 시작합니다.
 
 ## 문제 해결
 
