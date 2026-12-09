@@ -24,7 +24,7 @@ Replies are compact JSON: a finished job is its response (or error and recovery 
 
 ## How results arrive
 
-A control tower dispatches work, keeps working or ends its turn, and continues the same conversation when the result arrives. `spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
+A host dispatches work, keeps working or ends its turn, and continues the same conversation when the result arrives. `spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
 
 | Host | `continuation` | How the result arrives |
 |---|---|---|
@@ -34,7 +34,7 @@ A control tower dispatches work, keeps working or ends its turn, and continues t
 
 No hook, daemon or settings change is needed for `background` and `queue`.
 
-Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message is stored as its head line (`<provider> job <id> <status>`, plus a warnings line); the job's result or error is filled in, up to 2000 characters and with a note only when it was cut, when the receipt is read: by `inbox`, by the Codex queue and by the messages `wait` returns, so the state file does not hold the output twice. It is not a new task and never wakes an agent. When `wait`, the Codex queue or the host's own background `agentmux wait --host <id>` already returned the result to that caller, the receipt is marked read, so the result is not delivered twice; a `wait` that times out marks the jobs that had ended. `agentmux wait` without `--host`, as a person types it, prints results and marks nothing. If the control tower finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
+Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message is stored as its head line (`<provider> job <id> <status>`, plus a warnings line); the job's result or error is filled in, up to 2000 characters and with a note only when it was cut, when the receipt is read: by `inbox`, by the Codex queue and by the messages `wait` returns, so the state file does not hold the output twice. It is not a new task and never wakes an agent. When `wait`, the Codex queue or the host's own background `agentmux wait --host <id>` already returned the result to that caller, the receipt is marked read, so the result is not delivered twice; a `wait` that times out marks the jobs that had ended. `agentmux wait` without `--host`, as a person types it, prints results and marks nothing. If the host finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
 
 A worker can also ask its host something with `message_send` to `"parent"`. On a `queue` host the message is queued to the thread like a result. On the others it ends the host's wait: the `wait` tool returns it early as `messages` next to the jobs, and `agentmux wait --host <id>` exits 0 with the message and the command to run again for the jobs still running. Either marks the message read. The host answers with `message_send` to that worker.
 
@@ -56,17 +56,7 @@ agentmux agents disable claude
 agentmux agents list
 ```
 
-Other agent commands:
-
-```text
-agentmux agents probe <kind> [--transport t]       Read the live model catalog (no prompt is sent)
-agentmux agents register <kind> --model <name> [--effort <level>] [--transport acp|app-server|cli]
-agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]
-agentmux agents enable|disable|remove|refresh <kind>
-agentmux agents check [kind...] [--no-usage]    Readiness: registered, defaults valid, login, usage tracked
-agentmux agents role-default <role> --effort <level> | --clear
-agentmux agents worker-mcp claude|codex agentmux|user
-```
+Every `agents` subcommand is in the [CLI](#cli) list.
 
 Agent kinds are `antigravity` (`agy`), `codex` and `claude`. Without a registry (`~/.agentmux/agents.json`) AgentMux keeps the v0.2 behaviour: every installed provider is usable through its headless CLI.
 
@@ -80,7 +70,7 @@ For registered agents, model names are matched against the list the agent itself
 "opus", "claude opus 5.5"                    -> the Opus entry
 ```
 
-Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "gemini 4" matches several AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the control tower asks you to choose. A name missing from a cached catalog refreshes it once (catalogs older than 10 minutes) before asking back.
+Version numbers must match. If no model is named, the default chosen at registration is used. If the name is unknown, ambiguous (for example "gemini 4" matches several AGY models) or no default exists, `spawn` returns `status: needs_input` with candidates; nothing starts and no quota is used, and the host asks you to choose. A name missing from a cached catalog refreshes it once (catalogs older than 10 minutes) before asking back.
 
 ## Transports and native sessions
 
@@ -104,12 +94,12 @@ Job results include the provider-native session ID. Use the native provider to i
 
 ## Main agent and subagents
 
-AgentMux does not hard-code one model as the main agent. When a team has no `supervisorAgentId`, the interactive MCP host is the control tower:
+AgentMux does not hard-code one model as the main agent. The interactive MCP host that spawns workers is their host:
 
 ```text
 You
  |
-Codex UI                 <- external supervisor
+Codex UI                 <- host
  |
 agentmux team
  |- Claude reviewer
@@ -117,16 +107,16 @@ agentmux team
  `- Codex researcher
 ```
 
-A managed agent can also supervise children. Provider subprocesses inherit `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE`. If that coding agent starts its configured AgentMux MCP server, nested `spawn` automatically creates children inside the same team (up to 4 levels deep), and `message_send` to `"parent"` reaches the agent that started it. Independent batches automatically get a team. Named roles are lightweight session metadata, not persistent templates.
+A managed agent can also supervise children. Provider subprocesses inherit `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE`. If that coding agent starts its configured AgentMux MCP server, nested `spawn` automatically creates children inside the same team (nested delegation depth at most 2), and `message_send` to `"parent"` reaches the agent that started it. Independent batches automatically get a team. Named roles are lightweight session metadata, not persistent templates.
 
 Managed agents are team-scoped; see [Team scope](access.md#team-scope).
 
 ### Example prompts
 
-Once AgentMux is registered in your host, ask the host agent naturally. The host stays the control tower:
+Once AgentMux is registered in your host, ask the host agent naturally. The host stays in charge:
 
 ```text
-Use Codex as the control tower.
+Use Codex as the host.
 Ask Claude Code to review the API design.
 Ask Antigravity to inspect the implementation for edge cases.
 Wait for both and summarize the disagreements.
@@ -146,7 +136,7 @@ Have Codex review the resulting diff before applying it to the main workspace.
 
 ### Between agents
 
-Direct `send` is available to the external control tower and to managed agents for their descendants or their own session; peers in a team use messages. A worker reports to whoever started it with `message_send(to_agent_id="parent", ...)`. A managed agent must not wait on its own turn or an ancestor.
+Direct `send` is available to the host and to managed agents for their descendants or their own session; peers in a team use messages. A worker reports to whoever started it with `message_send(to_agent_id="parent", ...)`. A managed agent must not wait on its own turn or an ancestor.
 
 ```text
 message_send(
@@ -179,36 +169,58 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 
 ```text
 agentmux                 Start the MCP stdio server
-agentmux setup           MCP and skills for installed hosts, register each agent, show readiness
+agentmux setup [--hosts <list>] [--yes] [--dry-run]   MCP and skills for installed hosts, register each agent, show readiness
+agentmux status [--json]   What is installed, the broker, hosts to restart; exits 1 when an item is outdated or broken
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
+agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
+agentmux agents probe <kind> [--transport <name>]   Read the live model catalog (no prompt is sent)
+agentmux agents register <kind> --model <name> [--effort <level>] [--transport acp|app-server|cli]   Register an agent
+agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]   Change its defaults
+agentmux agents enable|disable|remove|refresh <kind>   Enable, disable, remove, or re-read its catalog
+agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked
+agentmux agents role-default <role> --effort <level> | --clear   Default effort for a worker role
+agentmux agents worker-mcp <claude|codex> <agentmux|user>   Which MCP servers managed workers load
+agentmux agents worker-spawn <on|off>   Let workers spawn their own workers (default off)
+agentmux plugins show    Native plugin paths and commands (also plain `agentmux plugins`)
+agentmux plugins install [--hosts <list>] [--dry-run] [--replace-mcp]   Optional native plugins
+agentmux plugins status   Native plugin or direct MCP, per host
 agentmux broker stop     Stop an idle broker of any version; list a busy one's jobs
-agentmux wait <job...> [--any] [--timeout <duration>] [--state F]   Block until the jobs finish, then print their results
+agentmux wait <job...> [--any] [--timeout <duration>] [--state F] [--host <id>]   Block until the jobs finish, then print their results
 agentmux cancel <job or worker> [--json]   Stop a running turn; the worker stays
 agentmux usage capture-claude [--quiet]   Claude statusline feed (stdin JSON)
-agentmux usage claude-statusline install|remove|status   Set or remove the AgentMux statusline in Claude Code
-agentmux plugins [install|status]    Optional native plugins
-agentmux agents ...      Registered agents (see above)
-agentmux tray-snapshot --json [--usage]   Tray status document
+agentmux usage claude-statusline status|install|remove   Show, set or remove the AgentMux statusline in Claude Code
 agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray
-agentmux tray uninstall | start
+agentmux tray uninstall|start   Remove or launch the Windows tray
+agentmux tray snapshot --json [--usage]   Tray status document (also `agentmux tray-snapshot`)
+agentmux version         Print the version
+agentmux help [command...]   Help for AgentMux or one command
 ```
 
 `agentmux --help` prints the full list.
 
 ## Environment variables
 
-| Variable | Effect |
-| --- | --- |
-| `AGENTMUX_HOME` | Directory for state, worktrees, settings and `logs/broker.log` (default `~/.agentmux`) |
-| `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json`, `agents.json` and `jobs/` sit in its folder) |
-| `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job |
-| `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
-| `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) |
-| `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH` | Absolute provider executable overrides |
-| `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS` | Pacing and timeout of the real-provider smoke run |
+A variable can be set in three places; the last column says which apply:
 
-`AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE` are set by AgentMux for managed workers; do not set them yourself.
+- **Shell**: the shell or OS environment the host app (or the `agentmux` command) starts from. The host's MCP server inherits it.
+- **MCP `env`**: the `env` of the host's `agentmux` MCP entry (`~/.claude.json`, AGY `mcp_config.json`, or `[mcp_servers.agentmux.env]` in Codex `config.toml`). It applies to that host only.
+- **Codex `env_vars`**: Codex starts its MCP server with only the variables its `env_vars` names, so a shell value reaches AgentMux under Codex only through that list. `agentmux setup` lists the variables marked here in `[mcp_servers.agentmux]`; add any other name yourself.
+
+The broker inherits the environment of the host process that starts it, so it uses that host's values until it stops.
+
+| Variable | Effect | Where to set it |
+| --- | --- | --- |
+| `AGENTMUX_HOME` | Directory for state, worktrees, settings and `logs/broker.log` (default `~/.agentmux`) | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json`, `agents.json` and `jobs/` sit in its folder) | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_BROKER_IDLE_MS` | How long an idle broker waits before it stops (default 15 minutes); read when the broker starts | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH` | Absolute provider executable overrides | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS`, `AGENTMUX_E2E_CODEX_MODEL` | Pacing, timeout and Codex model of the real-provider smoke run (`npm run e2e:real`, from a repository checkout) | Shell |
+
+AgentMux sets `AGENTMUX_AGENT_ID`, `AGENTMUX_TEAM_ID`, `AGENTMUX_PARENT_AGENT_ID` and `AGENTMUX_ROLE` for managed workers, and `AGENTMUX_BROKER_ENDPOINT` and `AGENTMUX_BROKER_TOKEN` for the broker; do not set them yourself.
 
 ## Design principles
 
@@ -225,5 +237,5 @@ To keep the runtime small, AgentMux intentionally does not add:
 - a separate multi-agent UI — the existing Codex, Claude Code or Antigravity UI stays in control
 - a workflow/task-DAG DSL — nested agents, `send` and messages cover ownership without another orchestration language
 - tracked delegations or event-stream tools — they were removed in 0.5 to keep the tool list small
-- automatic worktree merging — the control tower explicitly inspects and applies isolated changes
+- automatic worktree merging — the host explicitly inspects and applies isolated changes
 - provider-specific workflow abstractions in the core — provider adapters stop at execution/session/progress normalization

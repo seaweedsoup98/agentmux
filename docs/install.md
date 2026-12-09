@@ -68,7 +68,7 @@ If an AgentMux plugin is enabled for a host, setup refreshes the plugin instead 
 2. Use the host's own approval UI to allow only the AgentMux tools you need.
 3. Ask a normal question, such as "Create an AGY subagent to review this code."
 
-AgentMux's MCP server starts when the host launches, and the broker starts as needed. No startup service or manual broker launch is required, also after a reboot. Interrupted execution is not replayed automatically.
+AgentMux's MCP server starts when the host launches, and the broker starts with the first job a host dispatches. No startup service or manual broker launch is required, also after a reboot. Interrupted execution is not replayed automatically.
 
 Check the machine at any time:
 

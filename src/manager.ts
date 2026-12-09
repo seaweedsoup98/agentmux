@@ -123,7 +123,7 @@ export class AgentManager {
   }
 
   async setModelDefault(provider:ProviderName,value:string|null):Promise<void>{
-    if(this.callerAgentId)throw new Error('Only an external control tower may change a user-selected worker default');
+    if(this.callerAgentId)throw new Error('Only a host may change a user-selected worker default');
     if(value!==null&&!/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,159}$/.test(value))throw new Error('Provide a native model ID or null to clear');
     await this.store.transaction(state=>{
       const defaults=state.providerDefaults??={};

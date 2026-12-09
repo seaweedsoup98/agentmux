@@ -8,7 +8,7 @@
 [![CI](https://github.com/seaweedsoup98/agentmux/actions/workflows/ci.yml/badge.svg)](https://github.com/seaweedsoup98/agentmux/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-AgentMux is a local MCP server for Codex, Claude Code and Antigravity (AGY). The agent you are talking to stays in charge: it hands work to the other agents installed on your machine, keeps going, and gets their results back in the same conversation. Each worker keeps its own native session, so a follow-up continues where it left off.
+AgentMux is a local MCP server for Codex, Claude Code and Antigravity (AGY). The host, the app you work in, stays in charge: it hands work to workers of the other providers installed on your machine, keeps going, and gets their results back in the same conversation. Each worker keeps its own native session, so a follow-up continues where it left off.
 
 For example, in Codex:
 
@@ -25,36 +25,46 @@ Codex:  AGY's review is back with two findings in refresh(). Fixing both,
 
 **Requirements:** Node.js 20+ and at least one supported provider CLI installed (`codex`, `claude`, or `agy`).
 
-1. Install AgentMux:
+The commands are for PowerShell and paste unchanged into macOS and Linux shells; the quotes around the package name are intentional.
 
-   ```bash
-   npm install -g '@jiho.ko/agentmux@latest'
-   ```
+### Install
 
-2. Register it with the hosts you have and each installed agent as a worker, then check the machine:
+```powershell
+npm install -g "@jiho.ko/agentmux"
+agentmux setup
+```
 
-   ```bash
-   agentmux setup
-   agentmux doctor
-   ```
+Setup registers AgentMux with the hosts you have and each installed provider as a worker, and ends with a readiness summary per provider: registered, default model and level valid, signed in, quota tracked. Then fully quit and reopen Codex, Claude Code or Antigravity and ask: *"Have Claude Code review this diff."*
 
-   Setup ends with a readiness summary per agent: registered, default model and level valid, signed in, quota tracked.
+### Upgrade
 
-3. Fully restart Codex, Claude Code or Antigravity and ask: *"Have Claude Code review this diff."*
+```powershell
+npm install -g "@jiho.ko/agentmux@latest"
+agentmux setup
+```
 
-Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have.
+Setup changes only what is out of date and stops an idle broker of the older version. Then fully quit and reopen your hosts.
+
+### Uninstall
+
+```powershell
+agentmux uninstall
+npm uninstall -g "@jiho.ko/agentmux"
+```
+
+If the package is already gone: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
+
+`agentmux status` shows what is installed, the broker and the hosts still to restart. Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have.
 
 To uninstall, run `agentmux uninstall` first, then `npm uninstall -g '@jiho.ko/agentmux'` ([details](docs/install.md#uninstall)).
 
 <details>
 <summary>Setup options and caveats</summary>
 
-- Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip agent registration with `--no-agents`.
+- Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip provider registration with `--no-agents`.
 - Setup also offers the Claude quota feed and the Windows tray (both only from a global install; `--yes` installs the tray). It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
-- Run setup again after an upgrade: it updates only what is out of date. `agentmux status` shows every installed item, the broker and the hosts still to restart.
-- The quotes around the package name are intentional: the command pastes unchanged into PowerShell and POSIX shells.
-- Without a global install: `npx -y '@jiho.ko/agentmux@latest' setup`.
-- If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
+- Without a global install: `npx -y "@jiho.ko/agentmux@latest" setup`.
+- If an AgentMux plugin is already enabled for a host, setup updates the plugin instead of adding a second entry, so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
 - In each host's own approval UI, allow only the AgentMux tools you need.
 - Nothing runs at startup: the MCP server starts with the host, and a small broker starts on demand and exits when idle. Interrupted work is never replayed automatically.
 
@@ -71,14 +81,14 @@ Spawn one Codex and one Antigravity reviewer for this pull request.
 Have them review independently, then compare their findings.
 ```
 
-### Build in one agent, review in another
+### Build with one provider, review with another
 
 ```text
 Have Claude Code implement this in an isolated worktree.
 Have Codex review the diff before you apply it here.
 ```
 
-Parallel writers each get their own Git worktree. Nothing reaches your workspace until the control tower applies it.
+Parallel writers each get their own Git worktree. Nothing reaches your workspace until the host applies it.
 
 ### Hand off long work and keep going
 
@@ -87,7 +97,7 @@ Ask AGY to profile the test suite and tell me what is slow.
 Keep working on the parser meanwhile.
 ```
 
-Handing off returns at once and the result comes back to the host by itself, so your agent never polls. The job keeps running if the host closes; ask for it later by job ID.
+Handing off returns at once and the result comes back to the host by itself, so the host never polls. The job keeps running if the host closes; ask for it later by job ID.
 
 ## Hosts and workers
 
@@ -98,18 +108,18 @@ Handing off returns at once and the result comes back to the host by itself, so 
 
 Other MCP clients and `codex exec` get the job at once and call `wait` for the result. To approve the background wait once in Claude Code, add the allow rule `Bash(agentmux wait:*)`: the command starts with `agentmux wait` when the `agentmux` on your PATH is the same install as the MCP server. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
 
-**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each agent with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
+**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each provider with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
 
 ```bash
 agentmux agents set-default codex --model "6 luna" --effort medium
 ```
 
-An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code, and agents you do not register, run through their headless CLIs and resume the native session each turn. `agentmux agents check` shows whether every agent is ready. See [docs/reference.md](docs/reference.md#agents-and-models).
+An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code, and providers you do not register, run through their headless CLIs and resume the native session each turn. `agentmux agents check` shows whether every provider is ready. See [docs/reference.md](docs/reference.md#agents-and-models).
 
 ## How it works
 
 ```text
-   Codex / Claude Code / Antigravity      <- the UI you already use
+   Codex / Claude Code / Antigravity      <- host: the app you already use
                    |
                    |  MCP, 13 tools
                    v
@@ -138,17 +148,25 @@ A read-only Claude worker can read and search files but cannot run commands (so 
 
 **Workers never wait for an approval.** Each provider runs in its own no-prompt mode for the level. If it asks anyway, AgentMux answers at once by the rules above: below `full`, anything outside the workspace, a sandbox escape and other MCP servers' tools are refused, and the refusal shows up in the job's warnings. Nobody is interrupted to approve a worker.
 
-Writable workers that run in parallel are isolated in Git worktrees; the control tower reviews each diff and applies it explicitly. Access levels are a coordination boundary, not an OS sandbox. Details in [docs/access.md](docs/access.md).
+Writable workers that run in parallel are isolated in Git worktrees; the host reviews each diff and applies it explicitly. Access levels are a coordination boundary, not an OS sandbox. Details in [docs/access.md](docs/access.md).
 
 ## Windows tray
 
-`agentmux tray install` adds a right-click menu with status, warnings, remaining quota per provider and agent registration. It never dispatches work or approves anything. See [docs/operations.md](docs/operations.md#windows-tray).
+`agentmux tray install` adds a right-click menu with status, warnings, remaining quota and registration per provider. It never dispatches work or approves anything. See [docs/operations.md](docs/operations.md#windows-tray).
+
+## Troubleshooting
+
+- **A host doesn't show the AgentMux tools.** Fully quit it (the process, not only the window) and reopen it, then run `agentmux status`: it lists what is installed and the hosts still to restart. `agentmux doctor` also checks the provider CLIs and broker state.
+- **An older broker is still running after an upgrade.** Run `agentmux setup` again: it stops an idle broker of an older AgentMux, never a busy one.
+- **Codex results don't arrive.** A Codex host receives results as a queued message, which needs the `codex queue` command. AgentMux was tested with codex-cli 0.155.
+- **A worker is stuck.** `agentmux cancel <id>` stops its current turn; the worker stays, so you can send it a follow-up.
+- **Setup says "login needed".** Setup still configures that provider, but its workers need you to sign in with the provider's own CLI.
 
 ## What AgentMux is not
 
-- Not a separate multi-agent UI: the agent you already use stays in control.
-- Not an automatic merger: isolated changes reach your workspace only when the control tower applies them.
-- Not a workflow DSL: nested agents, `send` and messages cover it.
+- Not a separate multi-agent UI: the host you already use stays in control.
+- Not an automatic merger: isolated changes reach your workspace only when the host applies them.
+- Not a workflow DSL: nested workers, `send` and messages cover it.
 
 ## Documentation
 
