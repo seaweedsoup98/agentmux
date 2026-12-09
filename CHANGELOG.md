@@ -12,6 +12,7 @@
 - `list` shows a running worker's last progress line and how long its job has run.
 - `agentmux wait` that times out says which jobs still run, prints the command to run again and exits 1.
 - The background wait command starts with `agentmux wait` when the first `agentmux` on your PATH is the same install, so one Claude Code allow rule, `Bash(agentmux wait:*)`, approves it.
+- `codex exec` is recognized even when Codex starts AgentMux with a PATH that leaves out Windows PowerShell. Before, such a run was taken for an interactive Codex thread, and its results were queued to a thread that never resumes.
 
 ### AGY's quota notice for Claude and GPT models
 - Antigravity reports an exhausted Claude or GPT quota as "⚠ Third-party quota reached ... Resets in 4h51m38s." AgentMux now treats that reply as a quota failure with its reset time, as it already did for "Individual quota reached", instead of reporting the turn as succeeded.

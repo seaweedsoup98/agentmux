@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dirname } from 'node:path';
-import { agentmuxOnPathIsThisInstall, HostPush, isCodexExec, nodeCommand, waitCommand } from '../src/host-push.js';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { agentmuxOnPathIsThisInstall, HostPush, isCodexExec, nodeCommand, waitCommand, windowsPowerShell } from '../src/host-push.js';
 import { runWaitCommand } from '../src/wait-cli.js';
 import type { AgentManager } from '../src/manager.js';
 import type { AgentMessage, AgentmuxState } from '../src/types.js';
@@ -136,6 +137,12 @@ test('codex exec waits: a non-interactive run ends before a queued message could
   try { assert.equal(await delivery.dispatched(['j_1'], { threadId: THREAD }), 'wait'); } finally { delivery.stop(); }
   const unreadable = new HostPush(fakeServer(), {} as AgentManager, env, async () => {}, async () => { throw new Error('denied'); });
   try { assert.equal(await unreadable.dispatched(['j_1'], { threadId: THREAD }), 'queue', 'an unreadable parent keeps the queue'); } finally { unreadable.stop(); }
+});
+
+test('the ancestor lookup finds Windows PowerShell without PATH', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
+  // A host may start the server with a PATH that leaves PowerShell out; codex exec was then taken for a queue host.
+  assert.ok(existsSync(windowsPowerShell()), windowsPowerShell());
+  assert.ok(windowsPowerShell({ SystemRoot: 'D:/Win' }).startsWith(join('D:/Win', 'System32')));
 });
 
 test('isCodexExec reads the subcommand, not words in a prompt', () => {

@@ -217,6 +217,12 @@ export function isCodexExec(commandLine: string): boolean {
   return false;
 }
 
+/** Windows PowerShell by its full path: a host may start this server with a PATH that leaves it out
+ * (seen with a Codex `mcp_servers` env), and the lookup would then fail without a word. */
+export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
 /** Command lines of up to `depth` ancestors of a process, nearest first; empty when unreadable. */
 export async function ancestorCommandLines(pid: number, depth: number): Promise<string[]> {
   const { execFile } = await import('node:child_process');
@@ -226,7 +232,7 @@ export async function ancestorCommandLines(pid: number, depth: number): Promise<
   if (process.platform === 'win32') {
     // One PowerShell walks the chain: "<parent pid>\t<command line>" per process.
     const script = '$p=' + Number(pid) + '; for($i=0; $i -le ' + Number(depth) + ' -and $p; $i++){ $w=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if(-not $w){break}; "$($w.ParentProcessId)`t$($w.CommandLine -replace \'\\s+\',\' \')"; $p=$w.ParentProcessId }';
-    const lines = (await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])).split(/\r?\n/).filter(Boolean);
+    const lines = (await run(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', script])).split(/\r?\n/).filter(Boolean);
     return lines.slice(1).map((l) => l.slice(l.indexOf('\t') + 1));
   }
   const out: string[] = [];
