@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.7.0
+
+### Upgrading from 0.6
+- Run `npm install -g "@jiho.ko/agentmux@latest"`, then `agentmux setup`. Setup updates what it installed, renames the 0.6 tray shortcut and autostart value, removes the channel setting from host configs and stops an idle 0.6 broker. Then fully quit and reopen Codex, Claude Code and Antigravity.
+- The state file keeps format 5, so a 0.6 host that is still open keeps working; it sees the first 400 characters of finished jobs, whose full text is now in `~/.agentmux/jobs/`.
+- Channel push is gone: `--claude-channel` only prints a warning.
+- Workers no longer start their own workers by default. `agentmux agents worker-spawn on` turns it back on, up to depth 2.
+- To remove AgentMux: `agentmux uninstall`, then `npm uninstall -g "@jiho.ko/agentmux"`.
+
 ### Codex outside a git repository
 - A read-only Codex worker now runs in a folder that is not a git repository: it can change nothing there, so AgentMux passes Codex's `--skip-git-repo-check`. Before, Codex refused with "Not inside a trusted directory".
 - A Codex worker that edits files still needs a git repository or a folder Codex trusts, because git is how you undo its edits. That refusal is now the error code `WORKSPACE_UNTRUSTED`, which says to run `git init` in the folder or trust it in Codex.
