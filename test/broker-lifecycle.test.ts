@@ -123,7 +123,7 @@ test('an older busy broker keeps running; the error lists its jobs and nothing i
       assert.ok(error instanceof BrokerUnavailableError);
       assert.match(error.message, /An older AgentMux broker \(AgentMux 0\.6\.0, pid 4242\) is finishing 1 job/);
       assert.match(error.message, /j_old {2}running {2}codex worker a_old "reviewer" {2}for host "lead" \(h_lead\), claude-code/);
-      assert.match(error.message, /kill tool/);
+      assert.match(error.message, /stop it with agentmux cancel <job id>/);
       assert.ok(error.message.includes('Broker log: ' + brokerLogPath()));
       return true;
     });
@@ -476,7 +476,7 @@ test('broker stop names the stopped broker, and when it is busy lists each job, 
     try {
       await assert.rejects(stopBroker(statePath), (error: Error) => {
         assert.match(error.message, /\(AgentMux .*, pid 4242\) was not stopped: it has pending work \(1 job\):\n {2}j_1 {2}running {2}claude worker a_1 {2}for host "lead" \(h_lead\)\n/);
-        assert.match(error.message, /kill tool \(agent_id\).*agentmux broker stop again/);
+        assert.match(error.message, /Let it finish, or stop it with agentmux cancel <job id>; then run agentmux broker stop again\./);
         return true;
       });
       assert.equal(busy.running(), true);

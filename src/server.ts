@@ -112,9 +112,10 @@ const providerInput = z.enum([...PROVIDERS, 'agy']).transform(normalizeProvider)
 
 /** A tool's input schema without the "$schema" line: MCP reads JSON Schema 2020-12 when none is named,
  * and every host pays for the tool list in every conversation. Validation stays zod's. */
-function listed<T extends z.ZodType>(schema: T): T {
+function listed<T extends z.ZodType>(schema: T, adjust?: (json: Record<string, any>) => void): T {
   const input = () => {
     const { $schema: _, ...json } = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' });
+    adjust?.(json);
     return json;
   };
   return { '~standard': { ...schema['~standard'], jsonSchema: { input, output: input } } } as unknown as T;
@@ -267,11 +268,14 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('spawn_many', {
-    description: 'Like spawn, for up to 16 workers in parallel (concurrent writers get separate worktrees). Use when the user names Codex, Claude Code or AGY (Antigravity) as workers.',
+    description: 'Like spawn, for up to 16 workers in parallel. Use when the user names Codex, Claude Code or AGY (Antigravity) as workers.',
     inputSchema: listed(z.object({
       agents: z.array(z.object(spawnFields)).min(1).max(16).describe('Each takes the arguments of spawn.'),
       wake: z.enum(['all', 'each']).optional().describe('"background" continuation: wake once when all end, or as each ends. Default: all.'),
-    })),
+    }), (json) => {
+      // spawn's schema is in the same list: an item is listed by what it requires, and zod still checks every argument.
+      json.properties.agents.items = { type: 'object', required: ['provider', 'prompt'] };
+    }),
   }, async ({ agents, wake }, ctx) => {
     try {
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
@@ -335,17 +339,31 @@ export function buildServer(manager: AgentManager): McpServer {
     } catch (error) { return failure(error); }
   });
 
+  server.registerTool('cancel', {
+    description: 'Stop a turn; the worker stays.',
+    inputSchema: listed(z.object({ job_id: z.string().min(1).describe('Job id, or worker id or name.') })),
+  }, async ({ job_id }) => {
+    try {
+      const { job, ended } = await manager.cancel(job_id);
+      return text({ ...brief(job), ...(ended ? {} : { note: 'Still ending after 10 s; list shows when it has.' }) });
+    } catch (error) { return failure(error); }
+  });
+
   server.registerTool('kill', {
-    description: 'Cancel a worker\'s running and queued work and stop it.',
+    description: 'Stop a worker and those it started, for good.',
     inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.') })),
   }, async ({ agent_id }) => {
-    try { const agent = await manager.kill(agent_id); return text({ agent: agent.id, status: agent.status }); } catch (error) { return failure(error); }
+    try {
+      const { agent, children, stillRunning } = await manager.kill(agent_id);
+      return text(clean({ agent: agent.id, status: agent.status, children: children.length ? children : undefined,
+        still_running: stillRunning.length ? stillRunning : undefined }));
+    } catch (error) { return failure(error); }
   });
 
   server.registerTool('recover', {
-    description: 'Recover an interrupted job: retry (confirmed pre-launch failures only), resume (prompt: the remaining work) or handoff (new native session). Never replay blindly; set effects_checked after inspecting what the job did.',
+    description: 'Continue a failed, blocked or canceled job: retry (never started), resume or handoff (new session).',
     inputSchema: listed(z.object({
-      job_id: z.string().min(1).describe('Job id, or a worker id or name (its blocked or latest job).'),
+      job_id: z.string().min(1).describe('Job id, or worker id or name.'),
       mode: z.enum(['retry', 'resume', 'handoff']).describe('How to recover.'),
       prompt: z.string().min(1).max(65536).optional().describe('The remaining work; required for resume. Default: the original task.'),
       provider: providerInput.optional().describe('Required for handoff. Default: none.'),
@@ -355,21 +373,24 @@ export function buildServer(manager: AgentManager): McpServer {
   }, async ({ job_id, mode, prompt, provider, model, effects_checked }, ctx) => {
     try {
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
-      return text({ ...brief(job), ...await dispatched([job], ctx as never) });
+      return text({ ...brief(job), recovery_of: job.recoveryOf, ...await dispatched([job], ctx as never) });
     } catch (error) { return failure(error); }
   });
 
-  server.registerTool('session_register', {
-    description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
-    inputSchema: listed(z.object({
-      name: z.string().min(1).max(80).describe('The name others message.'),
-      provider: providerInput.describe('This host\'s agent kind.'),
-      session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
-    })),
-  }, async ({ name, provider, session_id }) => {
-    try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
-    catch (error) { return failure(error); }
-  });
+  // A managed worker already has an identity: it can never register one, so it is not offered the tool.
+  if (!isWorker) {
+    server.registerTool('session_register', {
+      description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
+      inputSchema: listed(z.object({
+        name: z.string().min(1).max(80).describe('The name others message.'),
+        provider: providerInput.describe('This host\'s agent kind.'),
+        session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
+      })),
+    }, async ({ name, provider, session_id }) => {
+      try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
+      catch (error) { return failure(error); }
+    });
+  }
 
   server.registerTool('providers', {
     ...readOnly,

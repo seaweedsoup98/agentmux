@@ -11,6 +11,11 @@ export type ToolErrorCode =
   | 'AGENT_DISABLED'
   | 'BROKER_UNAVAILABLE'
   | 'JOB_NOT_STARTED'
+  | 'NOT_RUNNING'
+  | 'AGENT_STOPPED'
+  | 'RECOVERY_REQUIRED'
+  | 'NOT_RECOVERABLE'
+  | 'EFFECTS_NOT_CHECKED'
   | 'FAILED';
 
 /** What every failed tool call returns: what went wrong, a stable code, and what to do next. */

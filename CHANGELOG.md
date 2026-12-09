@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Cancel a turn, keep the worker
+- A new `cancel` tool and `agentmux cancel <id>` command stop one running turn, given by job id or by worker id or name. The worker stays, and its next `send` continues the same native session: ACP agents (Antigravity) get `session/cancel`, Codex over app-server gets `turn/interrupt`, and a CLI turn has its process tree ended. A Claude Code session keeps the canceled request but not the unfinished answer, so the next turn through a CLI starts its prompt with a short note and the answer AgentMux captured. A queued turn that is canceled never starts. `cancel` waits up to 10 seconds for the turn to end; the reply says when it was still ending. The command never starts a broker.
+- `kill` still stops a worker for good. It now waits up to 10 seconds for the turns and agent processes it stops to end, and its reply lists the workers stopped with it (`children`) and any turn still ending (`still_running`). Before, it returned at once, so a worktree cleanup right after it could find the processes still running. The host waits for the broker up to 15 seconds for `cancel` and `kill`, instead of the usual 2.
+- `recover` accepts canceled jobs: one that never started with `retry`, one that had started with `resume` or `handoff` after `effects_checked`. Recovering a job again creates a new recovery once the earlier one has failed or been canceled; while it is pending, the same recovery is returned. A `handoff` keeps the worker's role and effort. Its errors say how the job stopped, whether a plain retry is safe and which call continues it, and the reply has `recovery_of`. A stopped worker is found by name.
+- `send` to a worker that needs recovery (an unknown outcome, a blocked job, or a first turn that failed) returns `RECOVERY_REQUIRED` with the `recover` call to make, including the mode.
+- New error codes: `NOT_RUNNING` (nothing to cancel), `AGENT_STOPPED` (the worker was killed; start a new one), `RECOVERY_REQUIRED`, `NOT_RECOVERABLE` (still pending, already succeeded or not the job to recover) and `EFFECTS_NOT_CHECKED`. A worker that tries to cancel or recover its own turn gets `PERMISSION_DENIED`. These came back as `FAILED` before.
+- When `broker stop` or an upgrade finds a busy broker, the message now says to stop its work with `agentmux cancel <job id>`.
+- The tool list every host loads is smaller: `spawn_many` lists its items by the two arguments they require and points to `spawn` for the rest (the server still checks every argument), and a worker is no longer offered `session_register`, which a worker could never use.
+
 ### Results reach the right host once, and nothing blocks for 45 seconds
 - Only the host a result is addressed to marks it read. The background wait command now carries `--host <id>`; `agentmux wait` typed without it (by you, or by another session) prints the results and leaves them unread, so it no longer takes another session's results.
 - A `wait` call that times out marks the results of the jobs that had already ended, so they do not come back later in `inbox`.
@@ -27,7 +36,7 @@
 
 ### Tighter worker defaults, read-only tools, and named-only triggering
 - Orchestration skills and server instructions now ask hosts to use AgentMux only when you name AgentMux or another coding agent (Codex, Claude Code, or Antigravity) as a worker, reviewer, or subagent—not simply because parallel work might help—and remind hosts to include diffs or exact file paths in review requests for read-only workers since read-only workers cannot run `git`.
-- Managed workers now see only `message_send` and `inbox` by default instead of all 12 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
+- Managed workers now see only `message_send` and `inbox` by default instead of all 13 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
 - Added MCP `readOnlyHint: true` annotations to read-only tools (`wait`, `list`, `inbox`, and `providers` on hosts, plus `message_send` and `inbox` on workers) so read-only Claude Code workers in plan mode can receive and send messages.
 - The Antigravity `agentmux-readonly` agent profile now includes `list_dir`, `grep_search`, and `find_by_name` alongside `read_file` while keeping command execution and file modifications disabled.
 - An Antigravity (ACP) turn that ends with an empty or whitespace-only answer after AgentMux refused a permission request is now recorded as failed (`PERMISSION_REQUIRED`) instead of `succeeded`, with the refusal warnings preserved.

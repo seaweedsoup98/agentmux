@@ -94,10 +94,16 @@ export class BrokerExecutionController implements ExecutionController {
   }
 
   /** Nothing to cancel when no broker runs: a job without a live owner is reconciled from the state. */
-  async cancel(jobId: string): Promise<void> {
-    await this.call({ type: 'cancel', jobId }, false).catch((error) => {
-      if (notRunning(error) || (error instanceof BrokerRejected && STOPPING.test(error.message))) return;
-      throw error;
+  async cancel(jobId: string, waitMs?: number): Promise<void> {
+    await this.call({ type: 'cancel', jobId, ...(waitMs ? { waitMs } : {}) }, false).catch(nothingToStop);
+  }
+
+  async closeAgents(agentIds: string[], waitMs?: number): Promise<void> {
+    if (!agentIds.length) return;
+    await this.call({ type: 'close-agents', agentIds, ...(waitMs ? { waitMs } : {}) }, false).catch((error) => {
+      // A broker before 0.7 does not know the request; its scheduler closes stopped workers on its own.
+      if (error instanceof BrokerRejected && /^Unsupported broker request/.test(error.message)) return;
+      nothingToStop(error);
     });
   }
 
@@ -194,6 +200,12 @@ export class BrokerExecutionController implements ExecutionController {
   }
 }
 
+/** A stop request needs no broker that is not running or is stopping: its jobs are reconciled from the state. */
+function nothingToStop(error: unknown): void {
+  if (notRunning(error) || (error instanceof BrokerRejected && STOPPING.test(error.message))) return;
+  throw error;
+}
+
 function notRunning(error: unknown): boolean {
   if (error instanceof BrokerNotRunning) return true;
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -267,7 +279,7 @@ async function retireOlder(statePath: string, endpoint: string, token: string, r
     'An older AgentMux broker (' + who(response) + ') is ' + (work.length ? 'finishing ' + count(work.length, 'job') : 'busy') +
     ', so this AgentMux ' + agentmuxVersion() + ' host started nothing and left it running.' +
     (work.length ? '\n' + work.join('\n') + '\n' : ' ') +
-    'Retry after that work ends' + (work.length ? ', or stop it with the kill tool (agent_id) from any AgentMux host' : '') +
+    'Retry after that work ends' + (work.length ? ', or stop it with agentmux cancel <job id>' : '') +
     '. Broker log: ' + brokerLogPath());
 }
 
@@ -385,6 +397,14 @@ async function hello(endpoint: string, token: string): Promise<BrokerResponse> {
   return requestBroker(endpoint, token, { type: 'hello' });
 }
 
+/** How long a request may take. A cancel or close that waits for processes to end gets its wait and a margin. */
+function requestTimeoutMs(payload: BrokerPayload): number {
+  if (payload.type === 'providers') return 45_000;
+  if (payload.type === 'models') return 20_000;
+  if ((payload.type === 'cancel' || payload.type === 'close-agents') && payload.waitMs) return payload.waitMs + 5_000;
+  return CONNECT_TIMEOUT_MS;
+}
+
 function requestBroker(
   endpoint: string,
   token: string,
@@ -436,7 +456,7 @@ function requestBroker(
     socket.once('end',()=>finish(new Error('AgentMux broker closed without a response')));
     const timer = setTimeout(
       () => finish(new Error('Timed out communicating with agentmux broker')),
-      payload.type==='providers' ? 45_000 : payload.type==='models' ? 20_000 : CONNECT_TIMEOUT_MS,
+      requestTimeoutMs(payload),
     );
     timer.unref();
   });
@@ -506,7 +526,7 @@ export async function stopBroker(statePath: string): Promise<BrokerStop> {
   if(!r.stopped){
     const work=await pendingWork(canonicalPath,greeting.owner?.instanceId);
     throw new Error('The broker ('+who(greeting)+') was not stopped: it has pending work'+
-      (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with the kill tool (agent_id) from any AgentMux host; then run agentmux broker stop again.'
+      (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with agentmux cancel <job id>; then run agentmux broker stop again.'
         :', such as a provider check. Retry in a minute.'));
   }
   writeLog(brokerLogPath(),'agentmux broker stop (pid '+process.pid+') stopped the idle broker '+who(greeting));
