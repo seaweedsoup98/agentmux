@@ -511,7 +511,7 @@ namespace AgentMux.Tray
                     "Update",
                     MessageBoxIcon.Question);
                 if (!confirmed || _exiting) return;
-                if (!_cli.StartVisible("AgentMux update", out var startError, "update", "--yes"))
+                if (!_cli.StartVisible(out var startError, "update", "--yes", "--pause"))
                     _dialogs.ShowMessage(null, title, "Could not start the update", startError, MessageBoxIcon.Warning);
             }
             finally

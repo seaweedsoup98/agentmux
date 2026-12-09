@@ -3,22 +3,32 @@
  * from a global install. It asks once; without a terminal to ask in, only --yes changes anything.
  * `--check` only says whether a newer version is published (src/install/update.ts). */
 import spawn from 'cross-spawn';
-import { readFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentmuxCommand, currentLaunch, installKind, type Launch } from '../install/launch.js';
 import { checkForUpdate, updateRefusal, type UpdateStatus } from '../install/update.js';
+import { agentmuxHome } from '../state.js';
 import { terminateTree } from '../process.js';
 import { EXIT_FAILED, EXIT_OK } from './exit-codes.js';
 import { formatCommand } from './shell-quote.js';
 import { UsageError, type CliIo } from './types.js';
 import { confirm } from './uninstall.js';
 
-export interface UpdateArgs { check: boolean; refresh: boolean; yes: boolean; json: boolean }
+export interface UpdateArgs { check: boolean; refresh: boolean; yes: boolean; json: boolean; pause?: boolean }
 export interface UpdateOptions { launch?: Launch }
 
 const STEP_TIMEOUT_MS = 15 * 60_000;
 
 export async function runUpdateHandler(args: UpdateArgs, io: CliIo, options: UpdateOptions = {}): Promise<number> {
+  if (!args.pause) return runUpdate(args, io, options);
+  // The tray starts this in a console window of its own: keep it open until the output is read.
+  process.title = 'AgentMux update';
+  const code = await runUpdate(args, io, options);
+  await confirm(io, '\nPress Enter to close this window.').catch(() => false);
+  return code;
+}
+
+async function runUpdate(args: UpdateArgs, io: CliIo, options: UpdateOptions): Promise<number> {
   if (args.refresh && !args.check) throw new UsageError('--refresh applies only with --check');
   const launch = options.launch ?? currentLaunch();
   const refusal = updateRefusal(launch);
@@ -61,6 +71,10 @@ export async function runUpdateHandler(args: UpdateArgs, io: CliIo, options: Upd
     }
   }
 
+  // Two updates at once would run two npm installs into one folder (a second click in the tray).
+  const lock = await takeUpdateLock();
+  if (!lock) return done(EXIT_FAILED, { updated: false, ...status, busy: true }, 'Another AgentMux update is running; let it finish, then check again.\n');
+  try {
   // Progress and the output of both steps go to stderr under --json, so stdout stays one document.
   const say = (text: string) => (args.json ? io.stderr(text) : io.stdout(text));
   say('\n> ' + formatCommand(install) + '\n');
@@ -83,6 +97,30 @@ export async function runUpdateHandler(args: UpdateArgs, io: CliIo, options: Upd
       '\nAgentMux is now ' + target + ', but its setup --refresh failed' + exitText(refreshed) + '. Run ' + agentmuxCommand('setup', launch) + ' to finish.\n');
   }
   return done(EXIT_OK, { updated: true, from: status.current, to: target, setupExitCode: 0 }, '\nUpdated AgentMux ' + status.current + ' to ' + target + '.\n');
+  } finally {
+    await lock.release();
+  }
+}
+
+/** `update.lock` in AGENTMUX_HOME while npm and setup run. One older than both steps' time limits
+ * belongs to an update that died, and is taken over. */
+async function takeUpdateLock(): Promise<{ release(): Promise<void> } | undefined> {
+  const path = join(agentmuxHome(), 'update.lock');
+  await mkdir(agentmuxHome(), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const file = await open(path, 'wx');
+      await file.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n');
+      await file.close();
+      return { release: () => rm(path, { force: true }).catch(() => undefined) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const since = await stat(path).then((s) => Date.now() - s.mtimeMs, () => 0);
+      if (since <= 2 * STEP_TIMEOUT_MS) return undefined;
+      await rm(path, { force: true });
+    }
+  }
+  return undefined;
 }
 
 function formatCheck(status: UpdateStatus & { cached: boolean }, launch: Launch, refusal: string | undefined): string {

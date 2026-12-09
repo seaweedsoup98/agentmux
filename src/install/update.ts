@@ -37,8 +37,9 @@ export async function readCachedCheck(): Promise<CachedCheck | undefined> {
   } catch { return undefined; }
 }
 
-async function writeCachedCheck(check: CachedCheck): Promise<void> {
-  await writeOwnedFile(updateCheckPath(), JSON.stringify(check, null, 2) + '\n').catch(() => undefined);
+/** Whether it was written. */
+async function writeCachedCheck(check: CachedCheck): Promise<boolean> {
+  return writeOwnedFile(updateCheckPath(), JSON.stringify(check, null, 2) + '\n').then(() => true, () => false);
 }
 
 function age(iso: string | undefined, now: number): number {
@@ -85,8 +86,10 @@ export async function snapshotUpdate(launch: Launch, startCheck: () => void = st
   const cached = await readCachedCheck();
   const now = Date.now();
   if (!cached || Math.min(age(cached.checkedAt, now), age(cached.startedAt, now)) >= UPDATE_CHECK_TTL_MS) {
-    await writeCachedCheck({ ...(cached ?? { checkedAt: '' }), startedAt: new Date(now).toISOString() });
-    try { startCheck(); } catch { /* the next stale snapshot tries again in 6 hours */ }
+    // Without the marker on disk every snapshot (every few seconds) would start another check.
+    if (await writeCachedCheck({ ...(cached ?? { checkedAt: '' }), startedAt: new Date(now).toISOString() })) {
+      try { startCheck(); } catch { /* the next stale snapshot tries again in 6 hours */ }
+    }
   }
   return updateStatus(cached?.checkedAt ? cached : undefined, launch.version);
 }

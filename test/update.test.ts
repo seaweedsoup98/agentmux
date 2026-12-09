@@ -3,7 +3,7 @@
  * (the new setup), which logs how it was run. No real npm, registry, setup or tray is reached. */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -161,6 +161,20 @@ test('update installs the latest version globally, then runs the new setup --ref
     assert.equal(await runUpdateHandler(UPDATE, current.io, { launch: npm.launch('global', '0.8.0') }), EXIT_OK);
     assert.match(current.stdout, /AgentMux 0\.8\.0 is up to date/);
     assert.equal((await calls(npm)).filter((c) => c.includes('"install"')).length, 1);
+
+    // A second update while one runs (a second click in the tray) installs nothing.
+    const lock = join(npm.home, 'update.lock');
+    await writeFile(lock, '{}');
+    const busy = captureIo();
+    assert.equal(await runUpdateHandler(UPDATE, busy.io, { launch: npm.launch() }), EXIT_FAILED);
+    assert.match(busy.stderr, /Another AgentMux update is running/);
+    assert.equal((await calls(npm)).filter((c) => c.includes('"install"')).length, 1);
+    // One left by an update that died long ago is taken over, and released at the end.
+    const longAgo = new Date(Date.now() - 2 * 3600_000);
+    await utimes(lock, longAgo, longAgo);
+    assert.equal(await runUpdateHandler(UPDATE, captureIo().io, { launch: npm.launch() }), EXIT_OK);
+    assert.equal((await calls(npm)).filter((c) => c.includes('"install"')).length, 2);
+    assert.ok(!existsSync(lock));
   });
 });
 
@@ -288,6 +302,13 @@ test('the tray snapshot reads the update check from the cache and never runs npm
       // No answer yet: nothing to show, and a check starts.
       await unlink(cacheFile);
       assert.deepEqual((await traySnapshot({ startUpdateCheck })).update, { current: '0.7.0-test', latest: null, available: false, checkedAt: null });
+      assert.equal(started, 2);
+
+      // A cache that cannot be written starts no check: otherwise every snapshot would start one.
+      await rm(cacheFile, { force: true });
+      await mkdir(cacheFile);
+      await traySnapshot({ startUpdateCheck });
+      await traySnapshot({ startUpdateCheck });
       assert.equal(started, 2);
       assert.deepEqual(await calls(npm), [], 'the snapshot never runs npm');
     });

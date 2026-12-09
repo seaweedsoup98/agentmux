@@ -189,15 +189,14 @@ namespace AgentMux.Tray
         /// <summary>Runs AgentMux in a console window of its own and does not wait for it: no pipe, no
         /// handle and no working directory of the tray's is kept, so the window outlives the tray
         /// (an update's setup stops this tray and starts the new one). The window stays open until
-        /// a key is pressed, so its output can be read.</summary>
-        public bool StartVisible(string title, out string error, params string[] args)
+        /// Enter is pressed (the command's --pause), so its output can be read.
+        /// The command starts directly, not through cmd.exe: a path with &amp; or % stays one argument.
+        /// A console program started by the tray, which has no console, gets a window of its own.</summary>
+        public bool StartVisible(out string error, params string[] args)
         {
             error = null;
-            var line = string.Join(" ", new[] { _command }.Concat(_baseArgs).Concat(args.Where(a => a != null)).Select(Quote));
-            // /s: cmd removes only the outer quotes and runs the rest as written.
-            var psi = new ProcessStartInfo(
-                Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-                "/d /s /c \"title " + title + " & " + line + " & echo. & pause\"")
+            var psi = new ProcessStartInfo(_command,
+                string.Join(" ", _baseArgs.Concat(args.Where(a => a != null)).Select(Quote)))
             {
                 UseShellExecute = false,
                 CreateNoWindow = false,
