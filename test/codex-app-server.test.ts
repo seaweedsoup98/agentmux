@@ -369,7 +369,9 @@ test('a turn that ignores interrupt is killed after the grace period', async () 
   try {
     const request = turn(fx, { prompt: 'stubborn' });
     const running = pool.runTurn(request);
-    for (let i = 0; i < 100 && pool.activeCount() === 0; i++) await delay(20);
+    // The turn counts as active while its thread is still starting; a cancel then ends it before
+    // the prompt is sent, never reaching the grace period. Cancel once the server has the turn.
+    for (let i = 0; i < 250 && !(await readLog(fx)).some((m) => m.method === 'turn/start'); i++) await delay(20);
     await delay(200);
     const started = Date.now();
     assert.equal(pool.cancel(request.jobId), true);

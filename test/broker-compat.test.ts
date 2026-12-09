@@ -8,6 +8,18 @@ import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
 import { writeFakeCommand } from './helpers.js';
 
+/** Stop the broker once a job it ran has ended. The job shows as ended in the state a moment before
+ * the broker drops it from its own work, and a stop in between is rightly refused as pending work. */
+async function stopOnceIdle(path:string){
+  for(let i=0;;i++){
+    try{return await stopIdleBroker(path);}
+    catch(error){
+      if(i>=100||!/pending work/.test(String(error)))throw error;
+      await new Promise(r=>setTimeout(r,50));
+    }
+  }
+}
+
 async function untilStopped(path:string){
   for(let i=0;i<100;i++){
     const broker=await existingBroker(path).catch(()=>undefined);
@@ -44,7 +56,7 @@ test('health probes use broker environment; idle stop is refused for pending wor
     const brokerHealth=await manager.providers({refresh:true});
     assert.equal(brokerHealth.find(p=>p.provider==='codex')?.installed,true);
     assert.equal(brokerHealth.find(p=>p.provider==='claude')?.installed,false);
-    assert.equal(await stopIdleBroker(statePath),'stopped');
+    assert.equal(await stopOnceIdle(statePath),'stopped');
     await untilStopped(statePath);
     const newExecution=await BrokerExecutionController.create(statePath);
     assert.notEqual(newExecution.owner.instanceId,execution.owner.instanceId);
@@ -107,7 +119,7 @@ test('Windows state path casing reuses the broker while a provider job is runnin
     assert.equal((await existingBroker(alias))?.owner.instanceId, execution.owner.instanceId);
     await assert.rejects(stopIdleBroker(alias), /pending work/);
     assert.equal((await manager.wait([job.id], 10000)).jobs[0].status, 'succeeded');
-    assert.equal(await stopIdleBroker(alias), 'stopped');
+    assert.equal(await stopOnceIdle(alias), 'stopped');
     await untilStopped(statePath);
   } finally {
     process.env.PATH = oldPath;
