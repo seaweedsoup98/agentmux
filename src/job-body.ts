@@ -113,11 +113,30 @@ export async function sweepJobBodies(statePath: string, jobs: Record<string, unk
   const dir = jobsDir(statePath);
   const names = await readdir(dir).catch(() => [] as string[]);
   await Promise.all(names.map(async (name) => {
-    if (name.endsWith('.json') && Object.hasOwn(jobs, jobIdOf(name))) return;
+    // Only what AgentMux wrote: AGENTMUX_STATE_PATH may put this folder next to the user's own files.
+    const body = BODY_FILE.test(name);
+    if (!body && !BODY_TEMP.test(name)) return;
+    if (body && Object.hasOwn(jobs, jobIdOf(name))) return;
     const path = join(dir, name);
     const info = await stat(path).catch(() => undefined);
-    if (info?.isFile() && now - info.mtimeMs > ORPHAN_MS) await rm(path, { force: true }).catch(() => undefined);
+    if (!info?.isFile() || now - info.mtimeMs <= ORPHAN_MS) return;
+    if (body && !(await isBodyFile(path, jobIdOf(name)))) return;
+    await rm(path, { force: true }).catch(() => undefined);
   }));
+}
+
+/** A body file's name (a job id, `j_…`), and the temporary name of one being written (state.ts writeAtomic). */
+const BODY_FILE = /^j_[\w%-]+\.json$/;
+const BODY_TEMP = /^j_[\w%-]+\.json\.\d+\.[0-9a-z]+\.tmp$/;
+
+/** Whether the file holds the body of that job, as bodyFileContent writes it. */
+async function isBodyFile(path: string, jobId: string): Promise<boolean> {
+  try {
+    const value = JSON.parse(await readFile(path, 'utf8')) as { job?: unknown };
+    return value?.job === jobId;
+  } catch {
+    return false;
+  }
 }
 
 function jobIdOf(name: string): string {

@@ -169,14 +169,21 @@ test('pruning a job deletes its body file, and an orphan body file older than a 
     const dir = jobsDir(x.store.path);
     const twoDaysAgo = new Date(Date.now() - 2 * DAY);
     const orphan = join(dir, 'j_orphan.json'), recent = join(dir, 'j_recent.json'), temporary = join(dir, 'j_kept.json.123.abc.tmp');
-    for (const path of [orphan, recent, temporary]) await writeFile(path, '{}');
-    for (const path of [orphan, temporary, jobBodyPath(x.store.path, 'j_kept')]) await utimes(path, twoDaysAgo, twoDaysAgo);
+    await writeFile(orphan, JSON.stringify({ job: 'j_orphan', text: {} }));
+    for (const path of [recent, temporary]) await writeFile(path, '{}');
+    // Files AgentMux did not write stay, however old: the folder may sit next to the user's own files.
+    const notes = join(dir, 'notes.json'), lookalike = join(dir, 'j_mine.json');
+    await writeFile(notes, '{}');
+    await writeFile(lookalike, JSON.stringify({ job: 'someone else' }));
+    for (const path of [orphan, temporary, notes, lookalike, jobBodyPath(x.store.path, 'j_kept')]) await utimes(path, twoDaysAgo, twoDaysAgo);
     // A store looks for orphans on its first transaction, then hourly.
     await new StateStore(x.store.path).transaction(() => undefined);
     assert.equal(await exists(orphan), false, 'an orphan older than a day is deleted');
     assert.equal(await exists(temporary), false, 'so is the temporary file of an interrupted write');
     assert.ok(await exists(recent), 'a recent orphan stays: its state may not be written yet');
     assert.ok(await exists(jobBodyPath(x.store.path, 'j_kept')), 'the file of a job in the state stays, however old');
+    assert.ok(await exists(notes), 'a file not named like a job body stays');
+    assert.ok(await exists(lookalike), 'a file named like one but holding something else stays');
   } finally { await x.cleanup(); }
 });
 
