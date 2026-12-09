@@ -42,6 +42,8 @@ interface Target { statePath: string; endpoint: string; token: string }
 
 /** The broker cannot be used; nothing was started. The message says why and where the log is. */
 export class BrokerUnavailableError extends Error {}
+/** `stopBroker` found the broker busy and left it running; the message lists its pending work. */
+export class BrokerBusyError extends Error {}
 class BrokerNotRunning extends Error {}
 
 export class BrokerExecutionController implements ExecutionController {
@@ -361,7 +363,7 @@ function count(n: number, noun: string): string { return n + ' ' + noun + (n ===
 
 /** One line per pending broker job (of one broker instance when given; queued jobs belong to any): id,
  * status, worker and the host or worker it reports to. */
-async function pendingWork(statePath: string, instanceId?: string): Promise<string[]> {
+export async function pendingWork(statePath: string, instanceId?: string): Promise<string[]> {
   const state = await new StateStore(statePath).load().catch(() => undefined);
   if (!state) return [];
   return Object.values(state.jobs)
@@ -561,7 +563,7 @@ export async function stopBroker(statePath: string): Promise<BrokerStop> {
   const r=await requestBroker(endpoint,token,{type:'stop-idle'});
   if(!r.stopped){
     const work=await pendingWork(canonicalPath,greeting.owner?.instanceId);
-    throw new Error('The broker ('+who(greeting)+') was not stopped: it has pending work'+
+    throw new BrokerBusyError('The broker ('+who(greeting)+') was not stopped: it has pending work'+
       (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with '+agentmuxCommand('cancel <job id>')+'; then run '+agentmuxCommand('broker stop')+' again.'
         :', such as a provider check. Retry in a minute.'));
   }

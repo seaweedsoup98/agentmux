@@ -39,6 +39,7 @@ import {
 } from './handlers.js';
 import { formatCommandHelp, formatRootHelp } from './help.js';
 import { runStatusHandler } from './status.js';
+import { runUninstallHandler } from './uninstall.js';
 import { matchCommandPath } from './parser.js';
 import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
 
@@ -267,6 +268,50 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) =>
         runDoctorHandler(
           { json: ctx.options.json === true, usage: ctx.options.usage === true },
+          ctx.io,
+        ),
+    },
+    {
+      path: ['uninstall'],
+      summary: 'Remove what setup installed; run it before npm uninstall -g',
+      description:
+        'Removes what setup installed: the AgentMux MCP entries, skills, the Antigravity worker profile, Codex env_vars, ' +
+        'the AgentMux Claude statusline, the Windows tray and config backups. Your own statusline, other MCP servers and ' +
+        'the rest of your settings stay. It also removes an enabled native AgentMux plugin when the host has a command for it ' +
+        '(otherwise it says how), stops an idle broker (a busy one keeps running), and removes the worktrees workers made in ' +
+        'your repositories that have no work left; worktrees with work are kept and listed. It shows the plan and asks first. ' +
+        'Run it before npm uninstall -g @jiho.ko/agentmux. If the package is already gone, ' +
+        'npx -y "@jiho.ko/agentmux@latest" uninstall does it. Exits 1 when something could not be removed.',
+      options: [
+        { name: 'yes', type: 'boolean', short: 'y', description: 'Uninstall without asking' },
+        { name: 'dry-run', type: 'boolean', description: 'Show the plan; change nothing' },
+        {
+          name: 'purge',
+          type: 'boolean',
+          description: 'Also delete ~/.agentmux (state, logs, backups, tray files) once the broker is stopped',
+        },
+        {
+          name: 'force',
+          type: 'boolean',
+          description: 'With --purge: delete it even when worktrees with work are kept there',
+        },
+        JSON_OPTION,
+      ],
+      examples: [
+        'agentmux uninstall',
+        'agentmux uninstall --dry-run',
+        'agentmux uninstall --yes --purge',
+        'npx -y "@jiho.ko/agentmux@latest" uninstall',
+      ],
+      run: (ctx) =>
+        runUninstallHandler(
+          {
+            yes: ctx.options.yes === true,
+            dryRun: ctx.options['dry-run'] === true,
+            purge: ctx.options.purge === true,
+            force: ctx.options.force === true,
+            json: ctx.options.json === true,
+          },
           ctx.io,
         ),
     },

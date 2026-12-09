@@ -181,6 +181,7 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 agentmux                 Start the MCP stdio server
 agentmux setup           MCP and skills for installed hosts, register each agent, show readiness
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
+agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
 agentmux broker stop     Stop an idle broker of any version; list a busy one's jobs
 agentmux wait <job...> [--any] [--timeout <duration>] [--state F]   Block until the jobs finish, then print their results
 agentmux cancel <job or worker> [--json]   Stop a running turn; the worker stays

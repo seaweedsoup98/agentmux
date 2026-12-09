@@ -151,6 +151,33 @@ agentmux tray install            # add --autostart to start with Windows
 
 `agentmux tray uninstall` removes it and `agentmux tray start` starts it. See [Windows tray](operations.md#windows-tray) for what the menu shows.
 
+## Uninstall
+
+Remove what setup installed first, then the package, in this order:
+
+```bash
+agentmux uninstall
+npm uninstall -g '@jiho.ko/agentmux'
+```
+
+Once the package is gone there is no `agentmux` to run. If you removed it first, run the first step through npx:
+
+```bash
+npx -y '@jiho.ko/agentmux@latest' uninstall
+```
+
+`agentmux uninstall` shows what it will remove, keep and stop, and asks once. `--yes` skips the question and `--dry-run` only shows the plan; without a terminal it changes nothing unless you pass `--yes`. It removes:
+
+- the AgentMux entry in each host's MCP config, the skills and the Antigravity worker profile;
+- AgentMux's variables in Codex `env_vars`, and the Claude Code statusline if AgentMux set it;
+- the Windows tray (its files, autostart value and Start menu shortcut) and the config backups under `~/.agentmux/backups/`.
+
+Your own statusline, other MCP servers, other `env_vars`, Run values and shortcuts stay. An enabled native AgentMux plugin is removed with the host's own command (Claude Code, Antigravity); for Codex it prints what to remove from `config.toml`.
+
+It also stops an idle broker. A busy one keeps running, its jobs are listed, and it exits by itself when they end. Worktrees that workers made in your repositories are removed when no work is left in them: no job queued, running or to recover, no uncommitted changes, and no commits that were never applied. Worktrees with work are kept and listed with the worker and what is left, so you can apply or discard that work.
+
+`--purge` also deletes `~/.agentmux` (state, logs, backups, tray files). It runs only once the broker is stopped, and not while worktrees with work are kept there unless you add `--force`. The command exits 1 when something could not be removed, and prints the npm step last when AgentMux is installed globally (run through npx, there is none).
+
 ## Local checkout for development
 
 ```bash

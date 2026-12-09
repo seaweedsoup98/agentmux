@@ -44,6 +44,8 @@ Codex:  AGY's review is back with two findings in refresh(). Fixing both,
 
 Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have.
 
+To uninstall, run `agentmux uninstall` first, then `npm uninstall -g '@jiho.ko/agentmux'` ([details](docs/install.md#uninstall)).
+
 <details>
 <summary>Setup options and caveats</summary>
 
