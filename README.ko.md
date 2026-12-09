@@ -64,7 +64,7 @@ npm uninstall -g "@jiho.ko/agentmux"
 - 묻지 않고 host 지정: `agentmux setup --hosts codex,claude,antigravity`. 바뀔 내용만 보려면 `--dry-run`, provider 등록을 건너뛰려면 `--no-agents`.
 - Setup은 Claude quota 수집과 Windows tray도 제안합니다(둘 다 전역 설치에서만 설치하며, `--yes`는 tray를 설치합니다). 내 설정(Claude Code statusline, Windows 시작 시 tray 실행)은 "예"라고 답하거나 `--claude-statusline`, `--tray`, `--tray-autostart`를 줄 때만 바꿉니다.
 - 전역 설치 없이: `npx -y "@jiho.ko/agentmux@latest" setup`.
-- 기존 AgentMux plugin이 켜져 있는 host는 tool이 두 번 등록되지 않도록 건너뜁니다. Native plugin은 선택 사항이며, Windows에서는 이 direct setup을 권장합니다.
+- 기존 AgentMux plugin이 켜져 있는 host는 항목을 하나 더 만들지 않고 그 plugin을 갱신합니다. 그래서 tool이 두 번 등록되지 않습니다. Native plugin은 선택 사항이며, Windows에서는 이 direct setup을 권장합니다.
 - 각 host의 승인 UI에서 필요한 AgentMux tool만 허용하세요.
 - 시작 프로그램이 필요 없습니다. MCP server는 host와 함께 시작되고, 작은 broker는 필요할 때 시작해 할 일이 없으면 종료됩니다. 중단된 작업을 자동으로 다시 실행하지는 않습니다.
 

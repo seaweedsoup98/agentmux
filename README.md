@@ -64,7 +64,7 @@ To uninstall, run `agentmux uninstall` first, then `npm uninstall -g '@jiho.ko/a
 - Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip provider registration with `--no-agents`.
 - Setup also offers the Claude quota feed and the Windows tray (both only from a global install; `--yes` installs the tray). It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
 - Without a global install: `npx -y "@jiho.ko/agentmux@latest" setup`.
-- If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
+- If an AgentMux plugin is already enabled for a host, setup updates the plugin instead of adding a second entry, so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
 - In each host's own approval UI, allow only the AgentMux tools you need.
 - Nothing runs at startup: the MCP server starts with the host, and a small broker starts on demand and exits when idle. Interrupted work is never replayed automatically.
 
