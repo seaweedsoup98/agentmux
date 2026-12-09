@@ -10,6 +10,7 @@ import {
   agentsSetDefault,
   agentsToggleOrRemove,
   agentsWorkerMcp,
+  agentsWorkerSpawn,
   reportCliError,
   type CliOutput,
 } from '../agents-cli.js';
@@ -401,6 +402,18 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) =>
         runWithCliError(ctx.options.json === true, ctx.io, (out) =>
           agentsWorkerMcp({ kind: ctx.positionals[0], mode: ctx.positionals[1] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'worker-spawn'],
+      summary: 'Allow or block workers from spawning their own workers',
+      positionals: [
+        { name: 'mode', description: 'on or off (default: off)' },
+      ],
+      options: [JSON_OPTION],
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
+          agentsWorkerSpawn({ mode: ctx.positionals[0] }, out),
         ),
     },
     {

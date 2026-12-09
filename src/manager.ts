@@ -7,6 +7,7 @@ import { reconcileExecutionState, reconcileStaleWork } from './reconciliation.js
 import type { JobProgress } from './progress.js';
 import type { PublicHostSession } from './host-sessions.js';
 import { StateStore } from './state.js';
+import { workerSpawnEnabled } from './worker-mcp.js';
 import type {
   AgentDelegation,
   AgentEvent,
@@ -48,11 +49,14 @@ export class AgentManager {
   private registering=false;
   private client?:{name:string;version?:string};
   private readonly ctx: ManagerContext;
+  readonly isWorker: boolean;
   private constructor(
     private readonly store: StateStore,
     private readonly execution: ExecutionController,
     private readonly callerAgentId?: string,
+    readonly workerSpawn = false,
   ) {
+    this.isWorker = Boolean(callerAgentId);
     // The host fields above stay owned by this object. The modules read them (and registration
     // writes them) through these accessors, so they always see the current values.
     const manager = this;
@@ -78,8 +82,9 @@ export class AgentManager {
   ): Promise<AgentManager> {
     const controller = execution ?? new LocalExecutionController(store);
     await reconcileExecutionState(store,inProcessOwner(controller),callerAgentId);
+    const workerSpawn = callerAgentId ? await workerSpawnEnabled(store.path).catch(() => false) : false;
 
-    return new AgentManager(store, controller, callerAgentId);
+    return new AgentManager(store, controller, callerAgentId, workerSpawn);
   }
 
   /** Activate host mailbox semantics only for actual MCP connections.

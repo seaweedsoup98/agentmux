@@ -236,6 +236,7 @@ export async function agentsList(out: CliOutput): Promise<number> {
     ok: true, registryPath: path, registryExists: Boolean(registry),
     agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
     workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux', codex: settings.workerMcp?.codex ?? 'agentmux' },
+    workerSpawn: settings.workerSpawn === true,
   }, agents.length ? agents.map(describeListEntry).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
 }
 
@@ -425,6 +426,26 @@ export async function agentsWorkerMcp(args: { kind: string; mode: string }, out:
   });
   return emit(out, { ok: true, action: 'worker-mcp-set', workerMcp },
     (kind === 'claude' ? 'Claude' : 'Codex') + (mode === 'user' ? ' workers load your own MCP servers as well as AgentMux' : ' workers load only the AgentMux MCP server'));
+}
+
+export async function agentsWorkerSpawn(args: { mode: string }, out: CliOutput): Promise<number> {
+  const path = currentRegistryPath();
+  const mode = args.mode.trim().toLowerCase();
+  if (mode !== 'on' && mode !== 'off') {
+    throw new UsageError('Use agentmux agents worker-spawn on|off');
+  }
+  const enabled = mode === 'on';
+  // A preference, not a registration: it must not create agents.json, which would switch
+  // every provider to registered-only model resolution.
+  const workerSpawn = await updateSettings(settingsPath(path), (settings) => {
+    if (enabled) settings.workerSpawn = true;
+    else delete settings.workerSpawn;
+    return enabled;
+  });
+  return emit(out, { ok: true, action: 'worker-spawn-set', workerSpawn },
+    enabled
+      ? 'Workers can spawn their own workers (up to nesting depth 2)'
+      : 'Workers cannot spawn workers (only message_send and inbox are registered)');
 }
 
 export async function agentsRoleDefault(

@@ -93,7 +93,7 @@ Handing off returns at once and the result comes back to the host by itself, so 
 | Native session it keeps | `thread_id` | `session_id` | `conversation_id` |
 | As your host, results arrive as | a queued message in the same thread | a background `agentmux wait` command | a background `agentmux wait` command |
 
-Claude Code can receive results as channel events instead (opt-in). Managed workers and other MCP clients wait in the call. Any worker can start its own workers, of any provider.
+Claude Code can receive results as channel events instead (opt-in). Managed workers and other MCP clients wait in the call. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
 
 **Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each agent with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
 
@@ -120,16 +120,18 @@ An unknown or ambiguous model name, or a level the model does not offer, is aske
 - The MCP server starts with your host. A small local broker owns the jobs, so work continues if the host closes, and it exits when idle.
 - Twelve small tools, about 2k tokens of definitions; replies are compact JSON.
 - A follow-up to a worker continues the same native conversation.
-- Workers can start their own workers, up to 4 levels deep, never with more access than their parent.
+- By default, workers only see `message_send` and `inbox`. With `agentmux agents worker-spawn on`, they can start their own workers up to 2 levels deep, never with more access than their parent.
 - Jobs, messages and results live in a local state file. AgentMux stores no provider credentials.
 
 ## Access and safety
 
 | `access` | What the worker may do |
 | --- | --- |
-| `read-only` | Read and search the workspace, and call AgentMux |
-| `workspace-write` (default) | Also edit inside its workspace; commands follow each provider's own sandbox |
+| `read-only` | Read and search the workspace, and call AgentMux (Claude and Antigravity cannot run commands, so no `git`) |
+| `workspace-write` (default) | Also edit inside its workspace; commands follow each provider's own rules |
 | `full` | Everything, without prompts |
+
+A read-only Claude worker can read and search files but cannot run commands (so no `git`). Claude workers follow your own Claude permission allow rules. Windows has no OS sandbox for Claude or Codex workers.
 
 **Workers never wait for an approval.** Each provider runs in its own no-prompt mode for the level. If it asks anyway, AgentMux answers at once by the rules above: below `full`, anything outside the workspace, a sandbox escape and other MCP servers' tools are refused, and the refusal shows up in the job's warnings. Nobody is interrupted to approve a worker.
 

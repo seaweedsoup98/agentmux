@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -230,5 +230,54 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     await parentManager.shutdown();
   } finally {
     process.env.PATH = previousPath;
+  }
+});
+
+test('managed spawn enforces maximum nested delegation depth of 2', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-depth-'));
+  const bin = join(root, 'bin');
+  const cwd = join(root, 'repo');
+  const statePath = join(root, 'state.json');
+  await mkdir(bin);
+  await mkdir(cwd);
+
+  await writeFakeCommand(bin, 'codex', `#!/usr/bin/env node
+const agent = process.env.AGENTMUX_AGENT_ID || 'missing';
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + agent }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
+`);
+
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + (previousPath ?? '');
+  const store = new StateStore(statePath);
+  const managers: AgentManager[] = [];
+
+  try {
+    const external = await AgentManager.create(store, undefined);
+    managers.push(external);
+    const w0 = await external.spawn({ provider: 'codex', prompt: 'root', cwd, access: 'read-only' });
+    await waitOne(external, w0.job.id);
+
+    const m0 = await AgentManager.create(new StateStore(statePath), w0.agent.id);
+    managers.push(m0);
+    const w1 = await m0.spawn({ provider: 'codex', prompt: 'depth 1' });
+    await waitOne(external, w1.job.id);
+
+    const m1 = await AgentManager.create(new StateStore(statePath), w1.agent.id);
+    managers.push(m1);
+    const w2 = await m1.spawn({ provider: 'codex', prompt: 'depth 2' });
+    await waitOne(external, w2.job.id);
+
+    const m2 = await AgentManager.create(new StateStore(statePath), w2.agent.id);
+    managers.push(m2);
+    await assert.rejects(
+      () => m2.spawn({ provider: 'codex', prompt: 'depth 3' }),
+      /Maximum nested delegation depth is 2/,
+    );
+  } finally {
+    await Promise.all(managers.map((m) => m.shutdown().catch(() => undefined)));
+    process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });

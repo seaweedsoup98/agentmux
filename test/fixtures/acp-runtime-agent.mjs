@@ -61,7 +61,11 @@ async function handle(msg) {
           options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }, { optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }],
         });
         const decision = result?.outcome?.outcome === 'selected' ? result.outcome.optionId : 'cancelled';
-        update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'decision=' + decision } });
+        if (text.includes('WHITESPACE')) {
+          update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   \n\t  ' } });
+        } else if (!text.includes('EMPTY')) {
+          update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'decision=' + decision } });
+        }
         return send({ id, result: { stopReason: 'end_turn' } });
       }
       if (text.includes('SLOW')) {

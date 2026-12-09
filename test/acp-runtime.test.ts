@@ -187,3 +187,26 @@ test('ACP worker: a turn that ends with the AGY quota notice is blocked until th
     assert.equal((await manager.result(next.job.id)).failure?.code, 'QUOTA_EXHAUSTED');
   } finally { await restore(); }
 });
+
+test('ACP worker: empty or whitespace answer after a permission refusal fails with PERMISSION_REQUIRED and keeps warnings', async () => {
+  const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
+  try {
+    for (const prompt of ['PERMISSION EMPTY', 'PERMISSION WHITESPACE']) {
+      const { job } = await manager.spawn({ provider: 'antigravity', prompt, cwd, access: 'read-only' });
+      const done = (await finish(manager, job.id)).jobs[0];
+      assert.equal(done.status, 'blocked');
+      const stored = await manager.result(job.id);
+      assert.equal(stored.failure?.code, 'PERMISSION_REQUIRED');
+      assert.equal(stored.failure?.phase, 'execution');
+      assert.equal(stored.failure?.source, 'runtime');
+      assert.match(stored.error ?? '', /Edit README\.md/);
+      assert.match(stored.warnings?.[0] ?? '', /Edit README\.md/);
+      assert.equal(stored.response, undefined);
+    }
+
+    // A permission refusal does not block subsequent turns on the same model.
+    const next = await manager.spawn({ provider: 'antigravity', prompt: 'hello', cwd, access: 'read-only' });
+    const ok = (await finish(manager, next.job.id)).jobs[0];
+    assert.equal(ok.status, 'succeeded', ok.error);
+  } finally { await restore(); }
+});

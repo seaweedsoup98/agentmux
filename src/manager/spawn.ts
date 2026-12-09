@@ -209,7 +209,7 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
       let ancestor = parent;
       while (ancestor.parentAgentId) {
         depth += 1;
-        if (depth > 4) throw new Error('Maximum nested delegation depth is 4');
+        if (depth > 2) throw new Error('Maximum nested delegation depth is 2');
         ancestor = requireAgent(state, ancestor.parentAgentId);
       }
     }
