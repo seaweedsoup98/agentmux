@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### `agentmux uninstall`
+- New `agentmux uninstall` removes what setup installed: the AgentMux entry in each host's MCP config, the skills, the Antigravity worker profile, AgentMux's variables in Codex `env_vars`, the Claude Code statusline when AgentMux set it, the Windows tray (files, autostart value, Start menu shortcut) and the AgentMux 0.6 backup files next to your configs. The copies of your configs in `~/.agentmux/backups/` stay with the rest of `~/.agentmux`, so the files uninstall changes can be restored. Your own statusline, other MCP servers, other `env_vars`, Run values and shortcuts stay.
+- An enabled native AgentMux plugin is removed with the host's own command (Claude Code, Antigravity); for Codex the command says what to remove. An idle broker is stopped; a busy one keeps running and its jobs are listed. Worktrees that workers made in your repositories are removed when no work is left in them; the others are kept and listed with the worker and what is left.
+- It shows the plan and asks once. `--yes` skips the question, `--dry-run` only shows the plan, and without a terminal nothing changes unless you pass `--yes`. `--purge` also deletes `~/.agentmux` once the broker is stopped (add `--force` when worktrees with work are kept there). `--json` prints the plan and the result. It exits 1 when something could not be removed.
+- Run it before `npm uninstall -g @jiho.ko/agentmux`, which it prints at the end of a global install. If the package is already gone, `npx -y "@jiho.ko/agentmux@latest" uninstall` does it.
+
 ### Codex results survive a restart, and worker questions wake the host
 - Codex results arrive even after the MCP server that dispatched the job has restarted. How a result reaches its host is now decided when the call returns and stored with the job (and with the worker, for its messages), and the process that runs the job queues it to the Codex thread, instead of the MCP server holding the thread in memory. Results the MCP server had not delivered yet were lost when Codex restarted it.
 - Delivery failures are retried and recorded. A failed `codex queue` is retried after 5 seconds, 30 seconds, 2 minutes and 10 minutes, and each failure is written on the message (`delivery.attempts`, `lastError`, `nextAttemptAt`) instead of only to stderr. After 5 attempts AgentMux stops, records `delivery.gaveUpAt` and an event (`message.delivery_failed`), and leaves the message unread for `inbox` and `wait`. Two AgentMux processes never send the same message twice.

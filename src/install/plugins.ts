@@ -12,11 +12,25 @@ const MARKETPLACE_NAME = 'agentmux';
 export const PLUGIN_ID = 'agentmux@agentmux';
 const COMMAND_TIMEOUT_MS = 60_000;
 
-/** How to take the plugin out, for messages (AgentMux does not uninstall it on its own). */
+/** The host's own command that removes the plugin, where AgentMux knows one (not for Codex). */
+export function pluginRemovalCommand(host: ProviderName): string[] | undefined {
+  if (host === 'claude') return ['claude', 'plugin', 'uninstall', PLUGIN_ID, '--scope', 'user'];
+  if (host === 'antigravity') return ['agy', 'plugin', 'uninstall', 'agentmux'];
+  return undefined;
+}
+
+/** How to take the plugin out, for messages. */
 export function pluginRemovalHint(host: ProviderName): string {
-  if (host === 'claude') return formatCommand(['claude', 'plugin', 'uninstall', PLUGIN_ID, '--scope', 'user']);
-  if (host === 'antigravity') return formatCommand(['agy', 'plugin', 'uninstall', 'agentmux']);
-  return 'remove [plugins."' + PLUGIN_ID + '"] from Codex config.toml';
+  const command = pluginRemovalCommand(host);
+  return command ? formatCommand(command) : 'remove [plugins."' + PLUGIN_ID + '"] from Codex config.toml';
+}
+
+/** Remove the plugin with the host's own command (`agentmux uninstall`). Returns the command run. */
+export async function uninstallPlugin(host: ProviderName, executable: string): Promise<string> {
+  const parts = pluginRemovalCommand(host);
+  if (!parts) throw new Error('AgentMux has no command to remove the ' + host + ' plugin: ' + pluginRemovalHint(host));
+  assertSuccess(await runCommand(executable, parts.slice(1), { timeoutMs: COMMAND_TIMEOUT_MS }), parts.slice(0, 3).join(' '));
+  return formatCommand(parts);
 }
 
 /** The commands that install the plugin, or refresh it when it is there (the same commands: an
@@ -58,7 +72,7 @@ export async function installPlugin(host: ProviderName, options: { executable: s
   }
 
   const bundlePath = fileURLToPath(new URL('../../plugins/antigravity/', import.meta.url));
-  const pluginUninstall = ['agy', 'plugin', 'uninstall', 'agentmux'];
+  const pluginUninstall = pluginRemovalCommand('antigravity')!;
   const pluginEnable = ['agy', 'plugin', 'enable', 'agentmux'];
   if (options.dryRun) {
     if (options.installed) commands.push(formatCommand(pluginUninstall));

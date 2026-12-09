@@ -4,164 +4,22 @@
  * Every run uses a temp home, fake host CLIs and a fake Windows shell (no registry, no Start menu). */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import net from 'node:net';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
-import { brokerEndpoint, brokerTokenPath, ensureBrokerToken } from '../src/broker-protocol.js';
 import { runCli } from '../src/cli.js';
 import { formatSetup } from '../src/cli/handlers.js';
-import { EXIT_OK, type CliIo } from '../src/cli/index.js';
+import { EXIT_OK } from '../src/cli/index.js';
 import { formatCommand } from '../src/cli/shell-quote.js';
 import { CODEX_FORWARDED_ENV, LEGACY_CHANNEL_ENV } from '../src/install/env.js';
 import { BACKUPS_KEPT, backupFolder, legacyBackups, pruneBackups, writeSharedConfig } from '../src/install/files.js';
 import { pluginState } from '../src/install/host-config.js';
 import { INSTALL_ITEMS, checkItems, createInstallContext, mcpItems, statuslineItem } from '../src/install/items.js';
-import { agentmuxCommand, launchFrom, overrideLaunch, type Launch } from '../src/install/launch.js';
-import type { WindowsShell } from '../src/install/windows.js';
-import { runSetup, type SetupOptions } from '../src/setup.js';
+import { agentmuxCommand, launchFrom, overrideLaunch } from '../src/install/launch.js';
+import { runSetup } from '../src/setup.js';
 import { writeFakeCommand } from './helpers.js';
-
-const NL = 'String.fromCharCode(10)';
-
-/** A host CLI that logs every call and, like the real one, writes its config on `mcp add`. */
-function fakeHost(name: 'codex' | 'claude' | 'agy', log: string, options: { loggedIn?: boolean; broken?: boolean; pluginList?: string; pluginDelayMs?: number } = {}): string {
-  return [
-    '#!/usr/bin/env node',
-    "const fs = require('node:fs');",
-    "const path = require('node:path');",
-    'const args = process.argv.slice(2);',
-    'const NL = ' + NL + ';',
-    'fs.appendFileSync(' + JSON.stringify(log) + ', ' + JSON.stringify(name) + " + ' ' + JSON.stringify(args) + NL);",
-    'const home = process.env.USERPROFILE || process.env.HOME;',
-    options.broken ? "console.error('Error: config load failure'); process.exit(1);" : '',
-    name === 'codex' ? [
-      "if (args[0] === '--version') { console.log('codex-cli 9.9.9'); process.exit(0); }",
-      "if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }",
-      "if (args[0] === 'mcp' && args[1] === 'add') {",
-      "  const sep = args.indexOf('--');",
-      "  const file = path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'config.toml');",
-      '  fs.mkdirSync(path.dirname(file), { recursive: true });',
-      "  const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';",
-      "  fs.writeFileSync(file, before + (before && !before.endsWith(NL) ? NL : '') + '[mcp_servers.' + args[2] + ']' + NL + 'command = ' + JSON.stringify(args[sep + 1]) + NL + 'args = ' + JSON.stringify(args.slice(sep + 2)) + NL);",
-      '  process.exit(0);',
-      '}',
-    ].join('\n') : '',
-    name === 'claude' ? [
-      "if (args[0] === '--version') { console.log('2.1.0 (Claude Code)'); process.exit(0); }",
-      "if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: " + (options.loggedIn !== false) + ", authMethod: 'claude.ai', subscriptionType: 'max' })); process.exit(0); }",
-      "if (args[0] === 'mcp' && args[1] === 'add') {",
-      "  const sep = args.indexOf('--');",
-      "  const file = path.join(process.env.CLAUDE_CONFIG_DIR || home, '.claude.json');",
-      "  const value = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};",
-      "  value.mcpServers = Object.assign({}, value.mcpServers, { [args[sep - 1]]: { type: 'stdio', command: args[sep + 1], args: args.slice(sep + 2), env: {} } });",
-      '  fs.writeFileSync(file, JSON.stringify(value, null, 2));',
-      '  process.exit(0);',
-      '}',
-    ].join('\n') : '',
-    name === 'agy' ? [
-      "if (args[0] === '--version') { console.log('agy 1.5.20'); process.exit(0); }",
-      "if (args[0] === 'plugin' && args[1] === 'list') {",
-      '  setTimeout(() => { console.log(' + JSON.stringify(options.pluginList ?? '') + '); process.exit(0); }, ' + (options.pluginDelayMs ?? 0) + ');',
-      '  return;',
-      '}',
-    ].join('\n') : '',
-    'process.exit(0);',
-  ].join('\n');
-}
-
-function fakeWindows(startMenu: string, run: Record<string, string> = {}) {
-  const calls: string[] = [];
-  const shell: WindowsShell = {
-    startMenuDir: () => startMenu,
-    async readRunValues(names) { calls.push('read'); return Object.fromEntries(names.filter((n) => n in run).map((n) => [n, run[n]!])); },
-    async setRunValue(name, value) { calls.push('set ' + name); run[name] = value; },
-    async deleteRunValues(names) {
-      calls.push('delete ' + names.join(','));
-      const gone = names.filter((n) => n in run);
-      for (const n of gone) delete run[n];
-      return gone;
-    },
-    async createShortcut(path) { calls.push('shortcut ' + basename(path)); await writeFile(path, 'shortcut'); },
-    async stopTray() { calls.push('stop'); },
-    startTray() { calls.push('start'); },
-  };
-  return { shell, calls, run };
-}
-
-interface Machine {
-  root: string; home: string; bin: string; amx: string; pkg: string; log: string; startMenu: string;
-  env: Record<string, string | undefined>; launch: Launch; runtime: { command: string; args: string[]; source: 'local' };
-}
-
-async function machine(prefix: string, launchKind: 'global' | 'npx' = 'global'): Promise<Machine> {
-  const root = await mkdtemp(join(tmpdir(), 'agentmux-items-' + prefix + '-'));
-  const home = join(root, 'home'), bin = join(root, 'bin'), amx = join(root, 'amx');
-  const pkg = launchKind === 'npx' ? join(root, '_npx', 'a1', 'node_modules', '@jiho.ko', 'agentmux') : join(root, 'agentmux');
-  const startMenu = join(root, 'Start Menu');
-  for (const dir of [home, bin, amx, startMenu, join(pkg, 'tray', 'win-x64'), join(pkg, 'dist')]) await mkdir(dir, { recursive: true });
-  await writeFile(join(pkg, 'tray', 'win-x64', 'agentmux-tray.exe'), 'tray 0.7');
-  await writeFile(join(pkg, 'dist', 'index.js'), '');
-  return {
-    root, home, bin, amx, pkg, startMenu, log: join(root, 'cli.log'),
-    env: {
-      PATH: bin + delimiter + dirname(process.execPath), HOME: home, USERPROFILE: home, APPDATA: join(root, 'AppData'),
-      AGENTMUX_HOME: amx, AGENTMUX_STATE_PATH: join(amx, 'state.json'), CODEX_HOME: undefined, CLAUDE_CONFIG_DIR: undefined,
-      AGENTMUX_CODEX_PATH: undefined, AGENTMUX_CLAUDE_PATH: undefined, AGENTMUX_AGY_PATH: undefined,
-    },
-    launch: { kind: launchKind, packageName: '@jiho.ko/agentmux', version: '0.7.0-test', packageRoot: pkg },
-    runtime: { command: process.execPath, args: [join(pkg, 'dist', 'index.js')], source: 'local' },
-  };
-}
-
-/** Run with the machine's environment and launch; both are restored afterwards. */
-async function on<T>(m: Machine, fn: () => Promise<T>): Promise<T> {
-  const previous = new Map<string, string | undefined>();
-  for (const [key, value] of Object.entries(m.env)) {
-    previous.set(key, process.env[key]);
-    if (value === undefined) delete process.env[key]; else process.env[key] = value;
-  }
-  overrideLaunch(m.launch);
-  try { return await fn(); } finally {
-    overrideLaunch(undefined);
-    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
-  }
-}
-
-function setupOptions(m: Machine, windows: WindowsShell, extra: Partial<SetupOptions> = {}): SetupOptions {
-  return { yes: true, homeDir: m.home, runtime: m.runtime, registerAgents: false, claudeStatusline: true, platform: 'win32', windows, statePath: join(m.amx, 'state.json'), ...extra };
-}
-
-const paths = (m: Machine) => ({
-  codex: join(m.home, '.codex', 'config.toml'),
-  claude: join(m.home, '.claude.json'),
-  settings: join(m.home, '.claude', 'settings.json'),
-  agy: join(m.home, '.gemini', 'config', 'mcp_config.json'),
-  profile: join(m.home, '.gemini', 'config', 'agents', 'agentmux-readonly.md'),
-  codexSkill: join(m.home, '.agents', 'skills', 'agentmux-orchestrate', 'SKILL.md'),
-  claudeSkill: join(m.home, '.claude', 'skills', 'agentmux-orchestrate', 'SKILL.md'),
-  agySkill: join(m.home, '.gemini', 'config', 'skills', 'agentmux-orchestrate', 'SKILL.md'),
-  trayExe: join(m.amx, 'tray', 'agentmux-tray.exe'),
-  trayConfig: join(m.amx, 'tray', 'agentmux-tray.json'),
-  shortcut: join(m.startMenu, 'AgentMux.lnk'),
-});
-
-async function snapshot(m: Machine): Promise<Record<string, string | null>> {
-  const out: Record<string, string | null> = {};
-  for (const [name, path] of Object.entries(paths(m))) out[name] = await readFile(path, 'utf8').catch(() => null);
-  return out;
-}
-
-async function hosts(m: Machine, options: Parameters<typeof fakeHost>[2] = {}) {
-  for (const name of ['codex', 'claude', 'agy'] as const) await writeFakeCommand(m.bin, name, fakeHost(name, m.log, options));
-}
-
-function captureIo() {
-  let stdout = '', stderr = '';
-  const io: CliIo = { stdout(t) { stdout += t; }, stderr(t) { stderr += t; }, isStdinTTY: () => false };
-  return { io, get stdout() { return stdout; }, get stderr() { return stderr; } };
-}
+import { captureIo, fakeBroker, fakeHost, fakeWindows, hosts, machine, on, paths, setupOptions, snapshot } from './install-machine.js';
 
 test('setup installs every item, and a second run changes nothing', async () => {
   const m = await machine('twice');
@@ -406,16 +264,18 @@ test('every item can be removed, leaving other servers, settings and Run values 
       const results = [];
       for (const item of order) results.push([item.id, await item.remove(ctx)] as const);
       // The AGY worker item takes out the AGY entry it shares with the AGY host item.
-      assert.deepEqual(results.filter(([, r]) => r.status !== 'changed').map(([id, r]) => id + ': ' + r.status), ['mcp:antigravity: unchanged']);
+      // The backups of the configs just changed stay, with AGENTMUX_HOME.
+      assert.deepEqual(results.filter(([, r]) => r.status !== 'changed').map(([id, r]) => id + ': ' + r.status), ['mcp:antigravity: unchanged', 'backups: skipped']);
       // Removing twice finds nothing left.
       for (const item of INSTALL_ITEMS) assert.notEqual((await item.remove(ctx)).status, 'changed', item.id);
-      assert.deepEqual((await checkItems(ctx)).filter((i) => i.state !== 'missing').map((i) => i.id + ': ' + i.detail), []);
+      assert.deepEqual((await checkItems(ctx)).filter((i) => i.state !== 'missing').map((i) => i.id), ['backups']);
 
       assert.equal(await readFile(p.codex, 'utf8'), 'model = "custom"\n[mcp_servers.other]\ncommand = "other"\n');
       assert.deepEqual(JSON.parse(await readFile(p.claude, 'utf8')), { projects: { x: 1 }, mcpServers: { other: { command: 'other' } } });
       assert.deepEqual(JSON.parse(await readFile(p.agy, 'utf8')), { keep: true, mcpServers: { other: { command: 'other' } } });
       assert.deepEqual(JSON.parse(await readFile(p.settings, 'utf8')), { theme: 'dark' });
-      for (const owned of [p.profile, p.codexSkill, p.claudeSkill, p.agySkill, dirname(p.trayExe), join(m.amx, 'backups')]) assert.equal(existsSync(owned), false, owned);
+      for (const owned of [p.profile, p.codexSkill, p.claudeSkill, p.agySkill, dirname(p.trayExe)]) assert.equal(existsSync(owned), false, owned);
+      assert.ok(existsSync(join(m.amx, 'backups')), 'the backups of the changed configs are kept');
       assert.deepEqual(win.run, { OtherApp: 'other.exe' });
       assert.deepEqual(await readdir(m.startMenu), ['Other.lnk']);
       assert.ok(win.calls.includes('stop'), 'the running tray is stopped before its folder goes');
@@ -514,40 +374,11 @@ test('setup reports a broken CLI without configuring it, and an agent that is no
   }
 });
 
-/** An AgentMux 0.6 broker: answers hello with its version and stops only when idle. */
-async function olderBroker(statePath: string, busy: boolean) {
-  const token = await ensureBrokerToken(brokerTokenPath(statePath));
-  const canonical = process.platform === 'win32' ? join(await realpath(dirname(statePath)), 'state.json') : statePath;
-  const endpoint = brokerEndpoint(canonical);
-  const seen: string[] = [];
-  const server = net.createServer((socket) => {
-    socket.setEncoding('utf8');
-    let buffer = '';
-    socket.on('data', (chunk: string) => {
-      buffer += chunk;
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      const request = JSON.parse(buffer.slice(0, newline));
-      seen.push(request.type);
-      const owner = { pid: 4242, instanceId: 'b_06', persistent: true, mode: 'broker' };
-      if (request.type === 'stop-idle') {
-        socket.end(JSON.stringify({ id: request.id, ok: true, owner, stopped: !busy }) + '\n');
-        if (!busy) server.close();
-        return;
-      }
-      socket.end(JSON.stringify({ id: request.id, ok: true, owner, protocol: 6, version: '0.6.0' }) + '\n');
-    });
-  });
-  if (process.platform !== 'win32') await rm(endpoint, { force: true });
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(endpoint, resolve); });
-  return { seen, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
-}
-
 test('setup stops an idle older broker and leaves a busy one running', async () => {
   for (const busy of [false, true]) {
     const m = await machine(busy ? 'busy' : 'idle');
     const statePath = join(m.amx, 'state.json');
-    const broker = await olderBroker(statePath, busy);
+    const broker = await fakeBroker(statePath, { busy });
     try {
       await on(m, async () => {
         const result = await runSetup({ hosts: [], homeDir: m.home, runtime: m.runtime, registerAgents: false, claudeStatusline: false, tray: false, platform: 'linux', statePath });

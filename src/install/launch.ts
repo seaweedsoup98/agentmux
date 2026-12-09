@@ -73,6 +73,11 @@ export function globalInstallCommand(launch = currentLaunch()): string {
   return formatCommand(['npm', 'install', '-g', packageSpec(launch)]);
 }
 
+/** The command that removes the global install (any version), for after `agentmux uninstall`. */
+export function globalUninstallCommand(launch = currentLaunch()): string {
+  return formatCommand(['npm', 'uninstall', '-g', launch.packageName]);
+}
+
 /** Why the tray and the Claude statusline are installed only from a global install (they keep
  * running AgentMux later, and npm may clear the npx cache at any time). */
 export function npxSkipReason(what: string, launch = currentLaunch()): string {

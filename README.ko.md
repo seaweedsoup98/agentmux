@@ -44,6 +44,8 @@ Codex:  AGY 리뷰가 도착했습니다. refresh()에서 두 가지를 지적�
 
 Setup은 provider CLI를 설치하거나, 로그인하거나, 결제 방식을 바꾸거나, credential을 저장하지 않습니다. Worker는 CLI에 이미 로그인된 계정을 그대로 씁니다.
 
+제거할 때는 `agentmux uninstall`을 먼저 실행한 뒤 `npm uninstall -g '@jiho.ko/agentmux'`를 실행합니다([자세히](docs/install.md#uninstall), 영문).
+
 <details>
 <summary>Setup 옵션과 주의사항</summary>
 
