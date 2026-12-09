@@ -2,6 +2,7 @@ import { runCommand } from './command.js';
 import { discoverExecutable } from './discovery.js';
 import { readCodexModels } from './usage.js';
 import type { ProviderName } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 export interface ProviderModel {
   id: string;
@@ -89,7 +90,7 @@ export async function resolveProviderModel(
         catalog.ambiguous
           .map((model) => model.id + ' (' + model.displayName + ')')
           .join(', ') +
-        '. Run agentmux agents probe antigravity to see available AGY models.',
+        '. Run ' + agentmuxCommand('agents probe antigravity') + ' to see available AGY models.',
     );
   }
 
@@ -105,7 +106,7 @@ export async function resolveProviderModel(
             .join(', ') +
           '.'
         : '') +
-      ' Run agentmux agents probe antigravity to see the current model catalog.',
+      ' Run ' + agentmuxCommand('agents probe antigravity') + ' to see the current model catalog.',
   );
 }
 

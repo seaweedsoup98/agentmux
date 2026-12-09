@@ -5,6 +5,7 @@ import { runCommand } from './command.js';
 import { jsonObject, object, redactDiagnostic } from './compatibility.js';
 import { terminateTree } from './process.js';
 import type { ProviderName, UsageSnapshot, UsageWindow } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 type Obj = Record<string,unknown>;
 export interface UsageProbe { snapshot?: UsageSnapshot; note?: string }
@@ -184,9 +185,9 @@ export function usageStatus(snapshot:UsageSnapshot|undefined):'windows'|'unparse
 /** Shared guidance for optional Claude quota tracking (used by readiness, doctor, tray snapshot, and providers tool). */
 export function claudeUsageSetup(options: { hasCustomStatusline?: boolean } = {}): string {
   if (options.hasCustomStatusline) {
-    return 'Claude has no quota API; your statusline already runs its own command, so pipe its stdin JSON to `agentmux usage capture-claude --quiet` from that script';
+    return 'Claude has no quota API; your statusline already runs its own command, so pipe its stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from that script';
   }
-  return 'Claude quota appears after a Claude worker run; for continuous updates, run `agentmux usage claude-statusline install` or pipe stdin JSON to `agentmux usage capture-claude --quiet` from your own statusline script';
+  return 'Claude quota appears after a Claude worker run; for continuous updates, run `' + agentmuxCommand('usage claude-statusline install') + '` or pipe stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from your own statusline script';
 }
 
 /** Claude has no quota RPC: it is seen only in worker stream events or a statusline feed the user sets up. */

@@ -162,9 +162,35 @@ test('readiness is not ready when the CLI does not run or the agent has no model
   assert.equal(agy.catalog.ok, false);
 });
 
-test('--tray-autostart alone installs the tray with autostart', { skip: process.platform !== 'win32' }, async () => {
+test('--tray-autostart alone installs the tray with autostart; elsewhere the tray options say Windows only', async () => {
   const { makePrompter, setupTray } = await import('../src/setup-agents.js');
-  const planned = await setupTray(makePrompter(false), undefined, true, true);
-  assert.equal(planned?.status, 'planned');
-  assert.match(planned!.detail, /--autostart/);
+  const { createInstallContext } = await import('../src/install/items.js');
+  const { overrideLaunch } = await import('../src/install/launch.js');
+  const calls: string[] = [];
+  const windows = {
+    async readRunValues() { calls.push('read'); return {}; },
+    async setRunValue() { calls.push('set'); },
+    async deleteRunValues() { calls.push('delete'); return []; },
+    startMenuDir() { return join(root, 'Start Menu'); },
+    async createShortcut() { calls.push('shortcut'); },
+    async stopTray() { calls.push('stop'); },
+    startTray() { calls.push('start'); },
+  };
+  const runtime = { command: process.execPath, args: ['agentmux.js'], source: 'local' as const };
+  overrideLaunch({ kind: 'global', packageName: '@jiho.ko/agentmux', version: '9.9.9', packageRoot: root });
+  try {
+    const ctx = createInstallContext({ homeDir: root, runtime, platform: 'win32', windows, dryRun: true });
+    const planned = await setupTray(makePrompter(false), ctx, { autostart: true, yes: false }, () => undefined);
+    assert.equal(planned?.status, 'planned');
+    assert.match(planned!.detail, /start it with Windows/);
+    assert.deepEqual(calls, [], 'a dry run touches neither the registry nor the Start menu');
+
+    const linux = createInstallContext({ homeDir: root, runtime, platform: 'linux', windows, dryRun: true });
+    const skipped = await setupTray(makePrompter(false), linux, { want: true, autostart: true, yes: true }, () => undefined);
+    assert.equal(skipped?.status, 'skipped');
+    assert.match(skipped!.detail, /Windows only/);
+    assert.equal(await setupTray(makePrompter(false), linux, { yes: true }, () => undefined), undefined, 'nothing to say when no tray option was given');
+  } finally {
+    overrideLaunch(undefined);
+  }
 });

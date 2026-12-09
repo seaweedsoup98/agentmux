@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { BrokerExecutionController, existingBroker, stopIdleBroker } from '../src/broker-client.js';
 import { BROKER_PROTOCOL, agentmuxVersion, brokerEndpoint, brokerTokenPath, ensureBrokerToken } from '../src/broker-protocol.js';
 import { hostAgentmuxTarget, tomlServer } from '../src/host-targets.js';
-import { updateClaudeUserEntry } from '../src/setup.js';
+import { backupFolder } from '../src/install/files.js';
+import { createInstallContext, mcpItems } from '../src/install/items.js';
 
 /** A stand-in for an AgentMux 0.2 broker: protocol 5, no version, and stop-idle support. */
 async function oldBroker(statePath: string, busy: boolean) {
@@ -83,7 +84,7 @@ test('host registrations are checked against this AgentMux version', async () =>
     const toml = '[mcp_servers.agentmux]\nenv_vars = ["AGENTMUX_AGENT_ID"]\ncommand = "C:\\\\Program Files\\\\nodejs\\\\node.exe"\nargs = [' +
       JSON.stringify(join(home, 'gone', 'dist', 'index.js')) + ']\n\n[windows]\nsandbox = "elevated"\n';
     await writeFile(join(home, '.codex', 'config.toml'), toml);
-    const codex = await hostAgentmuxTarget('codex', home, { CODEX_HOME: join(home, '.codex') });
+    const codex = await hostAgentmuxTarget('codex', home);
     assert.equal(codex.status, 'missing_entry');
     assert.equal(codex.command, 'C:\\Program Files\\nodejs\\node.exe');
     assert.deepEqual(tomlServer("[mcp_servers.agentmux]\ncommand = 'npx'\nargs = ['-y', '@jiho.ko/agentmux@0.3.0']\n"),
@@ -100,14 +101,19 @@ test('setup updates an existing Claude user entry in place, keeping its env and 
   delete process.env.CLAUDE_CONFIG_DIR;
   try {
     const path = join(home, '.claude.json');
-    assert.equal(await updateClaudeUserEntry(home, { command: 'node', args: ['/new/dist/index.js'] }, false), false);
-    await writeFile(path, JSON.stringify({ projects: { a: 1 }, mcpServers: { other: { command: 'x' }, agentmux: { type: 'stdio', command: 'node', args: ['/old/dist/index.js'], env: { KEEP: '1' } } } }, null, 2) + '\n');
-    assert.equal(await updateClaudeUserEntry(home, { command: 'node', args: ['/new/dist/index.js'] }, true), true);
+    const ctx = createInstallContext({ homeDir: home, runtime: { command: 'node', args: ['/new/dist/index.js'], source: 'local' }, executables: {} });
+    await writeFile(path, JSON.stringify({ projects: { a: 1 }, mcpServers: { other: { command: 'x' }, agentmux: { type: 'stdio', command: 'node', args: ['/old/dist/index.js'], env: { KEEP: '1', AGENTMUX_CLAUDE_CHANNEL: '1' } } } }, null, 2) + '\n');
+    const change = await mcpItems.claude.apply(ctx);
+    assert.equal(change.status, 'changed', change.detail);
     const value = JSON.parse(await readFile(path, 'utf8'));
     assert.deepEqual(value.projects, { a: 1 });
     assert.deepEqual(value.mcpServers.other, { command: 'x' });
-    assert.deepEqual(value.mcpServers.agentmux, { type: 'stdio', command: 'node', args: ['/new/dist/index.js'], env: { KEEP: '1', AGENTMUX_CLAUDE_CHANNEL: '1' } });
-    assert.ok((await readdir(home)).some((name) => name.startsWith('.claude.json.agentmux-backup-')));
+    // The AgentMux 0.6 channel switch goes; the user's own variables stay.
+    assert.deepEqual(value.mcpServers.agentmux, { type: 'stdio', command: 'node', args: ['/new/dist/index.js'], env: { KEEP: '1' } });
+    assert.equal(change.backups?.length, 1);
+    assert.equal((await readdir(backupFolder(path))).length, 1);
+    assert.equal((await mcpItems.claude.check(ctx)).state, 'installed');
+    assert.equal((await mcpItems.claude.apply(ctx)).status, 'unchanged');
   } finally {
     if (previous !== undefined) process.env.CLAUDE_CONFIG_DIR = previous;
     await rm(home, { recursive: true, force: true });

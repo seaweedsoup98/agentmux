@@ -26,6 +26,11 @@ test('native plugin installer installs Codex, Claude, and Antigravity plugins an
     }),
     'utf8',
   );
+  await mkdir(join(home, '.codex'), { recursive: true });
+  await writeFile(join(home, '.codex', 'config.toml'),
+    'model = "custom"\n[mcp_servers.agentmux]\ncommand = "node"\nargs = ["old-agentmux.js"]\n[mcp_servers.agentmux.tools.spawn]\napproval_mode = "approve"\n\n[mcp_servers.keep]\ncommand = "keep"\n');
+  await writeFile(join(home, '.claude.json'),
+    JSON.stringify({ projects: { p: 1 }, mcpServers: { agentmux: { command: 'node', args: ['old-agentmux.js'] }, keep: { command: 'keep' } } }));
 
   const logLiteral = JSON.stringify(logPath);
 
@@ -125,7 +130,14 @@ process.exit(2);
       ),
     );
     assert.ok(log.includes('codex ["plugin","add","agentmux@agentmux"]'));
-    assert.ok(log.includes('codex ["mcp","remove","agentmux"]'));
+    // Direct entries are found and removed in the config files, never through a host's mcp command (J8).
+    assert.ok(!log.includes('["mcp"'), log);
+    const codexConfig = await readFile(join(home, '.codex', 'config.toml'), 'utf8');
+    assert.doesNotMatch(codexConfig, /mcp_servers\.agentmux/);
+    assert.match(codexConfig, /\[mcp_servers\.keep\]\s+command = "keep"/);
+    assert.match(codexConfig, /model = "custom"/);
+    const claudeConfig = JSON.parse(await readFile(join(home, '.claude.json'), 'utf8'));
+    assert.deepEqual(claudeConfig, { projects: { p: 1 }, mcpServers: { keep: { command: 'keep' } } });
 
     assert.ok(
       log.includes(
@@ -140,11 +152,6 @@ process.exit(2);
     assert.ok(
       log.includes(
         'claude ["plugin","enable","agentmux@agentmux","--scope","user"]',
-      ),
-    );
-    assert.ok(
-      log.includes(
-        'claude ["mcp","remove","agentmux","--scope","user"]',
       ),
     );
 

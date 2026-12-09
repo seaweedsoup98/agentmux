@@ -1,9 +1,6 @@
-import spawn from 'cross-spawn';
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
 import { CliError, EXIT_OK, agentView, kindsView, registeredAgents, type CliOutput } from './agents-cli.js';
 import { KIND_LABELS } from './agent-catalog.js';
 import { ensureCurrentCatalogs } from './agent-upkeep.js';
@@ -13,11 +10,14 @@ import { parseCommandArgs } from './cli/parser.js';
 import { formatCommand } from './cli/shell-quote.js';
 import { UsageError, type CommandSpec, type OptionSpec } from './cli/types.js';
 import { hostAgentmuxTarget } from './host-targets.js';
-import { runCommand } from './command.js';
 import { redactDiagnostic } from './compatibility.js';
+import { createInstallContext, trayItem, type InstallContext } from './install/items.js';
+import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } from './install/launch.js';
+import { TRAY_EXE, trayInstallDir } from './install/tray.js';
+import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { JobRuntime } from './runtime.js';
-import { StateStore, agentmuxHome } from './state.js';
+import { StateStore } from './state.js';
 import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type AgentmuxState } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -157,7 +157,7 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
     const target = await hostAgentmuxTarget(host, homedir()).catch(() => undefined);
     if (target?.status === 'other_version' || target?.status === 'missing_entry') {
       notes.push(KIND_LABELS[host] + ' launches ' + (target.status === 'missing_entry' ? 'a missing AgentMux file' : 'AgentMux ' + target.version) +
-        ' (' + (target.entry ?? target.command) + '). Run agentmux setup from this version and restart it.');
+        ' (' + (target.entry ?? target.command) + '). Run ' + agentmuxCommand('setup') + ' from this version, then fully quit and reopen it.');
     }
   }
   const now = Date.now();
@@ -218,220 +218,86 @@ export async function runTraySnapshot(argv: string[], out: CliOutput): Promise<n
   return traySnapshotAction({ usage: parsed.options.usage === true }, { ...out, json: out.json || parsed.options.json === true });
 }
 
-async function packageVersion(): Promise<string | null> {
-  try {
-    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string; name?: string };
-    return pkg.version ?? null;
-  } catch { return null; }
-}
-async function packageName(): Promise<string> {
-  try { return (JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { name?: string }).name ?? '@jiho.ko/agentmux'; }
-  catch { return '@jiho.ko/agentmux'; }
-}
-
 // ---------------------------------------------------------------------------
-// agentmux tray install | uninstall | start  (Windows only)
-
-export const TRAY_EXE = 'agentmux-tray.exe';
-export const TRAY_CONFIG = 'agentmux-tray.json';
-export const RUN_VALUE = 'AgentMuxTray';
-const RUN_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
-
-export function packageRoot(): string { return fileURLToPath(new URL('../', import.meta.url)); }
-export function trayInstallDir(): string { return join(agentmuxHome(), 'tray'); }
-
-function startMenuShortcut(): string | undefined {
-  const appData = process.env.APPDATA;
-  return appData ? join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'AgentMux Tray.lnk') : undefined;
-}
-
-/** How the tray invokes AgentMux: the running Node plus this package's dist/index.js, or npx. */
-export async function trayInvocation(useNpx: boolean): Promise<{ command: string; args: string[] }> {
-  if (useNpx) return { command: 'cmd.exe', args: ['/d', '/c', 'npx', '--yes', (await packageName()) + '@' + ((await packageVersion()) ?? 'latest')] };
-  const dist = join(packageRoot(), 'dist', 'index.js');
-  if (existsSync(dist)) return { command: process.execPath, args: [dist] };
-  const entry = process.argv[1];
-  if (entry && /\.(?:c|m)?js$/i.test(entry) && existsSync(entry)) return { command: process.execPath, args: [resolve(entry)] };
-  if (entry && /\.ts$/i.test(entry) && existsSync(entry)) {
-    // Source checkout run through tsx (development): keep the loader explicit so any cwd works.
-    try { return { command: process.execPath, args: ['--import', import.meta.resolve('tsx'), resolve(entry)] }; } catch { /* fall through */ }
-  }
-  throw new CliError('not_built', 'dist/index.js was not found; run npm run build first or pass --npx');
-}
-
-async function powershell(script: string, env: Record<string, string>): Promise<{ ok: boolean; detail: string }> {
-  const result = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-    { env: { ...process.env, ...env }, timeoutMs: 30_000 });
-  return { ok: result.exitCode === 0 && !result.timedOut, detail: (result.stderr || result.error || '').trim().slice(0, 300) };
-}
-
-async function findDotnet(): Promise<string | undefined> {
-  const candidates = [process.env.DOTNET_ROOT ? join(process.env.DOTNET_ROOT, 'dotnet.exe') : undefined,
-    join(process.env.ProgramFiles ?? 'C:\\Program Files', 'dotnet', 'dotnet.exe')].filter((c): c is string => Boolean(c));
-  for (const c of candidates) if (existsSync(c)) return c;
-  const probe = await runCommand('dotnet', ['--version'], { timeoutMs: 15_000 });
-  return probe.exitCode === 0 ? 'dotnet' : undefined;
-}
-
-async function locateTrayExecutable(from: string | undefined, notes: string[]): Promise<string> {
-  if (from) {
-    const path = resolve(from);
-    if (!existsSync(path)) throw new CliError('tray_missing', 'Tray executable not found: ' + path);
-    return path;
-  }
-  const root = packageRoot();
-  const shipped = join(root, 'tray', 'win-x64', TRAY_EXE);
-  if (existsSync(shipped)) return shipped;
-  const project = join(root, 'tray', 'windows', 'AgentMuxTray.csproj');
-  if (!existsSync(project)) throw new CliError('tray_missing', 'This package ships no tray executable (' + shipped + ') and no tray sources to build.');
-  const dotnet = await findDotnet();
-  if (!dotnet) throw new CliError('tray_missing', 'No shipped tray executable and the .NET SDK was not found to build ' + project + '.');
-  const out = join(root, 'tray', 'win-x64');
-  notes.push('Built the tray from source with ' + dotnet);
-  const built = await runCommand(dotnet, ['build', project, '-c', 'Release', '-o', out, '-nologo', '-v', 'q'], { timeoutMs: 300_000, maxOutput: 512 * 1024 });
-  if (built.exitCode !== 0 || !existsSync(shipped)) {
-    throw new CliError('tray_build_failed', 'dotnet build failed: ' + (built.stdout + built.stderr).trim().split(/\r?\n/).slice(-8).join(' | '));
-  }
-  return shipped;
-}
-
-async function removeWithRetry(path: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try { await rm(path, { recursive: true, force: true }); return; } catch (error) {
-      if (attempt >= 10) throw error;
-      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
-    }
-  }
-}
-
-async function stopRunningTray(): Promise<void> {
-  await runCommand('taskkill.exe', ['/IM', TRAY_EXE, '/F'], { timeoutMs: 10_000 }).catch(() => undefined);
-}
+// agentmux tray install | uninstall | start  (Windows only). The work is the tray install item's
+// (src/install/tray.ts); these print its result.
 
 function trayDone(out: CliOutput, notes: string[], value: Record<string, unknown>, human: string): number {
   out.write(out.json ? JSON.stringify({ ok: true, ...value, notes }, null, 2) + '\n' : human + (notes.length ? '\n' + notes.join('\n') : '') + '\n');
   return EXIT_OK;
 }
 
-function requireWin32Tray(): string {
+function requireWin32Tray(): void {
   if (process.platform !== 'win32') throw new CliError('unsupported_platform', 'The AgentMux tray is available on Windows only.');
-  return trayInstallDir();
+}
+
+async function trayContext(npx: boolean): Promise<InstallContext> {
+  const launch = currentLaunch();
+  let runtime: RuntimeSpec;
+  try { runtime = await resolveRuntimeSpec(launch); } catch (error) {
+    const fallback = npx ? { command: 'npx', args: [], source: 'npx' as const } : sourceCheckoutRuntime();
+    if (!fallback) throw new CliError('not_built', (error instanceof Error ? error.message : String(error)) + ' (or pass --npx)');
+    runtime = fallback;
+  }
+  return createInstallContext({ homeDir: homedir(), runtime, launch });
+}
+
+/** An unbuilt source checkout run through tsx (development): the tray runs the same entry, with the
+ * loader explicit so any working directory works. Hosts are never registered this way. */
+function sourceCheckoutRuntime(): RuntimeSpec | undefined {
+  const entry = process.argv[1];
+  if (!entry || !existsSync(entry)) return undefined;
+  if (/\.(?:c|m)?js$/i.test(entry)) return { command: process.execPath, args: [resolve(entry)], source: 'local' };
+  if (!/\.ts$/i.test(entry)) return undefined;
+  try { return { command: process.execPath, args: ['--import', import.meta.resolve('tsx'), resolve(entry)], source: 'local' }; }
+  catch { return undefined; }
 }
 
 export async function trayStartAction(out: CliOutput): Promise<number> {
-  const dir = requireWin32Tray();
+  requireWin32Tray();
+  const dir = trayInstallDir();
   const exe = join(dir, TRAY_EXE);
-  if (!existsSync(exe)) throw new CliError('not_installed', 'The tray is not installed. Run agentmux tray install.');
-  const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: dir });
-  child.unref();
+  if (!existsSync(exe)) throw new CliError('not_installed', 'The tray is not installed. Run ' + agentmuxCommand('tray install') + '.');
+  systemWindowsShell.startTray(exe, dir);
   return trayDone(out, [], { action: 'started', executable: exe }, 'Started ' + exe);
 }
 
 export async function trayUninstallAction(out: CliOutput): Promise<number> {
-  const dir = requireWin32Tray();
-  const notes: string[] = [];
-  await stopRunningTray();
-  const autostart = await powershell('Remove-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -ErrorAction SilentlyContinue; exit 0', {});
-  if (!autostart.ok) notes.push('Could not remove autostart entry: ' + autostart.detail);
-  const lnk = startMenuShortcut();
-  if (lnk) await rm(lnk, { force: true }).catch(() => undefined);
-  await removeWithRetry(dir);
-  return trayDone(out, notes, { action: 'uninstalled', directory: dir }, 'Removed the AgentMux tray from ' + dir);
+  requireWin32Tray();
+  const dir = trayInstallDir();
+  const result = await trayItem.remove(await trayContext(true));
+  if (result.status === 'failed') throw new CliError('tray_uninstall_failed', result.detail);
+  const removed = result.status === 'changed';
+  return trayDone(out, [], { action: removed ? 'uninstalled' : 'not_installed', directory: dir, removed, detail: result.detail },
+    removed ? 'Removed the AgentMux tray: ' + result.detail.replace(/^removed /, '') : 'The AgentMux tray is not installed; nothing was removed.');
 }
 
 export async function trayInstallAction(
   args: { from?: string; npx: boolean; shortcut: boolean; autostart?: boolean; start: boolean },
   out: CliOutput,
 ): Promise<number> {
-  const dir = requireWin32Tray();
-  const exe = join(dir, TRAY_EXE);
-  const notes: string[] = [];
-  if (args.from !== undefined && !args.from) {
-    throw new UsageError('--from requires a path');
+  requireWin32Tray();
+  if (args.from !== undefined && !args.from) throw new UsageError('--from requires a path');
+  const ctx = await trayContext(args.npx);
+  let result;
+  try {
+    result = await trayItem.apply(ctx, {
+      ...(args.from ? { from: args.from } : {}), npx: args.npx, shortcut: args.shortcut, start: args.start,
+      ...(args.autostart !== undefined ? { autostart: args.autostart } : {}),
+    });
+  } catch (error) {
+    throw new CliError('tray_missing', error instanceof Error ? error.message : String(error));
   }
-  const source = await locateTrayExecutable(args.from, notes);
-  const invocation = await trayInvocation(args.npx);
-  await mkdir(dir, { recursive: true });
-  if (resolve(source).toLowerCase() !== resolve(exe).toLowerCase()) {
-    try { await copyFile(source, exe); } catch (error: any) {
-      if (!['EBUSY', 'EPERM'].includes(error?.code)) throw error;
-      // The running tray locks its executable; replace it after stopping it.
-      await stopRunningTray();
-      await new Promise((r) => setTimeout(r, 500));
-      await copyFile(source, exe);
-    }
-    const appConfig = source + '.config';
-    if (existsSync(appConfig)) await copyFile(appConfig, exe + '.config');
-  }
-  const env: Record<string, string> = {};
-  for (const key of ['AGENTMUX_HOME', 'AGENTMUX_STATE_PATH']) {
-    const value = process.env[key];
-    if (value) env[key] = isAbsolute(value) ? value : resolve(value);
-  }
-  const config = {
-    version: 1,
-    command: invocation.command,
-    args: invocation.args,
-    cwd: homedir(),
-    env,
-    packageRoot: packageRoot(),
-    packageVersion: await packageVersion(),
-    installedAt: new Date().toISOString(),
-  };
-  await writeFile(join(dir, TRAY_CONFIG), JSON.stringify(config, null, 2) + '\n', 'utf8');
-
-  let shortcut: string | null = null;
-  const lnk = startMenuShortcut();
-  if (args.shortcut && lnk) {
-    await mkdir(dirname(lnk), { recursive: true });
-    const r = await powershell('$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:AMX_LNK);$s.TargetPath=$env:AMX_EXE;$s.WorkingDirectory=$env:AMX_DIR;$s.Description=\'AgentMux tray\';$s.Save()',
-      { AMX_LNK: lnk, AMX_EXE: exe, AMX_DIR: dir });
-    if (r.ok) shortcut = lnk; else notes.push('Start-menu shortcut not created: ' + r.detail);
-  }
-  let autostart = false;
-  if (args.autostart === true) {
-    const r = await powershell('New-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -Value (\'"\' + $env:AMX_EXE + \'"\') -PropertyType String -Force | Out-Null',
-      { AMX_EXE: exe });
-    if (r.ok) autostart = true; else notes.push('Autostart not enabled: ' + r.detail);
-  } else if (args.autostart === false) {
-    const r = await powershell('Remove-ItemProperty -Path \'' + RUN_KEY + '\' -Name ' + RUN_VALUE + ' -ErrorAction SilentlyContinue; exit 0', {});
-    if (!r.ok) notes.push('Could not remove autostart entry: ' + r.detail);
-  }
-  let started = false;
-  if (args.start) {
-    spawn(exe, [], { detached: true, stdio: 'ignore', cwd: dir }).unref();
-    started = true;
-  }
-  const size = (await stat(exe)).size;
-  return trayDone(out, notes, { action: 'installed', executable: exe, size, config: join(dir, TRAY_CONFIG), invocation, shortcut, autostart, started },
-    'Installed the AgentMux tray: ' + exe + '\nAgentMux command: ' + formatCommand([invocation.command, ...invocation.args]) +
-    (shortcut ? '\nStart-menu shortcut: ' + shortcut : '') + (autostart ? '\nStarts with Windows.' : '') +
-    (started ? '' : '\nRun agentmux tray start to launch it.'));
-}
-
-export async function runTrayCommand(argv: string[], out: CliOutput): Promise<number> {
-  const sub = argv[0];
-  const rest = argv.slice(1);
-  if (sub === 'start') {
-    const parsed = parseCommandArgs({ path: ['tray', 'start'], summary: 'Start the tray', options: TRAY_JSON_OPTIONS }, rest);
-    return trayStartAction({ ...out, json: out.json || parsed.options.json === true });
-  }
-  if (sub === 'uninstall') {
-    const parsed = parseCommandArgs({ path: ['tray', 'uninstall'], summary: 'Uninstall the tray', options: TRAY_JSON_OPTIONS }, rest);
-    return trayUninstallAction({ ...out, json: out.json || parsed.options.json === true });
-  }
-  if (sub === 'install') {
-    const parsed = parseCommandArgs({ path: ['tray', 'install'], summary: 'Install the tray', options: TRAY_INSTALL_OPTIONS }, rest);
-    return trayInstallAction(
-      {
-        from: parsed.options.from as string | undefined,
-        npx: parsed.options.npx === true,
-        shortcut: parsed.options.shortcut !== false,
-        autostart: parsed.options.autostart as boolean | undefined,
-        start: parsed.options.start === true,
-      },
-      { ...out, json: out.json || parsed.options.json === true },
-    );
-  }
-  throw new UsageError('Unknown tray subcommand: ' + (sub ?? '(missing)') + '. Use install, uninstall, start, or snapshot.');
+  if (result.status === 'skipped') throw new CliError('tray_skipped', result.detail);
+  if (result.status === 'failed') throw new CliError('tray_install_failed', result.detail);
+  const invocation = result.invocation!;
+  const notes = result.notes ?? [];
+  return trayDone(out, notes, {
+    action: 'installed', changed: result.status === 'changed', executable: result.executable, size: result.size, config: result.config,
+    invocation, shortcut: result.shortcut ?? null, autostart: Boolean(result.autostart), started: Boolean(result.started),
+  },
+  (result.status === 'changed' ? 'Installed the AgentMux tray: ' : 'The AgentMux tray is up to date: ') + result.executable +
+    '\nAgentMux command: ' + formatCommand([invocation.command, ...invocation.args]) +
+    (result.shortcut ? '\nStart-menu shortcut: ' + result.shortcut : '') + (result.autostart ? '\nStarts with Windows.' : '') +
+    (result.started ? '' : '\nRun ' + agentmuxCommand('tray start') + ' to launch it.'));
 }

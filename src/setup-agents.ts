@@ -1,8 +1,6 @@
 /** The part of `agentmux setup` that leaves each agent usable: register it (model and a level that
- * model offers), offer the Claude quota feed, the Claude channel and the tray, then report readiness.
- * Changes to the user's own configuration (statusline, autostart) are made only when asked. */
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+ * model offers), offer the Claude quota feed and the tray, then report readiness. Changes to the
+ * user's own configuration (statusline, autostart) are made only when asked. */
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { levelsForModel, type CatalogChoice } from './acp/catalog.js';
@@ -10,9 +8,11 @@ import { KIND_LABELS, probeAgentCatalog } from './agent-catalog.js';
 import { catalogCurrent, refreshAgentCatalog } from './agent-upkeep.js';
 import { storeRegistration, currentRegistryPath } from './agents-cli.js';
 import { DEFAULT_TRANSPORT, loadRegistry } from './agents.js';
-import { claudeStatuslineState, installClaudeStatusline } from './claude-statusline.js';
+import { classifyFailure } from './compatibility.js';
+import { loginHint, type ProviderHealth } from './doctor.js';
+import { statuslineItem, trayItem, type InstallContext, type InstallItem, type ItemChange } from './install/items.js';
+import { agentmuxCommand, npxSkipReason } from './install/launch.js';
 import { checkReadiness, type AgentReadiness } from './readiness.js';
-import { TRAY_EXE, runTrayCommand, trayInstallDir } from './tray-cli.js';
 import type { ProviderName } from './types.js';
 
 export interface Prompter { interactive: boolean; ask(question: string, fallback: string): Promise<string>; close(): void }
@@ -47,31 +47,40 @@ async function pick(p: Prompter, title: string, list: CatalogChoice[], fallback:
   }
 }
 
+/** An agent that is not signed in is reported on its own; setup goes on with the others. */
+function loginNeeded(kind: ProviderName): ExtraAction {
+  return { item: KIND_LABELS[kind], status: 'skipped', detail: 'login needed: run ' + loginHint(kind) + ', then ' + agentmuxCommand('agents register ' + kind) };
+}
+
 /** Register every installed agent that is not registered yet; bring older registrations up to date. */
-export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: boolean): Promise<ExtraAction[]> {
+export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: boolean, providers: ProviderHealth[] = []): Promise<ExtraAction[]> {
   const path = currentRegistryPath();
   const actions: ExtraAction[] = [];
   for (const kind of kinds) {
     const label = KIND_LABELS[kind];
     const existing = (await loadRegistry(path).catch(() => undefined))?.agents[kind];
     if (existing) {
-      if (catalogCurrent(existing) || dryRun) { actions.push({ item: label, status: 'kept', detail: 'already registered' }); continue; }
+      const chosen = existing.defaults.model ? existing.defaults.model + (existing.defaults.thoughtLevel ? ' / ' + existing.defaults.thoughtLevel : '') : 'no default model';
+      if (catalogCurrent(existing) || dryRun) { actions.push({ item: label, status: 'kept', detail: 'already registered (' + chosen + ')' }); continue; }
       try {
         const done = await refreshAgentCatalog(path, kind);
-        actions.push({ item: label, status: 'done', detail: 'catalog updated' + (done?.repaired ? '; ' + done.repaired : '') });
+        actions.push({ item: label, status: 'done', detail: 'catalog updated (' + chosen + ')' + (done?.repaired ? '; ' + done.repaired : '') });
       } catch (error) {
         actions.push({ item: label, status: 'failed', detail: 'catalog refresh failed: ' + message(error) });
       }
       continue;
     }
+    if (providers.find((h) => h.provider === kind)?.auth === 'required') { actions.push(loginNeeded(kind)); continue; }
     if (p.interactive && no(await p.ask('Register ' + label + ' as a worker agent? [Y/n] ', 'y'))) {
-      actions.push({ item: label, status: 'skipped', detail: 'not registered, so it cannot be spawned; to use it later run agentmux agents register ' + kind + ' --model <name>' });
+      actions.push({ item: label, status: 'skipped', detail: 'not registered, so it cannot be spawned; to use it later run ' + agentmuxCommand('agents register ' + kind + ' --model <name>') });
       continue;
     }
     if (dryRun) { actions.push({ item: label, status: 'planned', detail: 'read its model list (no prompt), choose a default model and level, register' }); continue; }
     const transport = DEFAULT_TRANSPORT[kind];
     let probe;
     try { probe = await probeAgentCatalog(kind, { transport }); } catch (error) {
+      const code = classifyFailure({ provider: kind, exception: message(error), phase: 'preflight' }).code;
+      if (code === 'AUTH_REQUIRED' || code === 'AUTH_EXPIRED') { actions.push(loginNeeded(kind)); continue; }
       actions.push({ item: label, status: 'failed', detail: 'could not read its model list: ' + message(error) });
       continue;
     }
@@ -97,67 +106,58 @@ export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: bo
   return actions;
 }
 
-/** Whether Claude Code's AgentMux entry already has channel push on. */
-export function claudeChannelOn(homeDir: string): boolean {
-  try {
-    const value = JSON.parse(readFileSync(join(process.env.CLAUDE_CONFIG_DIR ?? homeDir, '.claude.json'), 'utf8').replace(/^﻿/, ''));
-    return value?.mcpServers?.agentmux?.env?.AGENTMUX_CLAUDE_CHANNEL === '1';
-  } catch { return false; }
+function extraOf(item: string, change: ItemChange): ExtraAction {
+  const status: ExtraAction['status'] = change.status === 'changed' ? 'done' : change.status === 'unchanged' ? 'kept' : change.status;
+  return { item, status, detail: change.detail };
 }
 
-/** Ask before host setup: the channel changes how Claude Code must be launched. */
-export async function askClaudeChannel(p: Prompter, homeDir: string): Promise<boolean | undefined> {
-  if (!p.interactive || claudeChannelOn(homeDir)) return undefined;
-  output.write('\nClaude Code gets worker results by running `agentmux wait` in the background (no setup needed).\n' +
-    'Channel push delivers them as channel events instead, but Claude Code must then always be started with\n' +
-    '  claude --dangerously-load-development-channels server:agentmux\n');
-  return yes(await p.ask('Use channel push for Claude Code? [y/N] ', 'n'));
-}
-
-export async function setupClaudeStatusline(p: Prompter, runtime: { command: string; args: string[] }, homeDir: string,
-  want: boolean | undefined, dryRun: boolean, claude: AgentReadiness | undefined): Promise<ExtraAction | undefined> {
-  if (!claude?.installed || claude.usage.state === 'unsupported') return undefined;
+/** The Claude quota feed: AgentMux's own statusline is kept current; none is set without consent;
+ * a statusline the user set is left alone. Only from a global install. */
+export async function setupClaudeStatusline(p: Prompter, ctx: InstallContext, want: boolean | undefined,
+  claude: AgentReadiness | undefined, record: (item: InstallItem) => Promise<ItemChange>): Promise<ExtraAction | undefined> {
+  if (!claude?.installed || claude.usage.state === 'unsupported' || want === false) return undefined;
+  const check = await statuslineItem.check(ctx);
+  if (check.state === 'installed') return undefined;
+  if (ctx.launch.kind === 'npx') return { item: 'Claude quota', status: 'skipped', detail: npxSkipReason('The Claude statusline', ctx.launch) };
+  if (check.state === 'outdated') return extraOf('Claude quota', await record(statuslineItem));
+  if (/your own statusline/.test(check.detail)) {
+    return { item: 'Claude quota', status: 'skipped', detail: 'your Claude Code statusline runs its own command; to track Claude quota, also pipe its stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet', ctx.launch) + '` from that script' };
+  }
   // Quota seen in a past worker run counts as tracked; an explicit --claude-statusline still sets the feed.
   if (claude.usage.state === 'tracked' && want !== true) return undefined;
-  const state = await claudeStatuslineState(homeDir).catch(() => undefined);
-  if (state?.command) {
-    return { item: 'Claude quota', status: 'skipped', detail: 'your Claude Code statusline runs its own command; to track Claude quota, also pipe its stdin JSON to `agentmux usage capture-claude --quiet` from that script' };
-  }
-  let consent = want;
+  let consent: boolean | undefined = want;
   if (consent === undefined && p.interactive) {
     output.write('\nClaude has no quota API. Claude Code passes plan usage (Pro/Max) to its statusline command, so AgentMux can\n' +
       'track it if the statusline runs AgentMux. This sets "statusLine" in your Claude Code settings.json (a backup is kept);\n' +
-      'the status line then shows model, context and plan usage. Undo with `agentmux usage claude-statusline remove`.\n');
+      'the status line then shows model, context and plan usage. Undo with `' + agentmuxCommand('usage claude-statusline remove', ctx.launch) + '`.\n');
     consent = yes(await p.ask('Set the Claude Code statusline? [y/N] ', 'n'));
   }
-  if (!consent) return { item: 'Claude quota', status: 'skipped', detail: 'not tracked until a Claude worker runs; set it up later with `agentmux usage claude-statusline install`' };
-  try {
-    const r = await installClaudeStatusline(runtime, homeDir, dryRun);
-    return { item: 'Claude quota', status: dryRun ? 'planned' : 'done', detail: 'statusline set in ' + r.file + ': ' + r.command };
-  } catch (error) {
-    return { item: 'Claude quota', status: 'failed', detail: message(error) };
-  }
+  if (!consent) return { item: 'Claude quota', status: 'skipped', detail: 'not tracked until a Claude worker runs; set it up later with `' + agentmuxCommand('usage claude-statusline install', ctx.launch) + '`' };
+  return extraOf('Claude quota', await record(statuslineItem));
 }
 
-export async function setupTray(p: Prompter, want: boolean | undefined, autostart: boolean | undefined, dryRun: boolean): Promise<ExtraAction | undefined> {
-  if (process.platform !== 'win32') return undefined;
-  const installed = existsSync(join(trayInstallDir(), TRAY_EXE));
-  let install = want ?? (autostart ? true : installed ? false : undefined);
-  if (install === undefined) {
-    install = p.interactive ? !no(await p.ask('\nInstall the AgentMux tray (status, warnings and quota in the notification area)? [Y/n]', 'y')) : false;
+/** The Windows tray: an installed one is kept current; a new one is asked for (default yes, and
+ * --yes installs it), with autostart asked the same way. Only from a global install. */
+export async function setupTray(p: Prompter, ctx: InstallContext, choice: { want?: boolean; autostart?: boolean; yes: boolean },
+  onChange: (change: ItemChange) => void): Promise<ExtraAction | undefined> {
+  const asked = choice.want !== undefined || choice.autostart !== undefined;
+  if (ctx.platform !== 'win32') return asked ? { item: 'Tray', status: 'skipped', detail: 'Windows only: the tray options do nothing on ' + ctx.platform } : undefined;
+  if (choice.want === false) return undefined;
+  if (ctx.launch.kind === 'npx') return { item: 'Tray', status: 'skipped', detail: npxSkipReason('The tray', ctx.launch) };
+  const check = await trayItem.check(ctx);
+  const present = check.state !== 'missing';
+  if (present && check.state === 'installed' && choice.autostart === undefined) return { item: 'Tray', status: 'kept', detail: check.detail };
+  let install = present || choice.want === true || choice.autostart === true;
+  if (!install) {
+    install = p.interactive ? !no(await p.ask('\nInstall the AgentMux tray (status, warnings and quota in the notification area)? [Y/n] ', 'y')) : choice.yes;
   }
-  if (!install) return installed ? { item: 'Tray', status: 'kept', detail: 'already installed' } : { item: 'Tray', status: 'skipped', detail: 'install later with `agentmux tray install`' };
-  let start = autostart;
-  if (start === undefined && p.interactive) start = yes(await p.ask('Start the tray with Windows (adds a per-user Run entry)? [y/N] ', 'n'));
-  const args = ['install', ...(start ? ['--autostart'] : []), '--start'];
-  if (dryRun) return { item: 'Tray', status: 'planned', detail: 'agentmux tray ' + args.join(' ') };
-  let text = '';
-  try {
-    const code = await runTrayCommand(args, { json: false, write: (t) => { text += t; } });
-    return { item: 'Tray', status: code === 0 ? 'done' : 'failed', detail: text.trim().split('\n')[0] || 'tray install exited ' + code };
-  } catch (error) {
-    return { item: 'Tray', status: 'failed', detail: message(error) };
-  }
+  if (!install) return { item: 'Tray', status: 'skipped', detail: 'install later with `' + agentmuxCommand('tray install', ctx.launch) + '`' };
+  let autostart = choice.autostart;
+  if (autostart === undefined && !present) autostart = p.interactive ? !no(await p.ask('Start the tray with Windows (adds a per-user Run entry)? [Y/n] ', 'y')) : true;
+  const change = await trayItem.apply(ctx, { ...(autostart !== undefined ? { autostart } : {}), start: true })
+    .catch((error): ItemChange => ({ status: 'failed', detail: message(error) }));
+  onChange(change);
+  return extraOf('Tray', change);
 }
 
 export async function setupReadiness(probeUsage = true, homeDir?: string): Promise<AgentReadiness[]> {

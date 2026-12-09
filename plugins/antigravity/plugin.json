@@ -1,5 +1,6 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agentmux",
+  "version": "0.6.1",
   "description": "Cross-provider coding-agent orchestration for Antigravity."
 }

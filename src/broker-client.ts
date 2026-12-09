@@ -29,6 +29,7 @@ import type {
   ProviderName,
 } from './types.js';
 import type { ProviderHealthOptions } from './provider-health.js';
+import { agentmuxCommand } from './install/launch.js';
 
 const CONNECT_TIMEOUT_MS = 2_000;
 const START_TIMEOUT_MS = 8_000;
@@ -266,7 +267,7 @@ async function retireOlder(statePath: string, endpoint: string, token: string, r
   if (compareVersions(response.version, agentmuxVersion()) >= 0) {
     throw new BrokerUnavailableError('The running broker is ' + who(response) + ', newer than this AgentMux ' + agentmuxVersion() +
       ', and speaks broker protocol ' + (response.protocol ?? 'unknown') + ' (this host: ' + BROKER_PROTOCOL + '). It was left running and nothing was started. ' +
-      'Run "agentmux setup" from the newer version, then restart this host. Broker log: ' + brokerLogPath());
+      'Run "' + agentmuxCommand('setup') + '" from the newer version, then fully quit and reopen this host. Broker log: ' + brokerLogPath());
   }
   const reply = await requestBroker(endpoint, token, { type: 'stop-idle' }).catch(() => undefined);
   if (reply?.stopped || !(await hello(endpoint, token).catch(() => undefined))?.owner) {
@@ -279,7 +280,7 @@ async function retireOlder(statePath: string, endpoint: string, token: string, r
     'An older AgentMux broker (' + who(response) + ') is ' + (work.length ? 'finishing ' + count(work.length, 'job') : 'busy') +
     ', so this AgentMux ' + agentmuxVersion() + ' host started nothing and left it running.' +
     (work.length ? '\n' + work.join('\n') + '\n' : ' ') +
-    'Retry after that work ends' + (work.length ? ', or stop it with agentmux cancel <job id>' : '') +
+    'Retry after that work ends' + (work.length ? ', or stop it with ' + agentmuxCommand('cancel <job id>') : '') +
     '. Broker log: ' + brokerLogPath());
 }
 
@@ -352,7 +353,7 @@ function who(response: BrokerResponse): string {
 
 function mismatchMessage(response: BrokerResponse): string {
   return 'The running broker is ' + describeBroker(response) + ', but this is AgentMux ' + agentmuxVersion() +
-    '. Hosts still registered to the old version start the old broker again: run "agentmux setup" from AgentMux ' +
+    '. Hosts still registered to the old version start the old broker again: run "' + agentmuxCommand('setup') + '" from AgentMux ' +
     agentmuxVersion() + ', restart Claude Code, Codex and Antigravity, then retry.';
 }
 
@@ -505,6 +506,41 @@ export async function brokerOwnerAt(statePath: string): Promise<ExecutionOwner |
   }
 }
 
+export type BrokerInfo =
+  | { running: false }
+  | { running: true; version?: string; protocol?: number; entry?: string; owner?: ExecutionOwner; activeJobs?: number; openWorkers?: number }
+  | { running: 'unknown'; error: string };
+
+/** The running broker, for `status` and setup: version, pid, who started it and its work. Starts
+ * nothing and creates no token; an older protocol is described from its greeting alone. */
+export async function brokerInfo(statePath: string): Promise<BrokerInfo> {
+  let token: string;
+  try { token = (await readFile(brokerTokenPath(statePath), 'utf8')).trim(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { running: false };
+    return { running: 'unknown', error: error instanceof Error ? error.message : String(error) };
+  }
+  let endpoint: string;
+  let greeting: BrokerResponse;
+  try {
+    endpoint = brokerEndpoint(await canonicalBrokerStatePath(statePath));
+    greeting = await hello(endpoint, token);
+  } catch (error) {
+    if (notRunning(error)) return { running: false };
+    return { running: 'unknown', error: error instanceof Error ? error.message : String(error) };
+  }
+  const status = greeting.protocol === BROKER_PROTOCOL ? await requestBroker(endpoint, token, { type: 'status' }).catch(() => undefined) : undefined;
+  return {
+    running: true,
+    ...(greeting.version ? { version: greeting.version } : {}),
+    ...(greeting.protocol !== undefined ? { protocol: greeting.protocol } : {}),
+    ...(greeting.entry ? { entry: greeting.entry } : {}),
+    ...(greeting.owner ? { owner: greeting.owner } : {}),
+    ...(status?.activeJobs !== undefined ? { activeJobs: status.activeJobs } : {}),
+    ...(status?.openWorkers !== undefined ? { openWorkers: status.openWorkers } : {}),
+  };
+}
+
 export type BrokerStop =
   | { stopped: false }
   | { stopped: true; pid?: number; version?: string; closedWorkers?: number; exited: boolean };
@@ -526,7 +562,7 @@ export async function stopBroker(statePath: string): Promise<BrokerStop> {
   if(!r.stopped){
     const work=await pendingWork(canonicalPath,greeting.owner?.instanceId);
     throw new Error('The broker ('+who(greeting)+') was not stopped: it has pending work'+
-      (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with agentmux cancel <job id>; then run agentmux broker stop again.'
+      (work.length?' ('+count(work.length,'job')+'):\n'+work.join('\n')+'\nLet it finish, or stop it with '+agentmuxCommand('cancel <job id>')+'; then run '+agentmuxCommand('broker stop')+' again.'
         :', such as a provider check. Retry in a minute.'));
   }
   writeLog(brokerLogPath(),'agentmux broker stop (pid '+process.pid+') stopped the idle broker '+who(greeting));

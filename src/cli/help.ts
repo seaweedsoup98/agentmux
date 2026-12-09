@@ -231,6 +231,7 @@ export function formatQuickStart(name = 'agentmux'): string {
       '',
       'Quick start:',
       '  ' + name + ' setup     Configure hosts, skills, and registered agents',
+      '  ' + name + ' status    Show what is installed and which hosts to restart',
       '  ' + name + ' doctor    Check native CLIs, hosts, and broker state',
       '  ' + name + ' help      Show all commands and options',
       '',

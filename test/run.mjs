@@ -22,6 +22,12 @@ const env = Object.fromEntries(
 env.AGENTMUX_HOME = await mkdtemp(join(tmpdir(), 'agentmux-test-home-'));
 // Host config locations come from each test's home directory, never from the user's environment.
 for (const name of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) delete env[name];
+// A test that forgets its own home must never reach the user's ~/.codex, ~/.claude, ~/.gemini,
+// Start menu or app data either.
+const home = await mkdtemp(join(tmpdir(), 'agentmux-test-user-'));
+const userFolders = { HOME: home, USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local') };
+for (const name of Object.keys(env)) if (Object.hasOwn(userFolders, name.toUpperCase())) delete env[name];
+Object.assign(env, userFolders);
 // A test must never run a real provider CLI. One that finds codex, claude or agy on the user's PATH
 // runs it for real, as a test without a catalog version once did with `codex app-server`. Folders
 // holding one are left out; Node's own folder stays, because fixture shebangs need `node`.

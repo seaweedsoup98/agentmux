@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { PLUGIN_MANIFESTS, TRAY_CSPROJ, TRAY_MANIFEST, trayManifestVersion } from './versions.mjs';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const errors = [];
@@ -42,11 +43,7 @@ if (!changelog.includes('## ' + pkg.version)) {
   );
 }
 
-for (const path of [
-  'plugins/codex/plugin.json',
-  'plugins/codex/.codex-plugin/plugin.json',
-  'plugins/claude/.claude-plugin/plugin.json',
-]) {
+for (const path of PLUGIN_MANIFESTS) {
   const manifest = JSON.parse(await readFile(path, 'utf8'));
   if (manifest.version !== pkg.version) {
     errors.push(
@@ -58,6 +55,15 @@ for (const path of [
         '.',
     );
   }
+}
+
+const csprojVersion = /<Version>([^<]*)<\/Version>/.exec(await readFile(TRAY_CSPROJ, 'utf8'))?.[1];
+if (csprojVersion !== pkg.version) {
+  errors.push(TRAY_CSPROJ + ' <Version> must match package.json (' + pkg.version + '), got ' + JSON.stringify(csprojVersion) + '.');
+}
+const manifestVersion = /<assemblyIdentity\b[^>]*?\bversion="([^"]*)"/.exec(await readFile(TRAY_MANIFEST, 'utf8'))?.[1];
+if (manifestVersion !== trayManifestVersion(pkg.version)) {
+  errors.push(TRAY_MANIFEST + ' assemblyIdentity version must be ' + trayManifestVersion(pkg.version) + ', got ' + JSON.stringify(manifestVersion) + '.');
 }
 
 const claudeMarketplace = JSON.parse(
@@ -79,17 +85,17 @@ for (const required of ['dist', 'plugins', '.agents', '.claude-plugin', 'README.
 
 const expectedSpec = pkg.name + '@' + pkg.version;
 
-const setupText = await readFile('src/setup.ts', 'utf8');
+const setupText = await readFile('src/install/launch.ts', 'utf8');
 if (
   !setupText.includes("packageJson.name") ||
   !setupText.includes("+ '@' + packageJson.version")
 ) {
   errors.push(
-    'src/setup.ts must derive the npx package spec from package.json.name.',
+    'src/install/launch.ts must derive the npx package spec from package.json.name.',
   );
 }
 if (setupText.includes("'agentmux@latest'") || setupText.includes('"agentmux@latest"')) {
-  errors.push('src/setup.ts still contains a stale unscoped agentmux@latest reference.');
+  errors.push('src/install/launch.ts still contains a stale unscoped agentmux@latest reference.');
 }
 
 for (const path of [

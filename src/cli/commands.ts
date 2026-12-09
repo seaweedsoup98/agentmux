@@ -38,6 +38,7 @@ import {
   runUsageStatuslineStatusHandler,
 } from './handlers.js';
 import { formatCommandHelp, formatRootHelp } from './help.js';
+import { runStatusHandler } from './status.js';
 import { matchCommandPath } from './parser.js';
 import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
 
@@ -183,7 +184,8 @@ export const CLI_TABLE: CommandTable = {
       path: ['setup'],
       summary: 'Configure hosts, skills, and registered agents',
       description:
-        'Registers MCP and skills for installed hosts, registers worker agents, and optionally sets up the Claude quota feed, channel push, and Windows tray.',
+        'Registers MCP and skills for installed hosts, registers worker agents, and optionally sets up the Claude quota feed and the Windows tray. ' +
+        'A second run changes only what is out of date; `status` lists what is installed.',
       options: [
         HOSTS_OPTION,
         DRY_RUN_OPTION,
@@ -203,7 +205,8 @@ export const CLI_TABLE: CommandTable = {
           name: 'claude-channel',
           type: 'boolean',
           negatable: true,
-          description: 'Enable or disable Claude Code channel push',
+          hidden: true,
+          description: 'Ignored: Claude Code channel push was removed',
         },
         {
           name: 'claude-statusline',
@@ -215,14 +218,14 @@ export const CLI_TABLE: CommandTable = {
           name: 'tray',
           type: 'boolean',
           negatable: true,
-          description: 'Install or skip the Windows tray app',
+          description: 'Install or skip the Windows tray app (Windows only; --yes installs it)',
         },
         {
           name: 'autostart',
           type: 'boolean',
           negatable: true,
           aliases: ['tray-autostart'],
-          description: 'Start the Windows tray on sign-in',
+          description: 'Start the Windows tray on sign-in (Windows only)',
         },
       ],
       examples: [
@@ -244,6 +247,15 @@ export const CLI_TABLE: CommandTable = {
           },
           ctx.io,
         ),
+    },
+    {
+      path: ['status'],
+      summary: 'Show this AgentMux, its broker, hosts to restart, and installed items',
+      description:
+        'Reads host config files and asks a running broker; it starts nothing and runs no host mcp command. ' +
+        'Exits 1 when an installed item is outdated or broken.',
+      options: [JSON_OPTION],
+      run: (ctx) => runStatusHandler({ json: ctx.options.json === true }, ctx.io),
     },
     {
       path: ['doctor'],
