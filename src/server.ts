@@ -24,7 +24,7 @@ const INSTRUCTIONS =
   '"queue": the result arrives as a new message in this conversation when the job ends; keep working or end your turn. ' +
   '"push": the result arrives as a channel event; tell the user what was dispatched and end your turn (if none arrives, call inbox). ' +
   '"wait": call wait with the job ids until they finish. ' +
-  'Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
+  'Pass cwd, the absolute project folder. Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
   'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
   'Report the worker\'s actual outcome, not only the job status. Workers message their parent with message_send to "parent".';
 
