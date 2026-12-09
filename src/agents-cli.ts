@@ -11,6 +11,7 @@ import { CLAUDE_MODEL_ID } from './model-policy.js';
 import { StateStore } from './state.js';
 import { loadSettings, settingsPath, updateSettings } from './worker-mcp.js';
 import { PROVIDERS, type ProviderName } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 /** `agentmux agents ...`: the registry API used by the tray. `--json` output is a stable contract:
  * success  -> { ok: true, ... }                                            exit 0
@@ -193,7 +194,7 @@ export async function storeRegistration(path: string, kind: ProviderName, transp
 
 function requireAgent(registry: AgentRegistry, kind: ProviderName): RegisteredAgent {
   const agent = registry.agents[kind];
-  if (!agent) throw new CliError('not_registered', KIND_LABELS[kind] + ' is not registered. Use agentmux agents register ' + kind + ' --model <name>.');
+  if (!agent) throw new CliError('not_registered', KIND_LABELS[kind] + ' is not registered. Use ' + agentmuxCommand('agents register ' + kind + ' --model <name>') + '.');
   return agent;
 }
 
@@ -237,7 +238,7 @@ export async function agentsList(out: CliOutput): Promise<number> {
     agents: agents.map(agentView), roleDefaults: registry?.roleDefaults ?? {}, kinds: kindsView(registry),
     workerMcp: { claude: settings.workerMcp?.claude ?? 'agentmux', codex: settings.workerMcp?.codex ?? 'agentmux' },
     workerSpawn: settings.workerSpawn === true,
-  }, agents.length ? agents.map(describeListEntry).join('\n') : 'No agents registered. Use agentmux agents register <kind> --model <name>.');
+  }, agents.length ? agents.map(describeListEntry).join('\n') : 'No agents registered. Use ' + agentmuxCommand('agents register <kind> --model <name>') + '.');
 }
 
 export async function agentsProbe(args: { kind: string; transport?: string }, out: CliOutput): Promise<number> {
@@ -300,7 +301,7 @@ export async function agentsSetDefault(
   const thoughtInput = args.effort;
   const clearThought = args.clearEffort;
   if (modelInput === undefined && thoughtInput === undefined && !clearThought) {
-    throw new UsageError('Use agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]');
+    throw new UsageError('Use ' + agentmuxCommand('agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]'));
   }
   const registry = await loadRegistry(path);
   const current = requireAgent(registry ?? { version: 1, agents: {} }, kind);
@@ -405,7 +406,7 @@ export async function agentsRefresh(args: { kind: string }, out: CliOutput): Pro
     thoughtLevel: !agent.defaults.thoughtLevel || levelsForModel(result.catalog, agent.defaults.model).some((l) => l.value === agent.defaults.thoughtLevel),
   };
   return emit(out, { ok: true, action: 'refreshed', agent: agentView(agent), source: result.source, defaultsValid, ...(repaired ? { repaired } : {}) },
-    'Refreshed ' + describe(agent) + (repaired ? '\n' + repaired : '') + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default ' + (defaultsValid.model ? 'thought level is not offered by ' + agent.defaults.model : 'model is no longer in the catalog') + '; run agentmux agents set-default.'));
+    'Refreshed ' + describe(agent) + (repaired ? '\n' + repaired : '') + (defaultsValid.model && defaultsValid.thoughtLevel ? '' : '\nWarning: the registered default ' + (defaultsValid.model ? 'thought level is not offered by ' + agent.defaults.model : 'model is no longer in the catalog') + '; run ' + agentmuxCommand('agents set-default') + '.'));
 }
 
 export async function agentsWorkerMcp(args: { kind: string; mode: string }, out: CliOutput): Promise<number> {
@@ -413,7 +414,7 @@ export async function agentsWorkerMcp(args: { kind: string; mode: string }, out:
   const kind = parseKind(args.kind);
   const mode = args.mode.trim().toLowerCase();
   if ((kind !== 'claude' && kind !== 'codex') || (mode !== 'agentmux' && mode !== 'user')) {
-    throw new UsageError('Use agentmux agents worker-mcp claude|codex agentmux|user');
+    throw new UsageError('Use ' + agentmuxCommand('agents worker-mcp claude|codex agentmux|user'));
   }
   // A preference, not a registration: it must not create agents.json, which would switch
   // every provider to registered-only model resolution.
@@ -432,7 +433,7 @@ export async function agentsWorkerSpawn(args: { mode: string }, out: CliOutput):
   const path = currentRegistryPath();
   const mode = args.mode.trim().toLowerCase();
   if (mode !== 'on' && mode !== 'off') {
-    throw new UsageError('Use agentmux agents worker-spawn on|off');
+    throw new UsageError('Use ' + agentmuxCommand('agents worker-spawn on|off'));
   }
   const enabled = mode === 'on';
   // A preference, not a registration: it must not create agents.json, which would switch
@@ -454,7 +455,7 @@ export async function agentsRoleDefault(
 ): Promise<number> {
   const path = currentRegistryPath();
   if (!args.role || !ROLE.test(args.role)) {
-    throw new UsageError('Use agentmux agents role-default <role> --effort <level> | --clear');
+    throw new UsageError('Use ' + agentmuxCommand('agents role-default <role> --effort <level> | --clear'));
   }
   if (args.clear && args.effort !== undefined) {
     throw new UsageError('Cannot combine --clear with --effort');
@@ -473,14 +474,14 @@ export async function agentsRoleDefault(
   if (!existing || registeredAgents(existing).length === 0) {
     throw new CliError(
       'not_registered',
-      'No agents are registered. Register an agent first with agentmux agents register <kind> --model <name>.',
+      'No agents are registered. Register an agent first with ' + agentmuxCommand('agents register <kind> --model <name>') + '.',
     );
   }
   const roleDefaults = await updateRegistry(path, (registry) => {
     if (registeredAgents(registry).length === 0) {
       throw new CliError(
         'not_registered',
-        'No agents are registered. Register an agent first with agentmux agents register <kind> --model <name>.',
+        'No agents are registered. Register an agent first with ' + agentmuxCommand('agents register <kind> --model <name>') + '.',
       );
     }
     const map = registry.roleDefaults ??= {};

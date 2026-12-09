@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp,mkdir,readFile,writeFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join,delimiter,dirname } from 'node:path';
-import { addCodexForwarding,replaceCodexLaunch,FORWARDED_ENV } from '../src/setup-codex.js';
-import { configureHost,runSetup } from '../src/setup.js';
+import { addCodexForwarding,replaceCodexLaunch } from '../src/install/codex-config.js';
+import { CODEX_FORWARDED_ENV as FORWARDED_ENV } from '../src/install/env.js';
+import { createInstallContext,mcpItems } from '../src/install/items.js';
+import { runSetup } from '../src/setup.js';
 import { installNativePlugins } from '../src/plugin-install.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -94,33 +96,38 @@ test('Codex direct upgrade preserves per-tool approvals and unrelated entries',(
   assert.equal(replaceCodexLaunch('[mcp_servers.agentmux]\nurl="https://example.invalid"\n','node',['x']),undefined);
 });
 
-test('repeated Claude setup recognizes a single unquoted path with spaces only in user scope', async () => {
+
+test('a Claude user entry with spaces in its path is read from .claude.json; a project-scope entry is not the user entry', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentmux-claude-existing-'));
   const bin = join(root, 'bin');
+  const log = join(root, 'claude.log');
   const runtime = { command: process.execPath, args: [join(root, 'project with spaces', 'index.js')], source: 'local' as const };
   await mkdir(bin);
   await writeFakeCommand(bin, 'claude', [
     '#!/usr/bin/env node',
-    "const args=process.argv.slice(2);",
-    "if (args[1]==='add') { console.error('MCP server agentmux already exists'); process.exit(1); }",
-    "if (args[1]!=='get') process.exit(2);",
-    "console.log('Scope: '+process.env.AGENTMUX_TEST_CLAUDE_SCOPE+' config');",
-    "console.log('Command: '+"+JSON.stringify(runtime.command)+");",
-    "console.log('Args: '+"+JSON.stringify(runtime.args[0])+");",
+    "require('node:fs').appendFileSync(" + JSON.stringify(log) + ", JSON.stringify(process.argv.slice(2)) + String.fromCharCode(10));",
+    'process.exit(0);',
   ].join('\n'));
   const native = join(bin, process.platform === 'win32' ? 'claude.cmd' : 'claude');
   const oldConfig = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = join(root, '.claude');
+  await mkdir(process.env.CLAUDE_CONFIG_DIR);
+  const config = join(process.env.CLAUDE_CONFIG_DIR, '.claude.json');
   try {
-    process.env.AGENTMUX_TEST_CLAUDE_SCOPE = 'User';
-    const result = await configureHost('claude',runtime,false,root,native);
-    assert.equal(result.status,'configured');
-    process.env.AGENTMUX_TEST_CLAUDE_SCOPE = 'Project';
-    await assert.rejects(configureHost('claude',runtime,false,root,native),/found an existing AgentMux entry/);
+    const ctx = createInstallContext({ homeDir: root, runtime, executables: { claude: native } });
+    await writeFile(config, JSON.stringify({ mcpServers: { agentmux: { type: 'stdio', command: runtime.command, args: runtime.args } } }));
+    assert.equal((await mcpItems.claude.check(ctx)).state, 'installed');
+    assert.equal((await mcpItems.claude.apply(ctx)).status, 'unchanged');
+    // Only a project has it: the user scope is still empty, so setup adds the user entry.
+    await writeFile(config, JSON.stringify({ projects: { [root]: { mcpServers: { agentmux: { command: runtime.command, args: runtime.args } } } } }));
+    assert.equal((await mcpItems.claude.check(ctx)).state, 'missing');
+    const added = await mcpItems.claude.apply(ctx);
+    assert.equal(added.status, 'changed', added.detail);
+    const calls = (await readFile(log, 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as string[]);
+    assert.deepEqual(calls, [['mcp', 'add', '--scope', 'user', 'agentmux', '--', ...[runtime.command, ...runtime.args]]]);
   } finally {
-    delete process.env.AGENTMUX_TEST_CLAUDE_SCOPE;
     if (oldConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = oldConfig;
-    await rm(root,{recursive:true,force:true});
+    await rm(root, { recursive: true, force: true });
   }
 });

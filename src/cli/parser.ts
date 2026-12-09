@@ -1,4 +1,5 @@
 import { parseArgs } from 'node:util';
+import { agentmuxCommand } from '../install/launch.js';
 import { EXIT_OK } from './exit-codes.js';
 import {
   childCommands,
@@ -322,7 +323,8 @@ export async function runEntry(argv: readonly string[], deps: EntryDependencies)
   });
   if (argv.length === 0) {
     if (io.isStdinTTY()) {
-      io.stdout(formatQuickStart(deps.table.name));
+      // From npx there is no `agentmux` on PATH: the quick start shows the npx form.
+      io.stdout(formatQuickStart(deps.table.name === 'agentmux' ? agentmuxCommand('') : deps.table.name));
       return EXIT_OK;
     }
     await deps.runMcp();

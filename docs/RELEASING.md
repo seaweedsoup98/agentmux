@@ -73,8 +73,8 @@ npm version patch --no-git-tag-version
 ```
 
 (or use `minor` / `major`). The npm `version` lifecycle automatically syncs
-the Codex/Claude plugin manifests and Claude marketplace entry to the same version;
-set the tray project version (`tray/windows/AgentMuxTray.csproj`) by hand.
+the Codex, Claude Code and Antigravity plugin manifests, the Claude marketplace entry,
+and the tray project and manifest to the same version.
 Then rename `## Unreleased` in `CHANGELOG.md` to `## <x.y.z>` and add a new empty
 `## Unreleased`, run `npm run check` and `npm run release:check`, and squash-merge the
 PR into `main` with passing CI.

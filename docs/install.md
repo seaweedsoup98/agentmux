@@ -40,7 +40,7 @@ Setup registers AgentMux through each host's native configuration path:
 
 The direct MCP path also installs the personal orchestration skills and the AGY read-only agent.
 
-Setup then registers each installed agent as a worker. It reads the model list without a prompt; interactively you pick a default model and one of that model's thought levels, otherwise the agent's current model is used. An agent that is already registered is kept, and a catalog written by an older AgentMux is probed again. Setup offers the Claude quota feed (`agentmux usage claude-statusline install`), Claude channel push and the Windows tray, and ends with a readiness summary per agent: registered, default model and level valid together, signed in, and whether quota is tracked or the one step that would track it. `agentmux agents check` prints the same summary later.
+Setup then registers each installed agent as a worker. It reads the model list without a prompt; interactively you pick a default model and one of that model's thought levels, otherwise the agent's current model is used. An agent that is already registered is kept, and a catalog written by an older AgentMux is probed again. Setup offers the Claude quota feed (`agentmux usage claude-statusline install`) and the Windows tray, and ends with a readiness summary per agent: registered, default model and level valid together, signed in, and whether quota is tracked or the one step that would track it. `agentmux agents check` prints the same summary later.
 
 Changes to your own configuration, the Claude Code statusline and starting the tray with Windows, are made only when you answer yes or pass the flag:
 
@@ -48,15 +48,19 @@ Changes to your own configuration, the Claude Code statusline and starting the t
 | --- | --- |
 | `--no-agents` | Skip agent registration |
 | `--claude-statusline` / `--no-claude-statusline` | Set the AgentMux statusline in Claude Code (only if none is set), or do not ask |
-| `--claude-channel` / `--no-claude-channel` | Register Claude Code with channel push, or without |
-| `--tray` / `--no-tray` | Install the Windows tray, or do not ask |
-| `--tray-autostart` | Also start the tray with Windows |
+| `--claude-channel` / `--no-claude-channel` | Ignored, with a warning: channel push was removed. Accepted until the next minor version |
+| `--tray` / `--no-tray` | Install the Windows tray, or do not ask (`--yes` installs it; Windows only) |
+| `--tray-autostart` | Also start the tray with Windows (Windows only) |
 
-A provider can be configured without login; inference still requires valid authentication and usage. **Setup does not install provider CLIs, log in, change billing, grant tool approvals or store credentials.**
+A provider can be configured without login (setup reports "login needed" for it and still succeeds); inference still requires valid authentication and usage. A CLI that is installed but fails to start is reported and not configured. **Setup does not install provider CLIs, log in, change billing, grant tool approvals or store credentials.**
+
+Running setup again changes only what is out of date, and refreshes installed native plugins. Before it changes a config file it shares with a host (Codex `config.toml`, `~/.claude.json`, Claude Code `settings.json`, AGY `mcp_config.json`), it keeps a copy under `~/.agentmux/backups/`, the newest 2 per file. Setup also stops an idle broker of an older AgentMux (never a busy one), and when it changed anything it ends by asking you to fully quit and reopen your hosts. From an AgentMux 0.6 install it renames the tray's Start menu shortcut and autostart value, removes `AGENTMUX_CLAUDE_CHANNEL` from host configs, and lists the old `*.agentmux-backup-*` files next to your configs, deleting them only if you say so.
+
+The tray and the Claude statusline keep running AgentMux after setup ends, so they are installed only from a global install; run through npx, setup says so and skips them. Commands that setup prints use the form you ran it with (`agentmux ...` or `npx -y "@jiho.ko/agentmux@<version>" ...`).
 
 ### Existing plugins
 
-If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. To switch, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows and for local candidate builds.
+If an AgentMux plugin is enabled for a host, setup refreshes the plugin instead of adding a direct entry, so the tools are not registered twice. To switch to direct MCP, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows and for local candidate builds.
 
 ### After setup
 
@@ -69,9 +73,12 @@ AgentMux's MCP server starts when the host launches, and the broker starts as ne
 Check the machine at any time:
 
 ```bash
+agentmux status          # installed items, broker, hosts to restart
 agentmux doctor
 agentmux doctor --json
 ```
+
+`status` and `doctor` read host config files to see what is registered; they never run a host's `mcp list` or `mcp get`, which would start every MCP server you configured.
 
 ## Without a global install (npx)
 

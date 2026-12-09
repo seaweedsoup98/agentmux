@@ -43,8 +43,7 @@ AgentMux follows Semantic Versioning. While the version is `0.x`:
 
 `package.json` stays at the last published version during development. The bump happens only in a `release/v<x.y.z>` PR. These carry the same version:
 - `package.json`;
-- the plugin manifests, plugin MCP launchers and Claude marketplace entry, which `npm version` updates through `scripts/sync-version.mjs`;
-- the tray project (`tray/windows/AgentMuxTray.csproj`), which is bumped by hand until `sync-version.mjs` covers it.
+- the plugin manifests (Codex, Claude Code and Antigravity), plugin MCP launchers and Claude marketplace entry, the tray project (`tray/windows/AgentMuxTray.csproj`) and the tray's `app.manifest`, which `npm version` updates through `scripts/sync-version.mjs`. `npm run release:check` fails when one of them differs.
 
 `0.2.0` was never published; its changelog section was released as part of `0.3.0`.
 
@@ -55,7 +54,7 @@ AgentMux follows Semantic Versioning. While the version is `0.x`:
 ## Releases
 
 1. From `main`, create `release/v<x.y.z>`.
-2. `npm version <minor|patch> --no-git-tag-version`. This syncs the plugin manifests. Set `<Version>` in `tray/windows/AgentMuxTray.csproj` to the same version.
+2. `npm version <minor|patch> --no-git-tag-version`. This syncs the plugin manifests and the tray project.
 3. Rename `## Unreleased` to `## <x.y.z>` in `CHANGELOG.md` and add a new `## Unreleased`.
 4. `npm run check` and `npm run release:check`. Run the real-provider E2E when the runtime changed materially (see RELEASING.md).
 5. Open the PR (`release: <x.y.z>`), squash-merge it with passing CI. The push to `main` publishes to npm.

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -293,13 +294,15 @@ process.exit(2);
   }
 });
 
-test('setup skips direct MCP registration when the native Claude plugin is active', async () => {
+test('setup refreshes an enabled native Claude plugin instead of adding a direct MCP entry', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentmux-setup-plugin-'));
   const bin = join(root, 'bin');
   const home = join(root, 'home');
   const logPath = join(root, 'commands.log');
   await mkdir(bin);
-  await mkdir(home);
+  await mkdir(join(home, '.claude'), { recursive: true });
+  // The plugin is found in Claude Code's settings, not through a CLI that starts MCP servers (J8).
+  await writeFile(join(home, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'agentmux@agentmux': true, 'other@x': true } }));
 
   await writeFakeCommand(bin, 'claude', `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -309,21 +312,17 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 if (args[0] === 'auth' && args[1] === 'status') process.exit(0);
-if (args[0] === 'plugin' && args[1] === 'list') {
-  console.log('agentmux@agentmux enabled');
-  process.exit(0);
-}
-if (args[0] === 'mcp') {
-  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n');
-  process.exit(0);
-}
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + String.fromCharCode(10));
+if (args[0] === 'plugin') process.exit(0);
 process.exit(2);
 `);
 
   const previousPath = process.env.PATH;
+  const previousConfig = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
   process.env.PATH = bin + delimiter + dirname(process.execPath);
   try {
-    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false, 
+    const result = await runSetup({ registerAgents: false, tray: false, claudeStatusline: false,
       hosts: ['claude'],
       yes: true,
       homeDir: home,
@@ -334,20 +333,23 @@ process.exit(2);
       },
     });
 
-    assert.equal(result.ok, true);
-    assert.equal(result.actions[0]?.status, 'skipped');
-    assert.match(result.actions[0]?.detail ?? '', /plugin is already configured/);
+    assert.equal(result.ok, true, JSON.stringify(result.actions));
+    assert.equal(result.actions[0]?.status, 'configured');
+    assert.equal(result.actions[0]?.method, 'plugin');
+    assert.match(result.actions[0]?.detail ?? '', /refreshed the native AgentMux plugin/);
+    assert.equal(result.changed, true);
 
-    const raw = await readFile(logPath, 'utf8');
-    const commands = raw
+    const commands = (await readFile(logPath, 'utf8'))
       .trim()
       .split(/\r?\n/)
       .filter(Boolean)
       .map((line) => JSON.parse(line) as string[]);
-
-    assert.deepEqual(commands, [['mcp', 'list']]);
+    assert.equal(commands.some((args) => args[0] === 'mcp'), false, JSON.stringify(commands));
+    assert.deepEqual(commands.at(-1), ['plugin', 'enable', 'agentmux@agentmux', '--scope', 'user']);
+    assert.equal(existsSync(join(home, '.claude.json')), false);
   } finally {
     process.env.PATH = previousPath;
+    if (previousConfig !== undefined) process.env.CLAUDE_CONFIG_DIR = previousConfig;
   }
 });
 

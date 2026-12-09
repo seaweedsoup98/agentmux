@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import lockfile from 'proper-lockfile';
 import { replaceFile } from './agents.js';
+import { WORKER_ENV } from './install/env.js';
 import type { ProviderName } from './types.js';
 import type { AcpMcpServer } from './transport.js';
 
@@ -66,12 +67,6 @@ export async function agentmuxServerSpec(): Promise<{ command: string; args: str
   // A source checkout: load tsx by absolute URL, since the worker's cwd is the user's repository.
   try { return { command: process.execPath, args: ['--import', import.meta.resolve('tsx'), ts] }; } catch { return undefined; }
 }
-
-const WORKER_ENV = [
-  'AGENTMUX_AGENT_ID', 'AGENTMUX_TEAM_ID', 'AGENTMUX_PARENT_AGENT_ID', 'AGENTMUX_ROLE',
-  'AGENTMUX_STATE_PATH', 'AGENTMUX_HOME', 'AGENTMUX_BROKER_IDLE_MS',
-  'AGENTMUX_CODEX_PATH', 'AGENTMUX_CLAUDE_PATH', 'AGENTMUX_AGY_PATH',
-];
 
 /** AgentMux for an ACP worker session, with the worker's identity, since an ACP agent need not pass
  * its own environment to the MCP servers it starts. Empty when no server command is found. */

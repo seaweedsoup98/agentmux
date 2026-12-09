@@ -5,7 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { updatePersonalFile } from './personal-assets.js';
+import { writeSharedConfig } from './install/files.js';
 
 const CAPTURE = /\busage\s+capture-claude\b/;
 /** The command AgentMux sets: one program ending in `usage capture-claude`, nothing chained to it. */
@@ -45,24 +45,41 @@ export function captureCommand(runtime: { command: string; args: string[] }): st
 }
 
 export type StatuslineInstall =
-  | { status: 'installed'; file: string; command: string; backup?: string }
+  | { status: 'installed' | 'updated'; file: string; command: string; backup?: string }
   | { status: 'already'; file: string; command: string }
   | { status: 'exists'; file: string; command: string };
+
+/** Where the statusline stands: none, AgentMux's own (current for `runtime` or not), or the user's. */
+export async function statuslineSetting(runtime: { command: string; args: string[] }, homeDir?: string):
+  Promise<{ file: string; kind: 'none' | 'own' | 'own-outdated' | 'user'; command?: string; capturing: boolean }> {
+  const file = claudeSettingsFile(homeDir);
+  const { settings } = await readSettingsText(file);
+  const line = settings?.statusLine;
+  if (line === undefined || line === null) return { file, kind: 'none', capturing: false };
+  const command = typeof line?.command === 'string' ? line.command as string : JSON.stringify(line);
+  const capturing = CAPTURE.test(command);
+  if (line?.type !== 'command' || !isOwn(command)) return { file, kind: 'user', command, capturing };
+  return { file, kind: command === captureCommand(runtime) ? 'own' : 'own-outdated', command, capturing };
+}
 
 export async function installClaudeStatusline(runtime: { command: string; args: string[] }, homeDir?: string, dryRun = false): Promise<StatuslineInstall> {
   const file = claudeSettingsFile(homeDir);
   const { text, settings = {} } = await readSettingsText(file);
-  // Any statusLine the user has, whatever its shape, is theirs.
+  const command = captureCommand(runtime);
+  // Any statusLine the user has, whatever its shape, is theirs. AgentMux's own is pointed at this AgentMux.
+  let status: 'installed' | 'updated' = 'installed';
   if (settings.statusLine !== undefined && settings.statusLine !== null) {
     const existing = typeof settings.statusLine?.command === 'string' ? settings.statusLine.command as string : JSON.stringify(settings.statusLine);
-    return { status: CAPTURE.test(existing) ? 'already' : 'exists', file, command: existing };
+    if (existing === command || settings.statusLine?.type !== 'command' || !isOwn(existing)) {
+      return { status: CAPTURE.test(existing) ? 'already' : 'exists', file, command: existing };
+    }
+    status = 'updated';
   }
-  const command = captureCommand(runtime);
-  if (dryRun) return { status: 'installed', file, command };
-  settings.statusLine = { type: 'command', command };
+  if (dryRun) return { status, file, command };
+  settings.statusLine = { ...(status === 'updated' ? settings.statusLine : {}), type: 'command', command };
   // A backup (required when the file exists), an atomic replace, and no write over a concurrent edit.
-  const backup = await updatePersonalFile(file, JSON.stringify(settings, null, 2) + '\n', { before: text });
-  return { status: 'installed', file, command, ...(backup ? { backup } : {}) };
+  const backup = await writeSharedConfig(file, JSON.stringify(settings, null, 2) + '\n', text);
+  return { status, file, command, ...(backup ? { backup } : {}) };
 }
 
 /** Remove the statusline only if it is the one AgentMux set up. */
@@ -72,7 +89,7 @@ export async function removeClaudeStatusline(homeDir?: string): Promise<{ remove
   const command = typeof settings?.statusLine?.command === 'string' ? settings.statusLine.command as string : undefined;
   if (!settings || !command || !isOwn(command)) return { removed: false, file, ...(command ? { command } : {}) };
   delete settings.statusLine;
-  await updatePersonalFile(file, JSON.stringify(settings, null, 2) + '\n', { before: text });
+  await writeSharedConfig(file, JSON.stringify(settings, null, 2) + '\n', text);
   return { removed: true, file, command };
 }
 

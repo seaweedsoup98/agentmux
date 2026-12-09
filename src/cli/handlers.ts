@@ -22,7 +22,10 @@ import { installNativePlugins } from '../plugin-install.js';
 import { rememberUsage, type RuntimeProviderHealth } from '../provider-health.js';
 import { checkMark, checkReadiness, formatAge, formatReadiness, type AgentReadiness } from '../readiness.js';
 import { JobRuntime } from '../runtime.js';
-import { parseHostList, resolveRuntimeSpec, runSetup, type RuntimeSpec } from '../setup.js';
+import { checkItems } from '../install/items.js';
+import { agentmuxCommand, currentLaunch, npxSkipReason } from '../install/launch.js';
+import { describeHost, formatItems, inspectionContext, itemCheckState } from '../install/report.js';
+import { parseHostList, resolveRuntimeSpec, runSetup, type RuntimeSpec, type SetupAction, type SetupResult } from '../setup.js';
 import { StateStore } from '../state.js';
 import type { ProviderName } from '../types.js';
 import { claudeUsageSetup, formatUsageWindowLabel, parseClaudeStatusline } from '../usage.js';
@@ -46,7 +49,7 @@ export function parseHostsOption(rawValues: readonly string[] | undefined): Prov
 
 export interface DoctorCheck {
   id: string;
-  category: 'provider' | 'host' | 'agent' | 'broker' | 'git';
+  category: 'provider' | 'host' | 'agent' | 'broker' | 'git' | 'install';
   target?: string;
   name: string;
   state: CheckState;
@@ -125,7 +128,7 @@ function buildDoctorChecks(
           ? 'launches ' +
             (target.status === 'missing_entry' ? 'a missing file ' : 'AgentMux ' + target.version + ' at ') +
             (target.entry ?? target.command) +
-            '; run agentmux setup from this version and restart the host'
+            '; run ' + agentmuxCommand('setup') + ' from this version, then fully quit and reopen the host'
           : h.mcpConfigured
             ? 'configured'
             : h.pluginConfigured
@@ -196,11 +199,19 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
   const git = await doctorGit();
   const gitCheck = gitDoctorCheck(git);
   checks.push(gitCheck);
+  const inspection = await inspectionContext();
+  const items = (await checkItems(inspection)).map((item) => ({ ...item, check: itemCheckState(item.state) }));
+  for (const item of items) {
+    checks.push({
+      id: 'install:' + item.id, category: 'install', ...(item.host ? { target: item.host } : {}), name: item.label, state: item.check,
+      detail: item.detail, ...(item.check === 'problem' ? { step: agentmuxCommand('setup', inspection.launch) } : {}),
+    });
+  }
   const exitCode = checks.some((c) => c.state === 'problem') ? EXIT_FAILED : EXIT_OK;
   if (args.json) {
     io.stdout(
       JSON.stringify(
-        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote, git, readiness, checks },
+        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote, git, readiness, items, checks },
         null,
         2,
       ) + '\n',
@@ -208,6 +219,7 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
     return exitCode;
   }
   printDoctor(io, providers, hosts);
+  io.stdout('\nInstalled items\n' + formatItems(items, inspection.launch) + '\n');
   io.stdout('\nExecution environment: ' + formatExecutionEnvironment(executionEnvironment) + '\n');
   io.stdout(checkMark(gitCheck.state) + ' Git: ' + gitCheck.detail + '\n');
   if (brokerNote) io.stdout('? Broker diagnostic: ' + brokerNote + '\n');
@@ -215,7 +227,7 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
     io.stdout(
       'CLI paths differ from current shell: ' +
         pathDifferences.join(', ') +
-        '; after active work ends, close old hosts and run agentmux broker stop before reopening a fresh host.\n',
+        '; after active work ends, close old hosts and run ' + agentmuxCommand('broker stop') + ' before reopening a fresh host.\n',
     );
   }
   for (const p of providers) {
@@ -275,10 +287,14 @@ export async function runUsageStatuslineInstallHandler(
   io: CliIo,
   resolveRuntime: () => Promise<RuntimeSpec> = resolveRuntimeSpec,
 ): Promise<number> {
+  if (currentLaunch().kind === 'npx') {
+    io.stderr(npxSkipReason('The Claude statusline') + '\n');
+    return EXIT_FAILED;
+  }
   const r = await installClaudeStatusline(await resolveRuntime(), undefined, args.dryRun);
-  if (r.status === 'installed') {
+  if (r.status === 'installed' || r.status === 'updated') {
     io.stdout(
-      'Claude Code statusline set in ' +
+      'Claude Code statusline ' + (r.status === 'updated' ? 'updated' : 'set') + ' in ' +
         r.file +
         ': ' +
         r.command +
@@ -294,7 +310,7 @@ export async function runUsageStatuslineInstallHandler(
   io.stderr(
     'Your Claude Code statusline runs its own command, so it was left unchanged:\n  ' +
       r.command +
-      '\nTo track Claude quota, also pipe its stdin JSON to "agentmux usage capture-claude --quiet" from that script.\n',
+      '\nTo track Claude quota, also pipe its stdin JSON to "' + agentmuxCommand('usage capture-claude --quiet') + '" from that script.\n',
   );
   return EXIT_FAILED;
 }
@@ -316,7 +332,7 @@ export async function runUsageStatuslineStatusHandler(io: CliIo): Promise<number
       ? 'The Claude Code statusline feeds AgentMux: ' + s.command + '\n'
       : s.command
         ? 'The Claude Code statusline runs its own command and does not feed AgentMux: ' + s.command + '\n'
-        : 'No Claude Code statusline is set. Run agentmux usage claude-statusline install.\n',
+        : 'No Claude Code statusline is set. Run ' + agentmuxCommand('usage claude-statusline install') + '.\n',
   );
   return EXIT_OK;
 }
@@ -365,37 +381,53 @@ export async function runSetupHandler(
     ...(args.agents !== undefined ? { registerAgents: args.agents } : {}),
   });
 
-  io.stdout(
-    'agentmux setup\n\nRuntime: ' + formatCommand([result.runtime.command, ...result.runtime.args]) + '\n\n',
-  );
-  for (const action of result.actions) {
-    const mark =
-      action.status === 'configured'
-        ? '✓'
-        : action.status === 'planned'
-          ? '→'
-          : action.status === 'skipped'
-            ? '-'
-            : '✗';
-    io.stdout(mark + ' ' + label(action.host) + ': ' + action.detail + '\n');
-  }
+  io.stdout(formatSetup(result, args.dryRun));
+  return result.ok ? EXIT_OK : EXIT_FAILED;
+}
 
+export function formatSetup(result: SetupResult, dryRun = false): string {
+  const launch = result.launch;
+  const out: string[] = [
+    'agentmux setup' + (dryRun ? ' (dry run: nothing is changed)' : ''),
+    '',
+    'AgentMux ' + launch.version + (launch.kind === 'npx' ? ', run through npx (' + launch.packageRoot + ')' : ' at ' + launch.packageRoot),
+    'Runtime: ' + formatCommand([result.runtime.command, ...result.runtime.args]),
+    '',
+  ];
+  const hostMarks: Record<SetupAction['status'], string> = { configured: '✓', unchanged: '✓', planned: '→', skipped: '-', failed: '✗' };
+  for (const action of result.actions) out.push(hostMarks[action.status] + ' ' + label(action.host) + ': ' + action.detail);
   if (result.selectedHosts.length === 0) {
-    io.stdout(
-      '\nNo installed host was selected. agentmux can remain installed without any provider or UI configured.\n',
-    );
+    out.push('No installed host was selected. agentmux can remain installed without any provider or UI configured.');
   }
-
   if (result.extras.length) {
-    io.stdout('\nAgents and extras\n');
+    out.push('', 'Agents and extras');
     for (const e of result.extras) {
       const mark = e.status === 'done' ? '✓' : e.status === 'planned' ? '→' : e.status === 'failed' ? '✗' : '-';
-      io.stdout(mark + ' ' + e.item + ': ' + e.detail + '\n');
+      out.push(mark + ' ' + e.item + ': ' + e.detail);
     }
   }
-  io.stdout('\nReadiness\n' + formatReadiness(result.readiness) + '\n');
-  io.stdout('\nRun "agentmux agents check" after provider login or configuration changes.\n');
-  return result.ok ? EXIT_OK : EXIT_FAILED;
+  out.push('', 'Readiness', formatReadiness(result.readiness));
+  if (result.backups.length) {
+    out.push('', 'Backed up before changing (the newest 2 of each file are kept):', ...result.backups.map((b) => '  ' + b));
+  }
+  if (result.legacyBackups.files.length && !result.legacyBackups.deleted) {
+    out.push('', 'AgentMux 0.6 left these backups next to your config files. Delete them when you no longer need them' +
+      ' (setup asks when run in a terminal):', ...result.legacyBackups.files.map((f) => '  ' + f));
+  } else if (result.legacyBackups.deleted) {
+    out.push('', 'Deleted ' + result.legacyBackups.files.length + ' AgentMux 0.6 backup file(s).');
+  }
+  if (result.changed) {
+    const hosts = result.selectedHosts.map(label);
+    out.push('', 'IMPORTANT: fully quit and reopen ' + (hosts.length ? hosts.join(', ') : 'your hosts') +
+      ' so they load this AgentMux. A new chat or thread is not enough.');
+  }
+  if (result.hostsToRestart.length) {
+    out.push('', 'Still running an older AgentMux (fully quit and reopen them):',
+      ...result.hostsToRestart.map((h) => '  ' + describeHost(h) + ': AgentMux ' + (h.agentmuxVersion ?? 'before 0.7')));
+  }
+  out.push('', 'Run ' + agentmuxCommand('status', launch) + ' to see what is installed, and ' +
+    agentmuxCommand('agents check', launch) + ' after provider login or configuration changes.');
+  return out.join('\n') + '\n';
 }
 
 export async function runPluginsInstallHandler(
@@ -465,9 +497,9 @@ export async function runPluginsShowHandler(io: CliIo): Promise<number> {
       'Native plugin bundles',
       '',
       'Recommended:',
-      '  agentmux plugins install',
-      '  agentmux plugins install --hosts codex,claude,antigravity',
-      '  agentmux plugins install --hosts codex,antigravity --replace-mcp',
+      '  ' + agentmuxCommand('plugins install'),
+      '  ' + agentmuxCommand('plugins install --hosts codex,claude,antigravity'),
+      '  ' + agentmuxCommand('plugins install --hosts codex,antigravity --replace-mcp'),
       '',
       'Codex / OpenAI: ' + codexPath,
       '  codex plugin marketplace add seaweedsoup98/agentmux --ref main',
@@ -548,7 +580,7 @@ function printDoctor(
         '  warning: launches ' +
           (target.status === 'missing_entry' ? 'a missing file ' : 'AgentMux ' + target.version + ' at ') +
           (target.entry ?? target.command) +
-          '; run agentmux setup from this version and restart the host\n',
+          '; run ' + agentmuxCommand('setup') + ' from this version, then fully quit and reopen the host\n',
       );
     }
   }

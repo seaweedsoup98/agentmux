@@ -4,6 +4,7 @@ import { knowsModelLevels, levelsForModel } from './acp/catalog.js';
 import { KIND_LABELS, probeAgentCatalog, type AgentCatalogProbe } from './agent-catalog.js';
 import { loadRegistry, updateRegistry, type RegisteredAgent } from './agents.js';
 import type { ProviderName } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 /** Bumped when a catalog needs data an older probe did not collect.
  * 2: per-model thought levels (modelThoughtLevels). */
@@ -21,7 +22,7 @@ export function repairDefaults(agent: RegisteredAgent, now = new Date().toISOStr
   if (own.some((l) => l.value === thoughtLevel)) return undefined;
   delete agent.defaults.thoughtLevel;
   const message = KIND_LABELS[agent.kind] + ': the default thought level ' + thoughtLevel + ' was cleared because ' + model +
-    (own.length ? ' offers only ' + own.map((l) => l.value).join(', ') : ' has no thought level setting') + '. Set another in the tray or with agentmux agents set-default.';
+    (own.length ? ' offers only ' + own.map((l) => l.value).join(', ') : ' has no thought level setting') + '. Set another in the tray or with ' + agentmuxCommand('agents set-default') + '.';
   agent.notice = { at: now, message };
   return message;
 }

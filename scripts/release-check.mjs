@@ -85,17 +85,17 @@ for (const required of ['dist', 'plugins', '.agents', '.claude-plugin', 'README.
 
 const expectedSpec = pkg.name + '@' + pkg.version;
 
-const setupText = await readFile('src/setup.ts', 'utf8');
+const setupText = await readFile('src/install/launch.ts', 'utf8');
 if (
   !setupText.includes("packageJson.name") ||
   !setupText.includes("+ '@' + packageJson.version")
 ) {
   errors.push(
-    'src/setup.ts must derive the npx package spec from package.json.name.',
+    'src/install/launch.ts must derive the npx package spec from package.json.name.',
   );
 }
 if (setupText.includes("'agentmux@latest'") || setupText.includes('"agentmux@latest"')) {
-  errors.push('src/setup.ts still contains a stale unscoped agentmux@latest reference.');
+  errors.push('src/install/launch.ts still contains a stale unscoped agentmux@latest reference.');
 }
 
 for (const path of [

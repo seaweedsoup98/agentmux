@@ -48,7 +48,8 @@ Setup does not install provider CLIs, log in, change billing, or store credentia
 <summary>Setup options and caveats</summary>
 
 - Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip agent registration with `--no-agents`.
-- Setup also offers the Claude quota feed, Claude channel push and the Windows tray. It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
+- Setup also offers the Claude quota feed and the Windows tray (both only from a global install; `--yes` installs the tray). It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
+- Run setup again after an upgrade: it updates only what is out of date. `agentmux status` shows every installed item, the broker and the hosts still to restart.
 - The quotes around the package name are intentional: the command pastes unchanged into PowerShell and POSIX shells.
 - Without a global install: `npx -y '@jiho.ko/agentmux@latest' setup`.
 - If an AgentMux plugin is already active for a host, setup skips that host so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.

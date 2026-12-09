@@ -1,6 +1,4 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { formatCommand } from './cli/shell-quote.js';
 import { firstLine, runCommand } from './command.js';
 import { listProviders } from './providers.js';
@@ -8,6 +6,7 @@ import { discoverExecutable } from './discovery.js';
 import { jsonObject, redactDiagnostic } from './compatibility.js';
 import type { ProviderName } from './types.js';
 import { hostAgentmuxTarget, type HostAgentmuxTarget } from './host-targets.js';
+import { pluginState, readMcpEntry } from './install/host-config.js';
 import { isSupportedGitVersion, MIN_GIT_VERSION, parseGitVersion } from './workspace.js';
 
 export type AuthState = 'ready' | 'required' | 'unknown' | 'not_applicable';
@@ -312,66 +311,21 @@ export function loginHint(provider: ProviderName): string {
   return 'Run agy interactively and complete the native sign-in';
 }
 
+/** Read from the host's own config files (J8): `mcp list` and `mcp get` start every configured server. */
 async function detectHostConfig(
   host: ProviderName,
   homeDir: string,
   executable: string,
 ): Promise<Pick<HostHealth, 'mcpConfigured' | 'pluginConfigured' | 'detail'>> {
-  if (host === 'codex') {
-    const mcp = await runCommand(executable, ['mcp', 'list'], {
-      timeoutMs: VERSION_TIMEOUT_MS,
-    });
-    return {
-      mcpConfigured: /\bagentmux\b/i.test(mcp.stdout + '\n' + mcp.stderr),
-      pluginConfigured: await codexPluginEnabled(homeDir),
-    };
-  }
-
-  if (host === 'claude') {
-    const [mcp, plugin] = await Promise.all([
-      runCommand(executable, ['mcp', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
-      runCommand(executable, ['plugin', 'list'], { timeoutMs: VERSION_TIMEOUT_MS }),
-    ]);
-    return {
-      mcpConfigured: /\bagentmux\b/i.test(mcp.stdout + '\n' + mcp.stderr),
-      pluginConfigured: /\bagentmux\b/i.test(plugin.stdout + '\n' + plugin.stderr),
-    };
-  }
-
-  const configPath = join(homeDir, '.gemini', 'config', 'mcp_config.json');
-  let mcpConfigured = false;
-  try {
-    const parsed = JSON.parse(await readFile(configPath, 'utf8')) as {
-      mcpServers?: Record<string, unknown>;
-    };
-    mcpConfigured = Boolean(parsed.mcpServers?.agentmux);
-  } catch {
-    // Missing/invalid config is reported as simply not configured here.
-  }
-
-  const plugin = await runCommand(executable, ['plugin', 'list'], {
-    timeoutMs: VERSION_TIMEOUT_MS,
-  });
+  const [read, plugin] = await Promise.all([readMcpEntry(host, homeDir), pluginState(host, homeDir, executable)]);
+  const notes = [read.error ? 'cannot read ' + read.path + ': ' + read.error : host === 'antigravity' ? read.path : '',
+    plugin.state === 'unknown' ? 'AgentMux plugin: ' + (plugin.detail ?? 'unknown') : ''].filter(Boolean);
   return {
-    mcpConfigured,
-    pluginConfigured: /\bagentmux\b/i.test(plugin.stdout + '\n' + plugin.stderr),
-    detail: configPath,
+    mcpConfigured: Boolean(read.entry),
+    pluginConfigured: plugin.state === 'enabled',
+    ...(notes.length ? { detail: notes.join('; ') } : {}),
   };
 }
-
-
-async function codexPluginEnabled(homeDir: string): Promise<boolean> {
-  const codexHome = process.env.CODEX_HOME ?? join(homeDir, '.codex');
-  try {
-    const config = await readFile(join(codexHome, 'config.toml'), 'utf8');
-    const section =
-      /\[plugins\."agentmux(?:@[^"]+)?"\]([\s\S]*?)(?=\n\[|$)/i.exec(config)?.[1];
-    return Boolean(section && /(?:^|\n)\s*enabled\s*=\s*true\b/i.test(section));
-  } catch {
-    return false;
-  }
-}
-
 
 async function advertisedCapabilities(provider: ProviderName, executable: string): Promise<NonNullable<ProviderHealth['capabilities']>> {
   const args = provider === 'codex' ? ['exec','--help'] : ['--help'];

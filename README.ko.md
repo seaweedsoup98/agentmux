@@ -48,7 +48,8 @@ Setup은 provider CLI를 설치하거나, 로그인하거나, 결제 방식을 �
 <summary>Setup 옵션과 주의사항</summary>
 
 - 묻지 않고 host 지정: `agentmux setup --hosts codex,claude,antigravity`. 바뀔 내용만 보려면 `--dry-run`, agent 등록을 건너뛰려면 `--no-agents`.
-- Setup은 Claude quota 수집, Claude channel push, Windows tray도 제안합니다. 내 설정(Claude Code statusline, Windows 시작 시 tray 실행)은 "예"라고 답하거나 `--claude-statusline`, `--tray`, `--tray-autostart`를 줄 때만 바꿉니다.
+- Setup은 Claude quota 수집과 Windows tray도 제안합니다(둘 다 전역 설치에서만 설치하며, `--yes`는 tray를 설치합니다). 내 설정(Claude Code statusline, Windows 시작 시 tray 실행)은 "예"라고 답하거나 `--claude-statusline`, `--tray`, `--tray-autostart`를 줄 때만 바꿉니다.
+- 업그레이드한 뒤 setup을 다시 실행하면 오래된 것만 고칩니다. `agentmux status`는 설치한 항목, 브로커, 아직 다시 시작해야 할 host를 보여 줍니다.
 - 패키지 이름의 따옴표는 일부러 넣은 것입니다. PowerShell과 POSIX shell 모두에 그대로 붙여 넣을 수 있습니다.
 - 전역 설치 없이: `npx -y '@jiho.ko/agentmux@latest' setup`.
 - 기존 AgentMux plugin이 켜져 있는 host는 tool이 두 번 등록되지 않도록 건너뜁니다. Native plugin은 선택 사항이며, Windows에서는 이 direct setup을 권장합니다.

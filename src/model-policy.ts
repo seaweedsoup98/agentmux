@@ -2,6 +2,7 @@ import { resolveModelName, resolveThoughtLevel, type CatalogChoice } from './acp
 import type { AgentRegistry, RegisteredAgent } from './agents.js';
 import { ToolError } from './tool-error.js';
 import type { ProviderName } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 /** Model selection rule for registered agents:
  * - an informal name is resolved against the agent's own catalog;
@@ -47,12 +48,12 @@ export function resolveSelection(
     // A question for the user, like a missing model: nothing was started.
     const registered = Object.values(registry.agents).filter((a) => a?.enabled).map((a) => a!.kind);
     throw new NeedsInputError([{ status: 'needs_input', reason: 'agent_not_registered', agent: kind, candidates: [], thoughtLevels: [],
-      message: 'Agent ' + kind + ' is not registered. Register it with `agentmux agents register ' + kind + ' --model <name>`' + tray + '.' +
+      message: 'Agent ' + kind + ' is not registered. Register it with `' + agentmuxCommand('agents register ' + kind + ' --model <name>') + '`' + tray + '.' +
         (registered.length ? ' Registered: ' + registered.join(', ') + '.' : '') }]);
   }
   if (!entry.enabled) {
-    throw new ToolError('AGENT_DISABLED', 'Agent ' + kind + ' is disabled. Enable it with `agentmux agents enable ' + kind + '`' + tray + '.',
-      'Ask the user to run agentmux agents enable ' + kind + ', or use another registered agent.');
+    throw new ToolError('AGENT_DISABLED', 'Agent ' + kind + ' is disabled. Enable it with `' + agentmuxCommand('agents enable ' + kind) + '`' + tray + '.',
+      'Ask the user to run ' + agentmuxCommand('agents enable ' + kind) + ', or use another registered agent.');
   }
   const catalog = entry.catalog;
   const levels = catalog?.thoughtLevels.map((l) => l.value) ?? [];
@@ -61,7 +62,7 @@ export function resolveSelection(
       candidates: candidates.slice(0, 12).map(show), thoughtLevels: levels, message }]);
   };
   if (!catalog || !catalog.models.length) {
-    ask('catalog_unavailable', 'The model list of ' + kind + ' is unknown. Run `agentmux agents refresh ' + kind + '`' + tray + ', then retry.', []);
+    ask('catalog_unavailable', 'The model list of ' + kind + ' is unknown. Run `' + agentmuxCommand('agents refresh ' + kind) + '`' + tray + ', then retry.', []);
   }
   let model: string;
   let thought: string | undefined;
@@ -84,12 +85,12 @@ export function resolveSelection(
   } else if (entry.defaults.model) {
     if (!catalog!.models.some((m) => m.value === entry.defaults.model) && !(kind === 'claude' && CLAUDE_MODEL_ID.test(entry.defaults.model))) {
       ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model ' +
-        '(and update the default with `agentmux agents set-default ' + kind + ' --model <name>`' + tray + ').', catalog!.models, entry.defaults.model);
+        '(and update the default with `' + agentmuxCommand('agents set-default ' + kind + ' --model <name>') + '`' + tray + ').', catalog!.models, entry.defaults.model);
     }
     model = entry.defaults.model;
   } else {
     ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use ' +
-      '(a default can be set with `agentmux agents set-default ' + kind + ' --model <name>`' + tray + ').', catalog!.models);
+      '(a default can be set with `' + agentmuxCommand('agents set-default ' + kind + ' --model <name>') + '`' + tray + ').', catalog!.models);
   }
   // Codex and the ACP probe (AGY) report the levels of each model; the catalog list is their union.
   const own = catalog!.modelThoughtLevels?.[model!];

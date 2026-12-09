@@ -12,6 +12,7 @@ import { rememberUsage, usageKey } from './provider-health.js';
 import { StateStore } from './state.js';
 import { claudeUsageSetup, formatUsageWindowLabel, normalizeUsage, readAgyUsage, readCodexUsage, usageStatus, type UsageProbe } from './usage.js';
 import { PROVIDERS, type ProviderName, type UsageSnapshot } from './types.js';
+import { agentmuxCommand } from './install/launch.js';
 
 export type { CheckState };
 
@@ -165,7 +166,7 @@ function assemble(
       ok: false,
       state: 'na',
       detail: 'not registered',
-      step: 'agentmux agents register ' + kind + ' --model <name>',
+      step: agentmuxCommand('agents register ' + kind + ' --model <name>'),
     };
     const catalog: AgentReadiness['catalog'] = { ok: false, state: 'na', detail: 'no catalog' };
     const checks: ReadinessCheck[] = [
@@ -209,11 +210,11 @@ function assemble(
   const catalog = agent.catalog;
   let defaults: AgentReadiness['defaults'];
   if (!model) {
-    defaults = { ok: false, state: 'problem', detail: 'no default model', step: 'agentmux agents set-default ' + kind + ' --model <name>' };
+    defaults = { ok: false, state: 'problem', detail: 'no default model', step: agentmuxCommand('agents set-default ' + kind + ' --model <name>') };
   } else if (catalog && catalog.models.length && !catalog.models.some((m) => m.value === model) && !(kind === 'claude' && CLAUDE_MODEL_ID.test(model))) {
-    defaults = { ok: false, state: 'problem', model, detail: model + ' is no longer offered', step: 'agentmux agents set-default ' + kind + ' --model <name>' };
+    defaults = { ok: false, state: 'problem', model, detail: model + ' is no longer offered', step: agentmuxCommand('agents set-default ' + kind + ' --model <name>') };
   } else if (thoughtLevel && catalog && knowsModelLevels(catalog, model) && !levelsForModel(catalog, model).some((l) => l.value === thoughtLevel)) {
-    defaults = { ok: false, state: 'problem', model, thoughtLevel, detail: model + ' does not offer thought level ' + thoughtLevel, step: 'agentmux agents set-default ' + kind + ' --clear-thought' };
+    defaults = { ok: false, state: 'problem', model, thoughtLevel, detail: model + ' does not offer thought level ' + thoughtLevel, step: agentmuxCommand('agents set-default ' + kind + ' --clear-thought') };
   } else {
     defaults = { ok: true, state: 'ok', model, ...(thoughtLevel ? { thoughtLevel } : {}), detail: model + (thoughtLevel ? ' / ' + thoughtLevel : ' / model default level') };
   }
@@ -221,7 +222,7 @@ function assemble(
   const source = catalog ? (kind === 'claude' ? 'static' : agent.transport) : undefined;
   const catalogAge = catalog?.observedAt ? formatAge(catalog.observedAt, nowMs) : undefined;
   const catalogCheck: AgentReadiness['catalog'] = !catalog?.models.length
-    ? { ok: false, state: 'problem', detail: 'no catalog', step: 'agentmux agents refresh ' + kind }
+    ? { ok: false, state: 'problem', detail: 'no catalog', step: agentmuxCommand('agents refresh ' + kind) }
     : kind === 'claude'
       ? {
           ok: true,
@@ -244,7 +245,7 @@ function assemble(
             source,
             ...(catalog.observedAt ? { observedAt: catalog.observedAt } : {}),
             detail: 'written by an older AgentMux; probed again on the next spawn',
-            step: 'agentmux agents refresh ' + kind,
+            step: agentmuxCommand('agents refresh ' + kind),
           };
 
   const ready = installed && !broken && agent.enabled && defaults.ok && catalogCheck.ok && login.state !== 'required';
@@ -349,8 +350,8 @@ async function usageCheck(
         checkState: 'na',
         detail: claudeUsageSetup({ hasCustomStatusline: Boolean(statusline?.command) }),
         step: statusline?.command
-          ? 'pipe stdin JSON to `agentmux usage capture-claude --quiet` from your statusline script'
-          : 'agentmux usage claude-statusline install',
+          ? 'pipe stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from your statusline script'
+          : agentmuxCommand('usage claude-statusline install'),
       },
     };
   }
@@ -362,7 +363,7 @@ async function usageCheck(
         state: 'unknown',
         checkState: 'unknown',
         detail: 'not probed yet',
-        step: 'agentmux doctor --usage',
+        step: agentmuxCommand('doctor --usage'),
       },
     };
   }
