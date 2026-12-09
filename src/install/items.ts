@@ -210,14 +210,17 @@ export const backupsItem: InstallItem = {
     const removed = await pruneBackups();
     return removed.length ? { status: 'changed', detail: 'removed ' + removed.length + ' older backup(s)' } : { status: 'unchanged', detail: backupRoot() };
   },
+  // The 0.6 files next to the user's configs go. ~/.agentmux/backups stays with the rest of
+  // AGENTMUX_HOME (uninstall --purge deletes it): it holds the copies of the configs that removing
+  // the other items has just changed.
   async remove(ctx) {
     const root = backupRoot();
     const legacy = await legacyBackups(sharedConfigPaths(ctx.homeDir));
-    if (ctx.dryRun) return { status: 'planned', detail: 'remove ' + root + (legacy.length ? ' and ' + legacy.length + ' old backup file(s)' : '') };
-    const removedRoot = await removeOwned(root);
+    const kept = (await backupSummary(root)).files ? 'kept ' + root + ', copies of your configs from before they were changed (--purge deletes it)' : '';
+    if (ctx.dryRun) return { status: 'planned', detail: [legacy.length ? 'remove ' + legacy.length + ' old backup file(s)' : '', kept].filter(Boolean).join('; ') || 'no backups' };
     for (const file of legacy) await removeOwned(file);
-    return removedRoot || legacy.length ? { status: 'changed', detail: 'removed ' + [removedRoot ? root : '', legacy.length ? legacy.length + ' old backup file(s)' : ''].filter(Boolean).join(' and ') }
-      : { status: 'unchanged', detail: 'no backups' };
+    if (legacy.length) return { status: 'changed', detail: ['removed ' + legacy.length + ' old backup file(s)', kept].filter(Boolean).join('; ') };
+    return kept ? { status: 'skipped', detail: kept } : { status: 'unchanged', detail: 'no backups' };
   },
 };
 

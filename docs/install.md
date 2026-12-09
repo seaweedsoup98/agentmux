@@ -170,7 +170,7 @@ npx -y '@jiho.ko/agentmux@latest' uninstall
 
 - the AgentMux entry in each host's MCP config, the skills and the Antigravity worker profile;
 - AgentMux's variables in Codex `env_vars`, and the Claude Code statusline if AgentMux set it;
-- the Windows tray (its files, autostart value and Start menu shortcut) and the config backups under `~/.agentmux/backups/`.
+- the Windows tray (its files, autostart value and Start menu shortcut) and the AgentMux 0.6 backup files next to your configs. `~/.agentmux/backups/` stays, with the copies of the configs uninstall changes, until `--purge`.
 
 Your own statusline, other MCP servers, other `env_vars`, Run values and shortcuts stay. An enabled native AgentMux plugin is removed with the host's own command (Claude Code, Antigravity); for Codex it prints what to remove from `config.toml`.
 

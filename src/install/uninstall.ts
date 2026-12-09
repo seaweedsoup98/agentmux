@@ -313,7 +313,9 @@ export function formatUninstallPlan(plan: UninstallPlan, mode: PlanMode): string
     '',
     'AgentMux ' + plan.version + ' (' + (plan.install.kind === 'npx' ? 'run through npx' : 'installed') + ' at ' + plan.install.path + ')',
   ];
-  const present = plan.items.filter((i) => i.present);
+  // The backups folder is kept with AGENTMUX_HOME (see backupsItem.remove); only 0.6's files go.
+  const backups = plan.items.find((i) => i.id === backupsItem.id && i.present);
+  const present = plan.items.filter((i) => i.present && i !== backups);
   const absent = plan.items.filter((i) => !i.present);
   if (present.length) {
     const width = Math.max(...present.map((i) => i.label.length)) + 2;
@@ -322,6 +324,10 @@ export function formatUninstallPlan(plan: UninstallPlan, mode: PlanMode): string
       const note = item.state === 'broken' || item.state === 'unknown' ? ' (' + item.state + ': ' + item.detail + ')' : '';
       out.push('  ' + item.label.padEnd(width) + (item.path ?? item.detail) + note);
     }
+  }
+  if (backups && !plan.purge) {
+    out.push('', 'Keep', '  ' + backups.label + ': ' + backups.path + ', copies of your configs from before AgentMux changed them (--purge deletes it)' +
+      (/agentmux-backup/.test(backups.detail) ? '; the old AgentMux 0.6 backup files next to your configs are removed' : ''));
   }
   if (absent.length) out.push('', 'Nothing to remove: ' + absent.map((i) => i.label).join(', '));
   if (plan.plugins.length) {

@@ -62,9 +62,11 @@ test('uninstall after setup leaves every item missing and keeps what is not Agen
 
       const out = captureIo();
       assert.equal(await runUninstallHandler(YES, out.io, options(m, win.shell)), EXIT_OK, out.stdout);
-      for (const label of ['Codex MCP entry', 'Claude Code MCP entry', 'Codex skill', 'Antigravity worker profile', 'Codex env_vars', 'Claude statusline', 'Windows tray', 'Config backups']) {
+      for (const label of ['Codex MCP entry', 'Claude Code MCP entry', 'Codex skill', 'Antigravity worker profile', 'Codex env_vars', 'Claude statusline', 'Windows tray']) {
         assert.match(out.stdout, new RegExp('^✓ ' + label + ': removed', 'm'), label);
       }
+      // The copies of the configs uninstall just changed stay until --purge.
+      assert.match(out.stdout, /^- Config backups: kept .*backups, copies of your configs from before they were changed \(--purge deletes it\)$/m);
       // The AGY worker item takes out the AGY entry it shares with the AGY host item.
       assert.match(out.stdout, /^- Nothing to remove: Antigravity MCP entry$/m);
       assert.match(out.stdout, /Fully quit and reopen Codex, Claude Code and Antigravity so they stop running AgentMux/);
@@ -73,7 +75,7 @@ test('uninstall after setup leaves every item missing and keeps what is not Agen
       const status = captureIo();
       assert.equal(await runCli(['status', '--json'], status.io), EXIT_OK, status.stdout);
       const report = JSON.parse(status.stdout);
-      assert.deepEqual(report.items.filter((i: any) => i.state !== 'missing').map((i: any) => i.id + ': ' + i.detail), []);
+      assert.deepEqual(report.items.filter((i: any) => i.state !== 'missing').map((i: any) => i.id), ['backups'], 'only the backups of the changed configs are left');
 
       const codex = await readFile(p.codex, 'utf8');
       assert.ok(codex.startsWith('model = "custom"\n' + otherServer.trimEnd()), codex);

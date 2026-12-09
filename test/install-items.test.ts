@@ -264,16 +264,18 @@ test('every item can be removed, leaving other servers, settings and Run values 
       const results = [];
       for (const item of order) results.push([item.id, await item.remove(ctx)] as const);
       // The AGY worker item takes out the AGY entry it shares with the AGY host item.
-      assert.deepEqual(results.filter(([, r]) => r.status !== 'changed').map(([id, r]) => id + ': ' + r.status), ['mcp:antigravity: unchanged']);
+      // The backups of the configs just changed stay, with AGENTMUX_HOME.
+      assert.deepEqual(results.filter(([, r]) => r.status !== 'changed').map(([id, r]) => id + ': ' + r.status), ['mcp:antigravity: unchanged', 'backups: skipped']);
       // Removing twice finds nothing left.
       for (const item of INSTALL_ITEMS) assert.notEqual((await item.remove(ctx)).status, 'changed', item.id);
-      assert.deepEqual((await checkItems(ctx)).filter((i) => i.state !== 'missing').map((i) => i.id + ': ' + i.detail), []);
+      assert.deepEqual((await checkItems(ctx)).filter((i) => i.state !== 'missing').map((i) => i.id), ['backups']);
 
       assert.equal(await readFile(p.codex, 'utf8'), 'model = "custom"\n[mcp_servers.other]\ncommand = "other"\n');
       assert.deepEqual(JSON.parse(await readFile(p.claude, 'utf8')), { projects: { x: 1 }, mcpServers: { other: { command: 'other' } } });
       assert.deepEqual(JSON.parse(await readFile(p.agy, 'utf8')), { keep: true, mcpServers: { other: { command: 'other' } } });
       assert.deepEqual(JSON.parse(await readFile(p.settings, 'utf8')), { theme: 'dark' });
-      for (const owned of [p.profile, p.codexSkill, p.claudeSkill, p.agySkill, dirname(p.trayExe), join(m.amx, 'backups')]) assert.equal(existsSync(owned), false, owned);
+      for (const owned of [p.profile, p.codexSkill, p.claudeSkill, p.agySkill, dirname(p.trayExe)]) assert.equal(existsSync(owned), false, owned);
+      assert.ok(existsSync(join(m.amx, 'backups')), 'the backups of the changed configs are kept');
       assert.deepEqual(win.run, { OtherApp: 'other.exe' });
       assert.deepEqual(await readdir(m.startMenu), ['Other.lnk']);
       assert.ok(win.calls.includes('stop'), 'the running tray is stopped before its folder goes');
