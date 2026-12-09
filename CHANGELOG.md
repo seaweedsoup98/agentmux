@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.7.1
+
+### Upgrading from 0.7.0
+- 0.7.0 has no `agentmux update`, so update this once by hand: `npm install -g "@jiho.ko/agentmux@latest"`, then `agentmux setup`. Later versions come from the tray's Update item or `agentmux update`.
+
 ### Update from the CLI and the tray
 - `agentmux update` installs the latest version from a global install (`npm install -g`), then runs the new version's `setup --refresh`. It asks first; without a terminal only `--yes` updates. From npx or a source checkout it says why not and exits 1.
 - `agentmux update --check` shows the running and latest versions and how AgentMux was launched. npm's answer is kept in `~/.agentmux/update-check.json` for 6 hours; `--refresh` asks again.

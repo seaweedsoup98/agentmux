@@ -14,7 +14,7 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <Version>0.7.0</Version>
+    <Version>0.7.1</Version>
     <!-- Roslyn maps AssemblyTitle to Win32 FileDescription (shown by Task Manager). -->
     <AssemblyTitle>AgentMux</AssemblyTitle>
     <Product>AgentMux</Product>
