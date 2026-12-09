@@ -118,7 +118,7 @@ agentmux agents set-default codex --model "6 luna" --thought medium
 ```
 
 - MCP server는 host와 함께 시작됩니다. 작은 local broker가 job을 맡으므로 host를 닫아도 작업이 계속되고, 할 일이 없으면 종료됩니다.
-- Tool은 12개, 정의는 약 1.5k 토큰이고 응답은 짧은 JSON입니다.
+- Tool은 12개, 정의는 약 2k 토큰이고 응답은 짧은 JSON입니다.
 - Worker에게 보내는 후속 요청은 같은 native 대화를 이어 갑니다.
 - Worker는 자기 worker를 최대 4단계까지 만들 수 있으며, 부모보다 높은 access로 실행되지 않습니다.
 - Job, 메시지, 결과는 로컬 state 파일에 저장됩니다. AgentMux는 provider credential을 저장하지 않습니다.

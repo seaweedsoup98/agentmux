@@ -1,5 +1,6 @@
 import { resolveModelName, resolveThoughtLevel, type CatalogChoice } from './acp/catalog.js';
 import type { AgentRegistry, RegisteredAgent } from './agents.js';
+import { ToolError } from './tool-error.js';
 import type { ProviderName } from './types.js';
 
 /** Model selection rule for registered agents:
@@ -10,7 +11,7 @@ import type { ProviderName } from './types.js';
 
 export const CLAUDE_MODEL_ID = /^claude-[a-z]+-\d[\w.-]*$/;
 
-export type NeedsInputReason = 'model_unset' | 'model_unknown' | 'model_ambiguous' | 'thought_level_unknown' | 'catalog_unavailable';
+export type NeedsInputReason = 'agent_not_registered' | 'model_unset' | 'model_unknown' | 'model_ambiguous' | 'thought_level_unknown' | 'catalog_unavailable';
 
 export interface NeedsInput {
   status: 'needs_input';
@@ -37,14 +38,22 @@ export function resolveSelection(
   registry: AgentRegistry,
   kind: ProviderName,
   input: { model?: string; effort?: string; role?: string },
+  platform: NodeJS.Platform = process.platform,
 ): Selection {
+  // The tray exists only on Windows.
+  const tray = platform === 'win32' ? ' or in the AgentMux tray' : '';
   const entry = registry.agents[kind];
   if (!entry) {
+    // A question for the user, like a missing model: nothing was started.
     const registered = Object.values(registry.agents).filter((a) => a?.enabled).map((a) => a!.kind);
-    throw new Error('Agent ' + kind + ' is not registered. Register it in the AgentMux tray or with `agentmux agents register ' + kind + ' --model <name>`.' +
-      (registered.length ? ' Registered: ' + registered.join(', ') + '.' : ''));
+    throw new NeedsInputError([{ status: 'needs_input', reason: 'agent_not_registered', agent: kind, candidates: [], thoughtLevels: [],
+      message: 'Agent ' + kind + ' is not registered. Register it with `agentmux agents register ' + kind + ' --model <name>`' + tray + '.' +
+        (registered.length ? ' Registered: ' + registered.join(', ') + '.' : '') }]);
   }
-  if (!entry.enabled) throw new Error('Agent ' + kind + ' is disabled. Enable it in the AgentMux tray or with `agentmux agents enable ' + kind + '`.');
+  if (!entry.enabled) {
+    throw new ToolError('AGENT_DISABLED', 'Agent ' + kind + ' is disabled. Enable it with `agentmux agents enable ' + kind + '`' + tray + '.',
+      'Ask the user to run agentmux agents enable ' + kind + ', or use another registered agent.');
+  }
   const catalog = entry.catalog;
   const levels = catalog?.thoughtLevels.map((l) => l.value) ?? [];
   const ask = (reason: NeedsInputReason, message: string, candidates: CatalogChoice[], requested?: string): never => {
@@ -52,7 +61,7 @@ export function resolveSelection(
       candidates: candidates.slice(0, 12).map(show), thoughtLevels: levels, message }]);
   };
   if (!catalog || !catalog.models.length) {
-    ask('catalog_unavailable', 'The model list of ' + kind + ' is unknown. Run `agentmux agents refresh ' + kind + '` or refresh it in the tray, then retry.', []);
+    ask('catalog_unavailable', 'The model list of ' + kind + ' is unknown. Run `agentmux agents refresh ' + kind + '`' + tray + ', then retry.', []);
   }
   let model: string;
   let thought: string | undefined;
@@ -65,7 +74,8 @@ export function resolveSelection(
       model = input.model.trim();
     } else {
       if (resolved.status === 'unknown') {
-        ask('model_unknown', '"' + input.model + '" is not in the ' + kind + ' model list. Ask the user to pick one of the candidates, then retry.', resolved.candidates, input.model);
+        ask('model_unknown', '"' + input.model + '" is not in the ' + kind + ' model list. ' +
+          (resolved.candidates.length ? 'Ask the user to pick one of the candidates' : 'Ask the user which model to use') + ', then retry.', resolved.candidates, input.model);
       }
       const hit = resolved as Extract<typeof resolved, { status: 'resolved' }>;
       model = hit.model.value;
@@ -73,11 +83,13 @@ export function resolveSelection(
     }
   } else if (entry.defaults.model) {
     if (!catalog!.models.some((m) => m.value === entry.defaults.model) && !(kind === 'claude' && CLAUDE_MODEL_ID.test(entry.defaults.model))) {
-      ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model (and update the default in the tray).', catalog!.models, entry.defaults.model);
+      ask('model_unknown', 'The registered default model ' + entry.defaults.model + ' is no longer offered by ' + kind + '. Ask the user to pick a model ' +
+        '(and update the default with `agentmux agents set-default ' + kind + ' --model <name>`' + tray + ').', catalog!.models, entry.defaults.model);
     }
     model = entry.defaults.model;
   } else {
-    ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use (a default can be set in the tray).', catalog!.models);
+    ask('model_unset', 'No model was named and ' + kind + ' has no default model. Ask the user which model to use ' +
+      '(a default can be set with `agentmux agents set-default ' + kind + ' --model <name>`' + tray + ').', catalog!.models);
   }
   // Codex and the ACP probe (AGY) report the levels of each model; the catalog list is their union.
   const own = catalog!.modelThoughtLevels?.[model!];
@@ -128,10 +140,11 @@ export function resolveSelection(
 function matchRole(registry: AgentRegistry, role: string): string | undefined {
   const defaults = registry.roleDefaults ?? {};
   const key = role.trim().toLowerCase();
+  if (!key) return undefined;
+  // The configured name exactly (case and outer spaces aside): "preview builder" does not pick "review".
   if (defaults[key]?.thoughtLevel) return defaults[key].thoughtLevel;
-  // Longest role name first, so overlapping names resolve deterministically.
-  for (const [name, value] of Object.entries(defaults).sort((a, b) => b[0].length - a[0].length)) {
-    if (value.thoughtLevel && key.includes(name.toLowerCase())) return value.thoughtLevel;
+  for (const [name, value] of Object.entries(defaults)) {
+    if (value.thoughtLevel && name.trim().toLowerCase() === key) return value.thoughtLevel;
   }
   return undefined;
 }

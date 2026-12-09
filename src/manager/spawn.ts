@@ -2,7 +2,9 @@
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { appendEvent } from '../events.js';
+import { addressableName, nameKey, NAME_RULE } from '../host-sessions.js';
 import { NeedsInputError, type NeedsInput } from '../model-policy.js';
+import { ToolError } from '../tool-error.js';
 import { chooseWorkspace, createWorktree } from '../workspace.js';
 import type {
   AccessMode,
@@ -26,6 +28,8 @@ import {
   requireTeam,
   resolveActor,
   resolveCaller,
+  resolveTeam,
+  visibleAgents,
   type ManagerContext,
 } from './context.js';
 import { selectModel } from './selection.js';
@@ -41,6 +45,7 @@ export interface SpawnOptions {
   effort?: string;
   access?: AccessMode;
   timeoutMs?: number;
+  team?: string;
   teamId?: string;
   parentAgentId?: string;
   workspace?: WorkspaceMode;
@@ -55,7 +60,7 @@ export interface TeamCreateOptions {
 
 export type SpawnManyResult =
   | { ok: true; agent: AgentSession; job: AgentJob }
-  | { ok: false; index: number; error: string };
+  | { ok: false; index: number; error: string; cause?: unknown };
 
 export async function createTeam(ctx: ManagerContext, options: TeamCreateOptions = {}): Promise<AgentTeam> {
   if (ctx.callerAgentId) {
@@ -139,7 +144,9 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
     const agentId = newId('a');
     const requestedWorkspace = options.workspace ?? 'auto';
     const caller = resolveCaller(ctx, state);
-    let teamId = options.teamId;
+    // team is the tool argument (an id or a name); teamId is the batch team spawnMany sets.
+    const teamRef = options.team ?? options.teamId;
+    let teamId = teamRef ? resolveTeam(state, teamRef).id : undefined;
     let parentAgentId = options.parentAgentId;
     let parent: AgentSession | undefined;
 
@@ -148,8 +155,8 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
         throw new Error('Managed agents can only spawn their own children');
       }
       if (
-        options.teamId &&
-        (!caller.teamId || options.teamId !== caller.teamId)
+        teamId &&
+        (!caller.teamId || teamId !== caller.teamId)
       ) {
         throw new Error('Managed agents can only spawn inside their own team');
       }
@@ -166,6 +173,20 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
         throw new Error('Parent belongs to a different team: ' + parent.teamId);
       }
       teamId ??= parent.teamId;
+    }
+
+    let workerName: string | undefined;
+    if (options.name !== undefined) {
+      workerName = addressableName(options.name);
+      if (!workerName) throw new ToolError('INVALID_INPUT', 'Choose a worker name that is not an internal ID', 'Pass ' + NAME_RULE + '.');
+      // Tools take a live worker's name in place of its id, so no two live workers one caller sees share one.
+      const live = visibleAgents(ctx, state).filter((a) => a.status !== 'stopped');
+      const taken = live.find((a) => a.name && nameKey(a.name) === nameKey(workerName!));
+      if (taken) {
+        const free = freeName(workerName, live);
+        throw new ToolError('DUPLICATE_NAME', 'Live worker ' + taken.id + ' is already named "' + taken.name + '". Try "' + free + '".',
+          'Retry spawn with name "' + free + '", or stop ' + taken.id + ' with kill first.');
+      }
     }
 
     const access = options.access ?? (parent?.access === 'read-only' ? 'read-only' : 'workspace-write');
@@ -232,7 +253,7 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
     const actor=resolveActor(ctx,state);
     const agent: AgentSession = {
       id: agentId,
-      name: options.name,
+      name: workerName,
       provider: options.provider,
       cwd,
       model: selection.model,
@@ -322,7 +343,7 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
       access: option.access ?? (parent.access === 'read-only' ? 'read-only' : 'workspace-write'),
     } : { ...option };
   });
-  if (!caller && effective.length > 1 && effective.every((option) => !option.teamId && !option.parentAgentId)) {
+  if (!caller && effective.length > 1 && effective.every((option) => !option.teamId && !option.team && !option.parentAgentId)) {
     const team = await createTeam(ctx, {});
     for (const option of effective) option.teamId = team.id;
   }
@@ -345,6 +366,7 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
         ok: false,
         index,
         error: error instanceof Error ? error.message : String(error),
+        cause: error,
       };
     }
   }
@@ -373,6 +395,17 @@ function normalizeBatchWorkspaces(options: SpawnOptions[]): SpawnOptions[] {
 
     return { ...option, workspace: 'worktree' };
   });
+}
+
+/** The name with the first free -2, -3, ... suffix. */
+function freeName(base: string, live: AgentSession[]): string {
+  const used = new Set(live.flatMap((a) => (a.name ? [nameKey(a.name)] : [])));
+  const stem = base.replace(/-\d+$/, '');
+  for (let n = 2; ; n++) {
+    const suffix = '-' + n;
+    const candidate = stem.slice(0, 80 - suffix.length) + suffix;
+    if (!used.has(nameKey(candidate))) return candidate;
+  }
 }
 
 function hasRunningSharedWriter(

@@ -4,7 +4,7 @@
 
 ## MCP tools
 
-The MCP server exposes 12 tools (about 1.5k tokens of definitions):
+The MCP server exposes 12 tools (about 2k tokens of definitions):
 
 - `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
 - `send` — continue the same provider-native conversation; the reply arrives the same way
@@ -12,12 +12,14 @@ The MCP server exposes 12 tools (about 1.5k tokens of definitions):
 - `list` — list your workers and named host sessions
 - `kill` — cancel a worker's running and queued work and stop it, along with the workers it started
 - `recover` — explicitly retry, resume or hand off an interrupted job (see [Recovery](operations.md#provider-compatibility-and-recovery))
-- `message_send` / `inbox` — messages between workers, their parent (`"parent"`) and named hosts; `inbox` marks what it returns as read
+- `message_send` / `inbox` — messages between workers, their parent (`"parent"`) and named hosts; `inbox` marks what it returns as read (`include_read` shows the newest 50 read ones again)
 - `session_register` — optionally name an independently opened host for messaging
-- `providers` — install, sign-in and cooldown state, and remaining quota with `usage=true`
+- `providers` — registered agents with their default model and effort, models and effort levels; install, sign-in and cooldown state, and remaining quota with `usage=true`
 - `workspace` — status, diff, apply or clean up a worker's isolated worktree (see [Workspace isolation](access.md#workspace-isolation))
 
-Replies are compact JSON: a finished job is its response (or error and recovery action), its native session ID and any warnings; a running job is one activity line. `agentmux doctor` and `agentmux agents list` cover diagnostics and model catalogs from the command line.
+Every argument's description says its default. A worker's `name` stands for its id in `send`, `message_send`, `kill`, `recover` and `workspace`; no two live workers you can see share one. Host session names are looked up apart from worker names.
+
+Replies are compact JSON: a finished job is its response (or error and recovery action), its native session ID and any warnings; a running job is one activity line. A failed call returns `isError` with `{ error, code, next }`: `code` is one of `INVALID_INPUT`, `NOT_FOUND`, `AMBIGUOUS_NAME`, `DUPLICATE_NAME`, `PERMISSION_DENIED`, `SELF_SEND`, `HOST_DEAD`, `SESSION_CONFLICT`, `AGENT_DISABLED`, `BROKER_UNAVAILABLE`, `JOB_NOT_STARTED` or `FAILED`, and `next` says what to do. A model or agent the user must choose, or an agent kind that is not registered, is not an error: the reply is `status: needs_input` and nothing starts. `agentmux doctor` and `agentmux agents list` cover diagnostics and model catalogs from the command line.
 
 ## How results arrive
 
@@ -163,9 +165,9 @@ Open two independent native host processes with the same AgentMux state, for exa
 - Codex: "Send reviewer a message asking it to check my formulation."
 - AGY: "Send the counterexample to optimizer."
 
-The harness uses `session_register(name, provider)`, `list`, `message_send(to_agent_id, message)` (ID or unique session name) and `inbox(wait_ms)`. Registration binds an address to the current MCP connection, not a provider's native conversation ID. A shared MCP connection serving multiple native chats cannot distinguish those chats. Use separate native host processes, verify distinct mailbox IDs, and use an explicit `session_id` to reconnect a mailbox after its previous owner exits. The process-presence hint is not proof of an active model.
+The harness uses `session_register(name, provider)`, `list`, `message_send(to_agent_id, message)` (ID or unique session name) and `inbox(wait_ms)`. Registration binds an address to the current MCP connection, not a provider's native conversation ID. A shared MCP connection serving multiple native chats cannot distinguish those chats. Use separate native host processes and verify distinct mailbox IDs. After a host exits, a new host of the same agent kind that registers the same name reattaches its mailbox (an explicit `session_id` does the same); `list` shows whether each named host is `alive`, and `message_send` to one that is not returns `HOST_DEAD`. The process-presence hint is not proof of an active model.
 
-An independent host can wait in its MCP inbox for up to 60 seconds per call; a user-authorized bounded receive loop can repeat that wait. Messages remain unread until `inbox` returns them. A disconnected or idle host receives durable mailbox messages on its next MCP request. Standard MCP cannot promise an unsolicited new model turn in every native UI. `wake=true` is available only for managed workers; for independently launched hosts it stores the message and reports that no wake was launched. No native-session takeover, simulated keyboard input, provider-specific private API, background model polling or automatic reply loop is used.
+An independent host can wait in its MCP inbox for up to 60 seconds per call; a user-authorized bounded receive loop can repeat that wait. Messages remain unread until `inbox` returns them. An idle host receives its mailbox messages on its next MCP request, and mail that was waiting when its host exited is kept for the host that reattaches the name. New mail to a named host that has exited is refused with `HOST_DEAD`, since nobody would read it. Standard MCP cannot promise an unsolicited new model turn in every native UI. `wake=true` is available only for managed workers; for independently launched hosts it stores the message and reports that no wake was launched. No native-session takeover, simulated keyboard input, provider-specific private API, background model polling or automatic reply loop is used.
 
 ### Event journal
 

@@ -107,12 +107,13 @@ test('two actual MCP stdio clients exchange named mail and receive terminal resu
     assert.deepEqual(await b.call('inbox'),[]);
     const state=await new StateStore(path).load();
     assert.equal(Object.keys(state.jobs).length,1);
+    const pending=await b.call<{id:string}>('message_send',{to_agent_id:'optimizer',message:'before exit'});
     await a.close();
     assert.ok((await new StateStore(path).load()).hostSessions?.[x.id].disconnectedAt);
-    const offline=await b.call<{id:string}>('message_send',{to_agent_id:x.id,message:'offline'});
+    await assert.rejects(b.call('message_send',{to_agent_id:x.id,message:'offline'}),/HOST_DEAD/);
     const again=new Peer(path,bin,true);peers.push(again);await again.init();
     assert.equal((await again.call<{id:string}>('session_register',{name:'optimizer',provider:'codex',session_id:x.id})).id,x.id);
-    assert.equal((await again.call<{id:string}[]>('inbox'))[0].id,offline.id);
+    assert.equal((await again.call<{id:string}[]>('inbox'))[0].id,pending.id);
   }finally{
     await Promise.all(peers.map(p=>p.close()));
     await stopIdleBroker(path).catch(()=>undefined);
