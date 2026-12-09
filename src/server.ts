@@ -112,9 +112,10 @@ const providerInput = z.enum([...PROVIDERS, 'agy']).transform(normalizeProvider)
 
 /** A tool's input schema without the "$schema" line: MCP reads JSON Schema 2020-12 when none is named,
  * and every host pays for the tool list in every conversation. Validation stays zod's. */
-function listed<T extends z.ZodType>(schema: T): T {
+function listed<T extends z.ZodType>(schema: T, adjust?: (json: Record<string, any>) => void): T {
   const input = () => {
     const { $schema: _, ...json } = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' });
+    adjust?.(json);
     return json;
   };
   return { '~standard': { ...schema['~standard'], jsonSchema: { input, output: input } } } as unknown as T;
@@ -271,7 +272,10 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: listed(z.object({
       agents: z.array(z.object(spawnFields)).min(1).max(16).describe('Each takes the arguments of spawn.'),
       wake: z.enum(['all', 'each']).optional().describe('"background" continuation: wake once when all end, or as each ends. Default: all.'),
-    })),
+    }), (json) => {
+      // spawn's schema is in the same list: an item is listed by what it requires, and zod still checks every argument.
+      json.properties.agents.items = { type: 'object', required: ['provider', 'prompt'] };
+    }),
   }, async ({ agents, wake }, ctx) => {
     try {
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
@@ -373,17 +377,20 @@ export function buildServer(manager: AgentManager): McpServer {
     } catch (error) { return failure(error); }
   });
 
-  server.registerTool('session_register', {
-    description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
-    inputSchema: listed(z.object({
-      name: z.string().min(1).max(80).describe('The name others message.'),
-      provider: providerInput.describe('This host\'s agent kind.'),
-      session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
-    })),
-  }, async ({ name, provider, session_id }) => {
-    try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
-    catch (error) { return failure(error); }
-  });
+  // A managed worker already has an identity: it can never register one, so it is not offered the tool.
+  if (!isWorker) {
+    server.registerTool('session_register', {
+      description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
+      inputSchema: listed(z.object({
+        name: z.string().min(1).max(80).describe('The name others message.'),
+        provider: providerInput.describe('This host\'s agent kind.'),
+        session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
+      })),
+    }, async ({ name, provider, session_id }) => {
+      try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
+      catch (error) { return failure(error); }
+    });
+  }
 
   server.registerTool('providers', {
     ...readOnly,

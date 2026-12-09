@@ -150,10 +150,12 @@ test('1. every tool argument has a description stating defaults, spawn/spawn_man
       }
     }
 
-    // spawn_many items take spawn's arguments, which spawn documents (the tool list stays small).
+    // spawn_many items take spawn's arguments, which spawn documents: the list names only what an item
+    // requires (the tool list stays small), and the server still checks every argument (below).
     const spawnArgs = tools.find((t) => t.name === 'spawn')!.inputSchema!.properties!;
-    const itemArgs = tools.find((t) => t.name === 'spawn_many')!.inputSchema!.properties!.agents.items!.properties!;
-    assert.deepEqual(Object.keys(itemArgs), Object.keys(spawnArgs));
+    const items = tools.find((t) => t.name === 'spawn_many')!.inputSchema!.properties!.agents;
+    assert.match(items.description ?? '', /arguments of spawn/);
+    assert.deepEqual(items.items, { type: 'object', required: ['provider', 'prompt'] });
     assert.match(spawnArgs.timeout_ms?.description ?? '', /old name of turn_timeout_ms/i);
 
     assert.equal((await client.call('spawn', { provider: 'codex', prompt: 'a', turn_timeout_ms: 15_000 })).isError, false);
@@ -170,6 +172,9 @@ test('1. every tool argument has a description stating defaults, spawn/spawn_man
     });
     assert.equal(conflictMany.isError, true);
     assert.equal(conflictMany.structuredContent?.code, 'INVALID_INPUT');
+    const unknownAgent = await client.call('spawn_many', { agents: [{ provider: 'gemini', prompt: 'x' }] });
+    assert.equal(unknownAgent.isError, true, 'an item is checked in full though the list does not spell it out');
+    assert.equal(unknownAgent.structuredContent?.code, 'INVALID_INPUT');
   } finally {
     await client.close();
   }

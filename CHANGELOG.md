@@ -9,6 +9,7 @@
 - `send` to a worker that needs recovery (an unknown outcome, a blocked job, or a first turn that failed) returns `RECOVERY_REQUIRED` with the `recover` call to make, including the mode.
 - New error codes: `NOT_RUNNING` (nothing to cancel), `AGENT_STOPPED` (the worker was killed; start a new one), `RECOVERY_REQUIRED`, `NOT_RECOVERABLE` (still pending, already succeeded or not the job to recover) and `EFFECTS_NOT_CHECKED`. A worker that tries to cancel or recover its own turn gets `PERMISSION_DENIED`. These came back as `FAILED` before.
 - When `broker stop` or an upgrade finds a busy broker, the message now says to stop its work with `agentmux cancel <job id>`.
+- The tool list every host loads is smaller: `spawn_many` lists its items by the two arguments they require and points to `spawn` for the rest (the server still checks every argument), and a worker is no longer offered `session_register`, which a worker could never use.
 
 ### Results reach the right host once, and nothing blocks for 45 seconds
 - Only the host a result is addressed to marks it read. The background wait command now carries `--host <id>`; `agentmux wait` typed without it (by you, or by another session) prints the results and leaves them unread, so it no longer takes another session's results.

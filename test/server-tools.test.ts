@@ -107,7 +107,7 @@ test('worker server exposes only message_send and inbox by default, and spawn to
     enabledClient = await connect(workerEnabled);
     const enabledList = await enabledClient.request('tools/list', {});
     assert.deepEqual(enabledList.tools!.map(t => t.name).sort(), ['cancel', 'inbox', 'kill', 'list', 'message_send', 'providers',
-      'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
+      'recover', 'send', 'spawn', 'spawn_many', 'wait', 'workspace']);
     assert.deepEqual(
       enabledList.tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort(),
       ['inbox', 'list', 'message_send', 'providers', 'wait'],
