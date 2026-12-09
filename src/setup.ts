@@ -86,7 +86,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
       homeDir, runtime, launch, dryRun,
       ...(options.platform ? { platform: options.platform } : {}),
       ...(options.windows ? { windows: options.windows } : {}),
-      executables: Object.fromEntries(providers.filter((p) => p.executable && p.installed).map((p) => [p.provider, p.executable!])),
+      // A CLI that fails to start is not asked anything (its plugin state included).
+      executables: Object.fromEntries(providers.map((p) => [p.provider, p.installed && !isBrokenProvider(p) ? p.executable : undefined])),
     });
     const changes: ItemChange[] = [];
     const record = async (item: InstallItem): Promise<ItemChange> => {
@@ -97,6 +98,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
 
     const actions: SetupAction[] = [];
     for (const host of selectedHosts) actions.push(await configureHost(host, providers.find((p) => p.provider === host), ctx, record));
+    // A CLI that is installed but fails to start is shown, and left unconfigured.
+    for (const broken of providers.filter((p) => isBrokenProvider(p) && !selectedHosts.includes(p.provider))) {
+      actions.push({ host: broken.provider, status: 'skipped', method: broken.provider === 'antigravity' ? 'config' : 'cli', detail: brokenDetail(broken) });
+    }
 
     const extras: ExtraAction[] = [];
     if (options.claudeChannel !== undefined) {
@@ -149,9 +154,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
 async function configureHost(host: ProviderName, health: ProviderHealth | undefined, ctx: InstallContext,
   record: (item: InstallItem) => Promise<ItemChange>): Promise<SetupAction> {
   const method = host === 'antigravity' ? 'config' : 'cli';
-  if (isBrokenProvider(health)) {
-    return { host, status: 'failed', method, detail: (health?.error ?? 'installed but fails to start') + '; not configured' + (health?.installHint ? '. Reinstall: ' + health.installHint : '') };
-  }
+  if (isBrokenProvider(health)) return { host, status: 'failed', method, detail: brokenDetail(health!) };
   if (!health?.installed) {
     return {
       host, status: 'failed', method,
@@ -181,6 +184,10 @@ async function retireOlderBroker(statePath: string, dryRun: boolean): Promise<Ex
   } catch (error) {
     return { item: 'Broker', status: 'kept', detail: who + ' is busy and was left running: ' + message(error).split('\n')[0] };
   }
+}
+
+function brokenDetail(health: ProviderHealth): string {
+  return 'broken: ' + (health.error ?? 'installed but fails to start') + '; not configured' + (health.installHint ? '. Reinstall: ' + health.installHint : '');
 }
 
 function extra(item: string, change: ItemChange): ExtraAction {

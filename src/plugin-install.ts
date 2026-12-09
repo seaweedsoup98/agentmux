@@ -42,7 +42,7 @@ export async function installNativePlugins(options: PluginInstallOptions = {}): 
   // The runtime matters only for the direct fallback, which resolves it for real (a missing build fails there).
   const ctx = createInstallContext({
     homeDir, dryRun, runtime: options.runtime ?? await expectedRuntime(),
-    executables: Object.fromEntries(providers.filter((p) => p.executable && p.installed).map((p) => [p.provider, p.executable!])),
+    executables: Object.fromEntries(providers.map((p) => [p.provider, p.installed && !isBrokenProvider(p) ? p.executable : undefined])),
   });
   const actions: PluginInstallAction[] = [];
 
