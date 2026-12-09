@@ -185,12 +185,14 @@ export function classifyFailure(input: {
 /**
  * AGY reports an exhausted quota as an ordinary reply that ends the turn normally:
  * "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 46m44s."
+ * With a model from another vendor the notice is "⚠ Third-party quota reached. Please switch to Gemini models or upgrade
+ * your subscription to increase your limits. Resets in 4h51m38s."
  * Only a final line in that shape counts, so a reply that merely quotes the notice still succeeds.
  */
 export function replyQuotaFailure(provider: ProviderName, response: string | undefined, now = Date.now()): ProviderFailure | undefined {
   if (provider !== 'antigravity' || !response) return undefined;
   const last = response.trim().split(/\r?\n/).at(-1)?.trim() ?? '';
-  if (!/^\u26A0\uFE0F?\s*(?:\w+ )?quota reached\b/i.test(last)) return undefined;
+  if (!/^\u26A0\uFE0F?\s*(?:[\w-]+ )?quota reached\b/i.test(last)) return undefined;
   const reset = /\bResets in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(last)?.[1];
   let ms = 0;
   for (const [, amount, unit] of reset?.matchAll(/(\d+)\s*([dhms])/gi) ?? []) {
