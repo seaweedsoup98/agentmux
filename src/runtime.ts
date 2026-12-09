@@ -3,7 +3,7 @@ import { getProvider } from './providers.js';
 import { appendEvent } from './events.js';
 import { StateStore } from './state.js';
 import { isPendingJob } from './types.js';
-import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observeProviderLine, redactDiagnostic, recoveryPrompt } from './compatibility.js';
+import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observeProviderLine, redactDiagnostic, recoveryPrompt, replyQuotaFailure } from './compatibility.js';
 import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -373,9 +373,11 @@ export class JobRuntime {
       const parsed = parser.result();
       if (!firstRun && parsed.nativeSessionId && selected.nativeSessionId && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;
       if (parsed.nativeSessionId) checkpoint = { ...checkpoint, nativeSessionId:parsed.nativeSessionId };
-      const ok = !sessionMismatch && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success &&
+      const completed = !sessionMismatch && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success &&
         (!firstRun || Boolean(checkpoint.nativeSessionId));
-      const failure = ok ? undefined : sessionMismatch
+      const quota = completed ? replyQuotaFailure(selected.provider, parsed.response) : undefined;
+      const ok = completed && !quota;
+      const failure = ok ? undefined : quota ?? sessionMismatch
         ? makeFailure('PROTOCOL_MISMATCH','execution','runtime','Provider returned a different native session ID during resume')
         : classifyFailure({ provider:selected.provider, diagnostics:parser.diagnostics(), stderr:processResult.stderr,
             parsedError:parsed.error ?? (processResult.exitCode === 0 ? 'Provider exited without a successful terminal result or native session ID' : undefined),
@@ -504,10 +506,13 @@ export class JobRuntime {
     const sessionMismatch = !firstRun && Boolean(result.nativeSessionId && selected.nativeSessionId && result.nativeSessionId !== selected.nativeSessionId);
     if (result.nativeSessionId && !sessionMismatch) checkpoint = { ...checkpoint, nativeSessionId: result.nativeSessionId };
     checkpoint = { ...checkpoint, ...(flusher.text ? { partialResponse: redactDiagnostic(flusher.text, 65536) } : {}), toolActivity: checkpoint.toolActivity || flusher.toolActivity, updatedAt: new Date().toISOString() };
-    const ok = !sessionMismatch && !result.error && !result.canceled && !result.timedOut && result.stopReason === 'end_turn' && Boolean(checkpoint.nativeSessionId);
+    const completed = !sessionMismatch && !result.error && !result.canceled && !result.timedOut && result.stopReason === 'end_turn' && Boolean(checkpoint.nativeSessionId);
+    const quota = completed ? replyQuotaFailure(selected.provider, result.response) : undefined;
+    const ok = completed && !quota;
     let failure: ProviderFailure | undefined;
     if (!ok) {
-      if (sessionMismatch) failure = makeFailure('PROTOCOL_MISMATCH','execution','runtime','Agent returned a different native session ID during resume');
+      if (quota) failure = quota;
+      else if (sessionMismatch) failure = makeFailure('PROTOCOL_MISMATCH','execution','runtime','Agent returned a different native session ID during resume');
       else if (result.timedOut) failure = makeFailure('EXECUTION_TIMEOUT','execution','runtime','Native turn exceeded its deadline');
       else if (result.errorKind === 'model') failure = makeFailure('MODEL_UNAVAILABLE','execution','runtime',result.error ?? 'Model could not be selected');
       else if (result.errorKind === 'session') failure = makeFailure('SESSION_NOT_FOUND','execution','runtime',result.error ?? 'Native session could not be resumed');

@@ -182,6 +182,24 @@ export function classifyFailure(input: {
   return makeFailure(code, phase, source, (source === 'structured' ? structuredText : fallback) || 'Provider failed without a recognized error', retryAt);
 }
 
+/**
+ * AGY reports an exhausted quota as an ordinary reply that ends the turn normally:
+ * "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 46m44s."
+ * Only a final line in that shape counts, so a reply that merely quotes the notice still succeeds.
+ */
+export function replyQuotaFailure(provider: ProviderName, response: string | undefined, now = Date.now()): ProviderFailure | undefined {
+  if (provider !== 'antigravity' || !response) return undefined;
+  const last = response.trim().split(/\r?\n/).at(-1)?.trim() ?? '';
+  if (!/^\u26A0\uFE0F?\s*(?:\w+ )?quota reached\b/i.test(last)) return undefined;
+  const reset = /\bResets in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(last)?.[1];
+  let ms = 0;
+  for (const [, amount, unit] of reset?.matchAll(/(\d+)\s*([dhms])/gi) ?? []) {
+    ms += Number(amount) * { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }[unit.toLowerCase() as 'd' | 'h' | 'm' | 's'];
+  }
+  const retryAt = ms > 0 && ms <= 31 * 86_400_000 ? iso(now + ms) : undefined;
+  return makeFailure('QUOTA_EXHAUSTED', 'execution', 'diagnostic', last.replace(/^\u26A0\uFE0F?\s*/, ''), retryAt);
+}
+
 export function isBlockedFailure(f: ProviderFailure): boolean {
   return !['PROVIDER_FAILED','PROTOCOL_MISMATCH','EXECUTION_TIMEOUT','EXECUTION_UNKNOWN'].includes(f.code);
 }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### An Antigravity quota notice is a failure, not a result
+- When Antigravity ends a turn with its "Individual quota reached … Resets in 46m44s" notice, the job is now `blocked` with `QUOTA_EXHAUSTED` and a `retryAt` from the reset time. Before, it was recorded as `succeeded` with the notice as the response. New turns on the same Antigravity model are refused until then, and `recover` continues the blocked worker after the reset. A reply that only quotes the notice still succeeds.
+
 ### Worktrees start from your current files and merge cleanly
 - Isolated worktrees now start from a snapshot of your current files—including modified, staged and untracked files, while excluding ignored files—without requiring a clean repository, changing your git index, or needing an initial commit.
 - `workspace` `apply` now performs a three-way merge so both your later edits and the worker's edits are kept (including binary files, deletions and Windows CRLF line endings), without changing your git index. On a clean apply it removes the worktree and stops the worker in one step.
