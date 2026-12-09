@@ -1,5 +1,6 @@
 // Messages, inbox, wait, and the read-only views: status, result, list, events.
 import { appendEvent } from '../events.js';
+import { readableMessage } from '../delivery.js';
 import { findHostById, findHostByName, hostProcessPresent, nameKey } from '../host-sessions.js';
 import { describeJob, type JobProgress } from '../progress.js';
 import { ToolError } from '../tool-error.js';
@@ -11,6 +12,7 @@ import type {
   AgentMessage,
   AgentSession,
   AgentmuxState,
+  DeliveryRoute,
   HostSession,
 } from '../types.js';
 import {
@@ -180,7 +182,7 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
     const state=await ctx.store.load(),target=resolveInboxTarget(ctx,state,options.agentId);
     const messages=selectInbox(state,target,unreadOnly);
     if(messages.length){
-      if(!options.markRead||!messages.some((m)=>!m.readAt))return structuredClone(messages);
+      if(!options.markRead||!messages.some((m)=>!m.readAt))return messages.map(m=>readableMessage(state,m));
       return ctx.store.transaction(fresh=>{
         const id=resolveInboxTarget(ctx,fresh,options.agentId);
         const selected=selectInbox(fresh,id,unreadOnly);
@@ -192,7 +194,7 @@ export async function inbox(ctx: ManagerContext, options: InboxOptions = {}): Pr
               actorAgentId:resolveActor(ctx,fresh),messageId:message.id});
           }
         }
-        return structuredClone(selected);
+        return selected.map(m=>readableMessage(fresh,m));
       });
     }
     const remaining=deadline-Date.now();
@@ -225,7 +227,7 @@ export async function acknowledgeMessages(ctx: ManagerContext, messageIds: strin
           messageId: message.id,
         });
       }
-      return structuredClone(message);
+      return readableMessage(state, message);
     });
     return messages;
   });
@@ -267,7 +269,7 @@ export async function wait(
   jobIds: string[],
   timeoutMs = 30_000,
   options: WaitOptions = {},
-): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
+): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[]; messages?: AgentMessage[] }> {
   const ids = [...new Set(jobIds)];
   const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
   const deadline = Date.now() + timeout;
@@ -334,7 +336,12 @@ export async function wait(
       }
       // What the caller is told here it does not need again from inbox, also when others still run.
       const ended=()=>jobs.filter(job=>!isPendingJob(job)).map(job=>job.id);
-      if(terminal){if(options.markRead!==false)await markReceiptsRead(ctx,ids);return {jobs,timedOut:false,progress};}
+      // A worker's message to the caller ends the wait too: it may be a question the worker is blocked on.
+      const notes=options.markRead!==false&&unreadNotes(ctx,state).length?await takeNotes(ctx):[];
+      if(terminal||notes.length){
+        if(options.markRead!==false)await markReceiptsRead(ctx,terminal?ids:ended());
+        return {jobs,timedOut:false,progress,...(notes.length?{messages:notes}:{})};
+      }
       const remaining=deadline-Date.now();
       if(remaining<=0){if(options.markRead!==false)await markReceiptsRead(ctx,ended());return {jobs,timedOut:true,progress};}
       await new Promise(resolve=>setTimeout(resolve,Math.min(250,remaining)));
@@ -348,6 +355,28 @@ export async function wait(
       }
     });
   }
+}
+
+/** What the caller has not read yet that a worker (or another sender) wrote to it: not job receipts. The caller
+ * is the host session, or the worker for a managed caller: the same mailbox inbox reads. */
+function unreadNotes(ctx:ManagerContext,state:AgentmuxState):AgentMessage[]{
+  let target:string;
+  try{target=resolveInboxTarget(ctx,state);}catch{return [];}
+  return selectInbox(state,target,true).filter(m=>m.fromAgentId&&!m.kind);
+}
+
+/** Mark those messages read and return them, in the shape inbox does. They are the delivery: the caller gets them
+ * in the reply it is about to return. */
+async function takeNotes(ctx:ManagerContext):Promise<AgentMessage[]>{
+  return ctx.store.transaction(state=>{
+    const notes=unreadNotes(ctx,state),now=new Date().toISOString();
+    for(const message of notes){
+      message.readAt=now;
+      appendEvent(state,{type:'message.read',createdAt:now,teamId:message.teamId,agentId:message.toAgentId,
+        actorAgentId:ctx.callerAgentId??ctx.hostSessionId,messageId:message.id});
+    }
+    return notes.map(m=>readableMessage(state,m));
+  }).catch(()=>[]);
 }
 
 /** A caller that received a job's result through wait does not need the same result again from inbox.
@@ -366,6 +395,27 @@ async function markReceiptsRead(ctx:ManagerContext,jobIds:string[]):Promise<void
 
 export async function runtimeStatus(ctx: ManagerContext) {
   return ctx.execution.status();
+}
+
+/** Store how the results of just-dispatched jobs reach the host (see host-push.ts): on each job, and on its
+ * worker when a host dispatched it, because a worker's message to "parent" carries no job id. The execution
+ * owner delivers from this, so it holds when the MCP server that dispatched the work is gone. */
+export async function recordDelivery(ctx: ManagerContext, jobIds: string[], delivery: DeliveryRoute): Promise<void> {
+  if (delivery.route === 'queue' && !delivery.threadId) throw new Error('A queue route needs a thread id');
+  const route: DeliveryRoute = { route: delivery.route, ...(delivery.route === 'queue' ? { threadId: delivery.threadId } : {}) };
+  await ctx.store.transaction((state) => {
+    for (const id of new Set(jobIds)) {
+      const job = Object.hasOwn(state.jobs, id) ? state.jobs[id] : undefined;
+      if (!job) continue;
+      const agent = state.agents[job.agentId];
+      if (agent) {
+        try { assertCallerCanAccessAgent(ctx, state, agent); } catch { continue; }
+      }
+      job.delivery = { ...route };
+      // Only a host's dispatch says how its worker's messages reach it; a worker that woke a peer says nothing about the host.
+      if (agent && agent.latestJobId === job.id && job.replyToId && state.hostSessions?.[job.replyToId]) agent.delivery = { ...route };
+    }
+  });
 }
 
 /** The progress of jobs the caller can see, read-only: no receipt is marked and nothing waits. */

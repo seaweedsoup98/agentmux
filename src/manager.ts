@@ -15,6 +15,7 @@ import type {
   AgentMessage,
   AgentSession,
   AgentTeam,
+  DeliveryRoute,
   ExecutionController,
   ExecutionOwner,
   ProviderName,
@@ -194,6 +195,11 @@ export class AgentManager {
     return mail.acknowledgeMessages(this.ctx, messageIds);
   }
 
+  /** Store how the results of dispatched jobs (and their workers' messages) reach this host. */
+  recordDelivery(jobIds: string[], delivery: DeliveryRoute): Promise<void> {
+    return mail.recordDelivery(this.ctx, jobIds, delivery);
+  }
+
   async workspaceStatus(agentId: string) {
     await this.reconcile();
     return worktrees.workspaceStatus(this.ctx, agentId);
@@ -234,7 +240,7 @@ export class AgentManager {
     jobIds: string[],
     timeoutMs?: number,
     options?: WaitOptions,
-  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[] }> {
+  ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[]; messages?: AgentMessage[] }> {
     await this.reconcile();
     return mail.wait(this.ctx, jobIds, timeoutMs, options);
   }

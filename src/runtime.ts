@@ -18,6 +18,7 @@ import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, regi
 import { discoverCommand } from './discovery.js';
 import { answerPermission, type PermissionAnswer } from './permissions.js';
 import { withoutHostSession } from './broker-env.js';
+import { QueueDelivery, type QueueDeliveryOptions } from './codex-delivery.js';
 import type { NormalizedUpdate, PermissionRequest, TurnTransport } from './transport.js';
 import type {
   AgentSession,
@@ -32,10 +33,18 @@ import type {
   RunRequest,
 } from './types.js';
 
+export type JobRuntimeOptions = QueueDeliveryOptions;
+
+/** How often the execution owner delivers to Codex threads. */
+const DELIVERY_POLL_MS = 1500;
+
 export class JobRuntime {
   private scanning = false;
   private closing = false;
   private scanTimer?: ReturnType<typeof setInterval>;
+  /** Delivers results and worker messages to Codex threads (codex-delivery.ts). */
+  private readonly queueDelivery: QueueDelivery;
+  private deliveryTimer?: ReturnType<typeof setInterval>;
   /** Runs this owner started, by job id: a cancel that waits for the run to end awaits it. */
   private readonly scheduled = new Map<string, Promise<void>>();
   /** Agent processes being closed, by worker: the scheduler and a kill share one close. */
@@ -48,7 +57,10 @@ export class JobRuntime {
     readonly owner: ExecutionOwner,
     private readonly runner = new ProcessRunner(),
     private readonly transports: Partial<Record<'acp' | 'app-server', TurnTransport>> = defaultTransports(),
-  ) {}
+    options: JobRuntimeOptions = {},
+  ) {
+    this.queueDelivery = new QueueDelivery(store, owner.instanceId, options);
+  }
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
     const state=await this.store.load();
@@ -124,6 +136,17 @@ export class JobRuntime {
     this.scanTimer = setInterval(() => { void this.scan(); }, 500);
     this.scanTimer.unref();
     void this.scan();
+    // Results and worker messages for Codex threads, whichever process dispatched the work.
+    this.deliveryTimer = setInterval(() => { void this.deliverQueued(); }, DELIVERY_POLL_MS);
+    this.deliveryTimer.unref();
+    void this.deliverQueued();
+  }
+
+  /** One delivery pass to Codex threads: what is due is sent with `codex queue` (see codex-delivery.ts).
+   * The scheduler runs it every 1.5 s; exposed for tests. */
+  async deliverQueued(): Promise<void> {
+    if (this.closing) return;
+    await this.queueDelivery.deliver();
   }
 
   /** Submission acknowledges a job already stored by the manager, not provider receipt. */
@@ -669,10 +692,11 @@ export class JobRuntime {
     this.closing=true;
     try{
       const state=await this.store.load();
-      if(this.activeCount()>0||this.usageProbes.size>0||Object.values(state.jobs).some(job=>isPendingJob(job)&&this.ownsQueued(job))){
+      if(this.activeCount()>0||this.usageProbes.size>0||Object.values(state.jobs).some(job=>isPendingJob(job)&&this.ownsQueued(job))||this.queueDelivery.active||this.queueDelivery.pending(state)){
         this.closing=false;return false;
       }
       if(this.scanTimer)clearInterval(this.scanTimer);
+      if(this.deliveryTimer)clearInterval(this.deliveryTimer);
       const closedWorkers=this.openWorkerCount();
       await Promise.all(Object.values(this.transports).map(t=>t?.closeAll().catch(()=>undefined)));
       return {closedWorkers};
@@ -682,6 +706,7 @@ export class JobRuntime {
   async shutdown(reason = 'Execution owner shut down'): Promise<void> {
     this.closing = true;
     if (this.scanTimer) clearInterval(this.scanTimer);
+    if (this.deliveryTimer) clearInterval(this.deliveryTimer);
     this.runner.cancelAll();
     const now = new Date().toISOString();
     await this.store.transaction((state) => {

@@ -31,7 +31,7 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test', revi
   lines.on('line', line => messages.push(JSON.parse(line)));
   const resolved = typeof (manager as AgentManager).attachMcp === 'function'
     ? (manager as AgentManager)
-    : ({ attachMcp() {}, ...manager } as unknown as AgentManager);
+    : ({ attachMcp() {}, async recordDelivery() {}, ...manager } as unknown as AgentManager);
   const server = serveStdio(() => buildServer(resolved), { transport: new StdioServerTransport(stdin, stdout) });
   let next = 0;
   async function request(method: string, params: Record<string, unknown>) {
@@ -203,6 +203,26 @@ test('a woken worker\'s job comes back with a continuation, and no channel is of
     assert.match(sent.wait_command, / wait --host h_1 (--state "[^"]+" )?j_1$/);
     const discovered = await client.request('server/discover', {}) as { capabilities?: { experimental?: Record<string, unknown> } };
     assert.equal(discovered.capabilities?.experimental?.['claude/channel'], undefined);
+  } finally { await client.close(); }
+});
+
+test('the wait tool returns a worker\'s message next to the jobs, in the shape inbox items have', async () => {
+  const running = { ...done, status: 'running', response: undefined } as AgentJob;
+  const sent = { id: 'msg_1', fromAgentId: 'a_1', toAgentId: 'h_1', body: 'Which branch?', createdAt: '2026-12-07T00:00:01.000Z', readAt: '2026-12-07T00:00:02.000Z', wakeRequested: false };
+  let withMessage = true;
+  const client = await connect({
+    async wait() { return { jobs: [running], progress: [], timedOut: false, ...(withMessage ? { messages: [sent] } : {}) } as never; },
+    async inbox() { return [sent] as never; },
+  });
+  try {
+    const early = JSON.parse((await client.request('tools/call', { name: 'wait', arguments: { job_ids: ['j_1'] } })).content![0].text);
+    assert.equal(early.jobs[0].status, 'running');
+    assert.deepEqual(early.messages, [{ id: 'msg_1', from: 'a_1', text: 'Which branch?', at: '2026-12-07T00:00:01.000Z', read_at: '2026-12-07T00:00:02.000Z' }]);
+    const inbox = JSON.parse((await client.request('tools/call', { name: 'inbox', arguments: {} })).content![0].text);
+    assert.deepEqual(early.messages, inbox, 'the same shape as the inbox tool');
+    withMessage = false;
+    const plain = JSON.parse((await client.request('tools/call', { name: 'wait', arguments: { job_ids: ['j_1'] } })).content![0].text);
+    assert.equal('messages' in plain, false, 'no messages, no key');
   } finally { await client.close(); }
 });
 

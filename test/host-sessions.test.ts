@@ -6,6 +6,7 @@ import {join,delimiter,dirname} from 'node:path';
 import {AgentManager} from '../src/manager.js';
 import {StateStore} from '../src/state.js';
 import {appendEvent} from '../src/events.js';
+import {receiptBody} from '../src/delivery.js';
 import {writeFakeCommand} from './helpers.js';
 import type {AgentmuxState} from '../src/types.js';
 
@@ -83,8 +84,10 @@ test('managed worker completion receipts follow the requesting host and are gene
     // wait already returned the result, so its receipt is stored but not left unread.
     const receipt=(await store.load()).messages['msg_done_'+first.job.id];
     assert.equal(receipt.kind,'job_result');assert.equal(receipt.jobStatus,'succeeded');
-    assert.match(receipt.body,/verified result/);
+    assert.equal(receipt.body,'codex job '+first.job.id+' succeeded','the state holds the head line only');
     assert.equal(receipt.fromAgentId,first.agent.id);assert.ok(receipt.readAt);
+    // A reader gets the output filled in.
+    assert.match((await a.inbox({unreadOnly:false})).find(m=>m.id===receipt.id)!.body,/^codex job j_\w+ succeeded\nverified result$/);
     assert.deepEqual(await a.inbox(),[]);
     assert.deepEqual(await b.inbox(),[]);
     await store.transaction(s=>appendEvent(s,{type:'job.succeeded',createdAt:new Date().toISOString(),agentId:first.agent.id,jobId:first.job.id}));
@@ -98,7 +101,8 @@ test('managed worker completion receipts follow the requesting host and are gene
     const follow=await a.send(first.agent.id,'fail');
     assert.equal((await a.wait([follow.id],15000)).jobs[0].status,'blocked');
     const blocked=(await store.load()).messages['msg_done_'+follow.id];
-    assert.equal(blocked.jobStatus,'blocked');assert.match(blocked.body,/usage limit/);
+    assert.equal(blocked.jobStatus,'blocked');assert.equal(blocked.body,'codex job '+follow.id+' blocked');
+    assert.match((await a.inbox({unreadOnly:false})).find(m=>m.id===blocked.id)!.body,/usage limit/);
     assert.deepEqual(await a.inbox(),[]);
     assert.equal((await b.inbox()).length,0);
   }finally{
@@ -125,8 +129,15 @@ test('a receipt says it was cut only when it was',()=>{
   state.jobs.j_short={id:'j_short',agentId:'a',status:'succeeded',response:'short answer',replyToId:'h',createdAt:now,finishedAt:now};
   state.jobs.j_long={id:'j_long',agentId:'a',status:'succeeded',response:'z'.repeat(2500),replyToId:'h',createdAt:now,finishedAt:now};
   for(const id of ['j_short','j_long'])appendEvent(state,{type:'job.succeeded',createdAt:now,agentId:'a',jobId:id});
-  assert.equal(state.messages.msg_done_j_short.body,'codex job j_short succeeded\nshort answer');
-  assert.ok(state.messages.msg_done_j_long.body.endsWith('z'.repeat(2000)+'\n[first 2000 of 2500 characters; the full text: wait(job_ids=["j_long"], timeout_ms=0)]'));
+  assert.equal(state.messages.msg_done_j_short.body,'codex job j_short succeeded');
+  assert.equal(state.messages.msg_done_j_long.body,'codex job j_long succeeded','the state holds no output');
+  assert.equal(receiptBody(state,state.messages.msg_done_j_short),'codex job j_short succeeded\nshort answer');
+  assert.ok(receiptBody(state,state.messages.msg_done_j_long).endsWith('z'.repeat(2000)+'\n[first 2000 of 2500 characters; the full text: wait(job_ids=["j_long"], timeout_ms=0)]'));
+  // A receipt an earlier version stored with its output keeps it, and a job that is gone leaves the head line.
+  const old={...state.messages.msg_done_j_short,body:'codex job j_short succeeded\nstored answer'};
+  assert.equal(receiptBody(state,old),old.body);
+  delete state.jobs.j_short;
+  assert.equal(receiptBody(state,state.messages.msg_done_j_short),'codex job j_short succeeded');
 });
 
 test('external host default model is stored without launching any provider',async()=>{
