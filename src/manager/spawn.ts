@@ -5,7 +5,13 @@ import { appendEvent } from '../events.js';
 import { addressableName, nameKey, NAME_RULE } from '../host-sessions.js';
 import { NeedsInputError, type NeedsInput } from '../model-policy.js';
 import { ToolError } from '../tool-error.js';
-import { chooseWorkspace, createWorktree } from '../workspace.js';
+import {
+  chooseWorkspace,
+  createWorktree,
+  folderIdentityCache,
+  writersConflict,
+  type FolderIdentity,
+} from '../workspace.js';
 import type {
   AccessMode,
   AgentJob,
@@ -38,6 +44,7 @@ import { dispatch, newJob } from './turns.js';
 export interface SpawnOptions {
   provider: ProviderName;
   prompt: string;
+  /** Required from a host (absolute). A worker's child defaults to the parent's folder and resolves a relative one against it. */
   cwd?: string;
   name?: string;
   role?: string;
@@ -133,7 +140,29 @@ export async function teams(ctx: ManagerContext): Promise<AgentTeam[]> {
     .map((team) => structuredClone(team));
 }
 
+/** A host has no folder of its own to default to: each worker it starts needs an absolute cwd. A worker's child
+ * (the caller is a worker, or the host names a parent) takes its parent's folder instead. */
+function requireHostCwd(ctx: ManagerContext, options: SpawnOptions, item?: number): void {
+  if (ctx.callerAgentId || options.parentAgentId) return;
+  const at = item === undefined ? '' : 'agents[' + item + ']: ';
+  const next = 'Retry with cwd set to the absolute path of the project folder.';
+  const cwd = options.cwd?.trim();
+  if (!cwd) throw new ToolError('INVALID_INPUT', at + 'cwd is required: a host must say which folder the worker runs in.', next);
+  // On Windows a path with a root but no drive ("\\repo") still depends on the current drive.
+  const absolute = isAbsolute(cwd) && (process.platform !== 'win32' || /^([a-zA-Z]:[\\/]|[\\/]{2})/.test(cwd));
+  if (!absolute) throw new ToolError('INVALID_INPUT', at + 'cwd "' + cwd + '" is not an absolute path.', next);
+}
+
+function nonGitConflict(folder: string, writer: string): ToolError {
+  return new ToolError('INVALID_INPUT',
+    folder + ' is not a git repository and ' + writer + ' already writes there, so a second writer there cannot get its own worktree.',
+    'Use access "read-only", another folder, or a git repository (writers in git get separate worktrees). Pass workspace "shared" only to knowingly share the folder.');
+}
+
+interface ConflictingWriter { writer: AgentSession; folder: FolderIdentity }
+
 export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise<{ agent: AgentSession; job: AgentJob }> {
+  requireHostCwd(ctx, options);
   if (options.fallbackPolicy === 'auto' && (!options.fallbackProviders?.length || options.model || options.effort)) {
     throw new Error('Auto fallback requires an explicit provider allowlist and no provider-specific model or effort');
   }
@@ -195,7 +224,9 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 2 * 60 * 60_000) {
       throw new Error('timeoutMs must be between 1000 and 7200000');
     }
-    const baseCwd = await realpath(resolve(parent?.cwd ?? process.cwd(), options.cwd ?? '.'));
+    const wanted = parent ? resolve(parent.cwd, options.cwd ?? '.') : options.cwd;
+    if (!wanted) throw new ToolError('INVALID_INPUT', 'cwd is required: a host must say which folder the worker runs in.', 'Retry with cwd set to the absolute path of the project folder.');
+    const baseCwd = await realpath(wanted);
     const info = await stat(baseCwd);
     if (!info.isDirectory()) throw new Error('cwd is not a directory: ' + baseCwd);
     if (parent) {
@@ -214,11 +245,14 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
       }
     }
 
-    const workspace = chooseWorkspace(
-      requestedWorkspace,
-      access,
-      hasRunningSharedWriter(state, baseCwd),
-    );
+    const conflict = access !== 'read-only' && requestedWorkspace !== 'worktree'
+      ? await findConflictingWriter(state, baseCwd)
+      : undefined;
+    const workspace = chooseWorkspace(requestedWorkspace, access, conflict !== undefined);
+    // Only git can isolate a writer: outside it, "auto" cannot be honoured, so the second writer is refused.
+    if (conflict && requestedWorkspace === 'auto' && !conflict.folder.gitRoot) {
+      throw nonGitConflict(baseCwd, conflict.writer.id);
+    }
     let cwd = baseCwd;
     let worktreePath: string | undefined;
     let gitRoot: string | undefined;
@@ -323,6 +357,8 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
 }
 
 export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): Promise<SpawnManyResult[]> {
+  // A host's workers each need an absolute cwd: refuse the whole batch before anything is recorded.
+  for (const [index, option] of options.entries()) requireHostCwd(ctx, option, index);
   // Ask once for every unresolved model before starting any worker.
   const unresolved: NeedsInput[] = [];
   for (const [index, option] of options.entries()) {
@@ -343,11 +379,13 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
       access: option.access ?? (parent.access === 'read-only' ? 'read-only' : 'workspace-write'),
     } : { ...option };
   });
+  let batchTeamId: string | undefined;
   if (!caller && effective.length > 1 && effective.every((option) => !option.teamId && !option.team && !option.parentAgentId)) {
     const team = await createTeam(ctx, {});
+    batchTeamId = team.id;
     for (const option of effective) option.teamId = team.id;
   }
-  const normalized = normalizeBatchWorkspaces(effective);
+  const { options: normalized, refused } = await normalizeBatchWorkspaces(effective);
   const order = normalized
     .map((option, index) => ({ option, index }))
     .sort((a, b) => {
@@ -359,6 +397,8 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
 
   for (const { option, index } of order) {
     try {
+      const refusal = refused.get(index);
+      if (refusal) throw refusal;
       const spawned = await spawn(ctx, option);
       results[index] = { ok: true, ...spawned };
     } catch (error) {
@@ -371,30 +411,46 @@ export async function spawnMany(ctx: ManagerContext, options: SpawnOptions[]): P
     }
   }
 
+  // No worker started: do not leave the batch's team behind empty.
+  if (batchTeamId && !results.some((result) => result.ok)) {
+    const emptyTeamId = batchTeamId;
+    await ctx.store.transaction((current) => {
+      if (!Object.values(current.agents).some((agent) => agent.teamId === emptyTeamId)) delete current.teams[emptyTeamId];
+    });
+  }
+
   return results;
 }
 
-function normalizeBatchWorkspaces(options: SpawnOptions[]): SpawnOptions[] {
-  const sharedWriterCounts = new Map<string, number>();
-
-  for (const option of options) {
+/** The batch's writers, decided before anything starts. In one git repository the "auto" ones each get a
+ * worktree; outside git the first keeps the folder and a later "auto" one that conflicts is refused. */
+async function normalizeBatchWorkspaces(
+  options: SpawnOptions[],
+): Promise<{ options: SpawnOptions[]; refused: Map<number, ToolError> }> {
+  const refused = new Map<number, ToolError>();
+  const candidates = options.flatMap((option, index) => {
     const access = option.access ?? 'workspace-write';
     const workspace = option.workspace ?? 'auto';
-    if (access === 'read-only' || workspace === 'worktree') continue;
-    const baseCwd = resolve(option.cwd ?? process.cwd());
-    sharedWriterCounts.set(baseCwd, (sharedWriterCounts.get(baseCwd) ?? 0) + 1);
+    return access === 'read-only' || workspace === 'worktree' || !option.cwd ? [] : [index];
+  });
+  if (candidates.length < 2) return { options, refused };
+
+  const identify = folderIdentityCache();
+  const writers: Array<{ index: number; folder: FolderIdentity }> = [];
+  for (const index of candidates) writers.push({ index, folder: await identify(options[index].cwd!) });
+
+  const isolate = new Set<number>();
+  const sharing: typeof writers = [];
+  for (const writer of writers) {
+    const clash = writers.some((other) => other !== writer && writersConflict(writer.folder, other.folder));
+    if (!clash || (options[writer.index].workspace ?? 'auto') !== 'auto') { sharing.push(writer); continue; }
+    if (writer.folder.gitRoot) { isolate.add(writer.index); continue; }
+    const earlier = sharing.find((other) => writersConflict(writer.folder, other.folder));
+    if (earlier) refused.set(writer.index, nonGitConflict(writer.folder.real, 'agents[' + earlier.index + ']'));
+    else sharing.push(writer);
   }
 
-  return options.map((option) => {
-    const access = option.access ?? 'workspace-write';
-    const workspace = option.workspace ?? 'auto';
-    if (access === 'read-only' || workspace !== 'auto') return option;
-
-    const baseCwd = resolve(option.cwd ?? process.cwd());
-    if ((sharedWriterCounts.get(baseCwd) ?? 0) <= 1) return option;
-
-    return { ...option, workspace: 'worktree' };
-  });
+  return { options: options.map((option, index) => (isolate.has(index) ? { ...option, workspace: 'worktree' as const } : option)), refused };
 }
 
 /** The name with the first free -2, -3, ... suffix. */
@@ -408,18 +464,19 @@ function freeName(base: string, live: AgentSession[]): string {
   }
 }
 
-function hasRunningSharedWriter(
-  state: AgentmuxState,
-  baseCwd: string,
-): boolean {
-  return Object.values(state.agents).some((agent) => {
-    const agentBaseCwd = resolve(agent.baseCwd ?? agent.cwd);
-    const workspace = agent.workspace ?? 'shared';
-    return (
-      (agentHasPending(state, agent.id) || agent.recoveryRequired) &&
-      agent.access !== 'read-only' &&
-      workspace === 'shared' &&
-      agentBaseCwd === baseCwd
-    );
-  });
+/** An active writer in the shared folder of a repository (or folder tree) the new worker would write in.
+ * A stopped worker is not one, and neither is one in its own worktree. Git is asked only when some writer is active. */
+async function findConflictingWriter(state: AgentmuxState, baseCwd: string): Promise<ConflictingWriter | undefined> {
+  const writers = Object.values(state.agents).filter((agent) =>
+    agent.status !== 'stopped' &&
+    (agentHasPending(state, agent.id) || agent.recoveryRequired) &&
+    agent.access !== 'read-only' &&
+    (agent.workspace ?? 'shared') === 'shared');
+  if (!writers.length) return undefined;
+  const identify = folderIdentityCache();
+  const folder = await identify(baseCwd);
+  for (const writer of writers) {
+    if (writersConflict(folder, await identify(writer.baseCwd ?? writer.cwd))) return { writer, folder };
+  }
+  return undefined;
 }

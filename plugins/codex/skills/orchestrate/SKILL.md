@@ -12,6 +12,7 @@ Use AgentMux only when the user names AgentMux or another coding agent (Codex, C
   - `"queue"` (Codex): the result arrives as a new message in this conversation when the job ends; keep working or end your turn.
   - `"push"` (Claude Code with the AgentMux channel): tell the user what was dispatched and end your turn; the result arrives as a channel event.
   - `"wait"`: the reply already waited up to 45 seconds; if the status is still `running`, call `wait(job_ids)` until it finishes.
+- Pass `cwd`: the absolute path of the project folder the worker should work in.
 - Use `access: "read-only"` for reviews and analysis, and the default for requested edits. Include the diff or exact file paths in a review request for a read-only worker, because read-only workers cannot run git. Omit `model` unless the user names one. On `status: needs_input` nothing started: ask the user to choose, then retry.
 - Report what the worker actually concluded or changed, not just the status. On `blocked` or `failed`, show the error and its `action`; use `recover` only after checking what the job already did.
 - Workers never wait for your approval: each runs within its access level, and what that level does not cover is refused and listed in the job's warnings. Give a worker more access (a new spawn) only when the user's request needs it.

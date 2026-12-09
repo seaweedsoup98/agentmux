@@ -45,9 +45,9 @@ If your workers need your own servers, run `agentmux agents worker-mcp claude us
 
 Each spawned agent accepts `workspace: shared | worktree | auto`.
 
-- `shared` uses the requested working directory directly.
+- `shared` uses the requested working directory directly. From a host, `cwd` is required and must be absolute; a worker's child defaults to its parent's folder.
 - `worktree` creates a detached Git worktree under `~/.agentmux/worktrees/<agent-id>`.
-- `auto` is the default. Read-only agents share the workspace. A single writable agent normally shares it; parallel writable agents in the same `spawn_many` batch are isolated before they start, and a later writable agent is isolated when another shared writer is already running.
+- `auto` is the default. Read-only agents share the workspace. A single writable agent normally shares it; writable agents that work in the same Git repository (decided by the repository root, not by the `cwd` string) conflict: those in one `spawn_many` batch are isolated before they start, and a later one is isolated when another shared writer is active (a stopped worker is not). Outside Git a second conflicting writer, in the same folder or one inside or around it, is refused: use read-only access, another folder or a Git repository.
 
 Worktrees are created from Git `HEAD`, and the exact base commit is recorded on the agent session. To avoid silently dropping local edits, worktree creation refuses a dirty repository; commit or stash first, or explicitly choose `shared`.
 

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Workers always know their folder, and writers no longer collide
+- `spawn` and `spawn_many` now need an absolute `cwd` when your agent host calls them. Before, a missing `cwd` meant whatever folder the AgentMux server happened to run in. A missing or relative `cwd` is now an `INVALID_INPUT` error that says to pass the absolute project folder; nothing is started or recorded, and one bad item refuses the whole `spawn_many` batch. A worker that starts its own children may still leave `cwd` out: the child uses the parent's folder, and a relative `cwd` is read from there. The orchestration skills and the server instructions tell hosts to pass it.
+- Every `spawn` and `spawn_many` reply, and every worker in `list`, shows the worker's `cwd` (and its `worktree` when it has one).
+- A child never gets more access than its parent; the `access` description now says so.
+- Two writing workers conflict when they work in the same Git repository, even from different folders of it. With `workspace: "auto"`, the later one gets its own worktree, both against workers already running and within one `spawn_many` batch. A stopped worker no longer counts as a writer.
+- Outside Git, a worktree is not possible, so a second `auto` writer in the same folder, or in a folder inside or around the first one's, is refused with `INVALID_INPUT`. Use read-only access, another folder, or a Git repository. Passing `workspace: "shared"` still shares the folder on purpose.
+- A `spawn_many` where no worker could start is now an error (`{ error, code, next }` plus an `errors` list with each item's error) instead of an empty success, and it no longer leaves an empty team behind.
+
 ### Tighter worker defaults, read-only tools, and named-only triggering
 - Orchestration skills and server instructions now ask hosts to use AgentMux only when you name AgentMux or another coding agent (Codex, Claude Code, or Antigravity) as a worker, reviewer, or subagent—not simply because parallel work might help—and remind hosts to include diffs or exact file paths in review requests for read-only workers since read-only workers cannot run `git`.
 - Managed workers now see only `message_send` and `inbox` by default instead of all 12 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
