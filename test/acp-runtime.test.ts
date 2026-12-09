@@ -165,3 +165,25 @@ test('ACP worker: kill cancels a running turn', async () => {
     assert.equal(done.status, 'canceled');
   } finally { await restore(); }
 });
+
+test('ACP worker: a turn that ends with the AGY quota notice is blocked until the reset, not succeeded', async () => {
+  const { manager, cwd, restore } = await setup({ model: 'm-alpha' });
+  try {
+    const prompt = 'started the edit\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 46m44s.';
+    const before = Date.now();
+    const { job } = await manager.spawn({ provider: 'antigravity', prompt, cwd, access: 'read-only' });
+    const done = (await finish(manager, job.id)).jobs[0];
+    assert.equal(done.status, 'blocked');
+    const stored = await manager.result(job.id);
+    assert.equal(stored.failure?.code, 'QUOTA_EXHAUSTED');
+    const retryAt = Date.parse(stored.failure?.retryAt ?? '');
+    assert.ok(retryAt >= before + 46 * 60_000 && retryAt <= Date.now() + 47 * 60_000, stored.failure?.retryAt);
+    assert.match(stored.response ?? '', /started the edit/);
+
+    // The next turn is refused before it starts, with the same reset time.
+    const next = await manager.spawn({ provider: 'antigravity', prompt: 'hello', cwd, access: 'read-only' });
+    const refused = (await finish(manager, next.job.id)).jobs[0];
+    assert.notEqual(refused.status, 'succeeded');
+    assert.equal((await manager.result(next.job.id)).failure?.code, 'QUOTA_EXHAUSTED');
+  } finally { await restore(); }
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifyFailure, observeProviderLine, mergeCheckpoint } from '../src/compatibility.js';
+import { classifyFailure, observeProviderLine, mergeCheckpoint, replyQuotaFailure } from '../src/compatibility.js';
 import { getProvider } from '../src/providers.js';
 
 test('classifies structured provider failures without confusing quota, auth and model lookup', () => {
@@ -110,4 +110,22 @@ test('classifyFailure gives identical results using parser.diagnostics() instead
     );
     assert.equal(Boolean(fromDiagnostics.retryAt), Boolean(fromStdout.retryAt));
   }
+});
+
+test('an AGY reply that ends with its quota notice is a quota failure with the reset time', () => {
+  const now = Date.parse('2026-12-09T02:00:00.000Z');
+  const notice = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h35m34s.';
+  const failure = replyQuotaFailure('antigravity', '\n' + notice + '\n', now);
+  assert.equal(failure?.code, 'QUOTA_EXHAUSTED');
+  assert.equal(failure?.retryAt, new Date(now + (3600 + 35 * 60 + 34) * 1000).toISOString());
+  assert.match(failure?.message ?? '', /^Individual quota reached\./);
+  assert.equal(failure?.safeToRetry, false);
+  // Work done earlier in the same turn does not hide the notice on the last line.
+  assert.equal(replyQuotaFailure('antigravity', 'Edited src/a.ts.\n' + notice, now)?.code, 'QUOTA_EXHAUSTED');
+  // No reset time: still a quota failure, retried after the usual backoff.
+  assert.equal(replyQuotaFailure('antigravity', '⚠ Individual quota reached.', now)?.retryAt, undefined);
+  // Quoting the notice is not hitting it, and other providers report quota their own way.
+  assert.equal(replyQuotaFailure('antigravity', notice + '\nThat is the message AGY prints.', now), undefined);
+  assert.equal(replyQuotaFailure('antigravity', 'The worker printed: ' + notice, now), undefined);
+  assert.equal(replyQuotaFailure('claude', notice, now), undefined);
 });
