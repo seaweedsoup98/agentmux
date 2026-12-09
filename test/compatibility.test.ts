@@ -112,6 +112,12 @@ test('classifyFailure gives identical results using parser.diagnostics() instead
   }
 });
 
+test('Codex refusing a folder it does not trust says how to fix it', () => {
+  const failure = classifyFailure({ provider: 'codex', stderr: 'Not inside a trusted directory and --skip-git-repo-check was not specified.' });
+  assert.equal(failure.code, 'WORKSPACE_UNTRUSTED');
+  assert.match(failure.action ?? '', /git init/);
+});
+
 test('an AGY reply that ends with its quota notice is a quota failure with the reset time', () => {
   const now = Date.parse('2026-12-09T02:00:00.000Z');
   const notice = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h35m34s.';

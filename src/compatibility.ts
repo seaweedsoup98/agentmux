@@ -95,6 +95,7 @@ const ACTIONS: Record<ProviderFailureCode, string> = {
   OUTPUT_LIMIT: 'Continue the existing session with a remaining-work prompt.',
   SESSION_NOT_FOUND: 'Inspect the workspace/checkpoint and start a new session explicitly.',
   MCP_UNAVAILABLE: 'Check native plugin/MCP registration and permission settings.',
+  WORKSPACE_UNTRUSTED: 'Codex edits only a git repository or a folder it trusts: run git init in the folder (or trust it in Codex), then retry. A read-only worker does not need this.',
   PERMISSION_REQUIRED: 'Use provider-native approval settings or ask the user; never bypass permissions.',
   PROTOCOL_MISMATCH: 'Check the CLI version and structured output contract.',
   EXECUTION_TIMEOUT: 'Inspect partial work and process termination before continuing.',
@@ -116,6 +117,7 @@ function identify(s: string): ProviderFailureCode | undefined {
   if (/context[_ -](?:length|limit|window)|context.*(?:too long|exceeded|overflow)|prompt is too long/i.test(s)) return 'CONTEXT_LIMIT';
   if (/max_output_tokens|max_tokens|output[_ -](?:limit|token limit)/i.test(s)) return 'OUTPUT_LIMIT';
   if (/mcp.*(?:not configured|unavailable|failed to (?:start|initialize|connect)|initialization failed)|nested.*(?:not supported|cannot)|cannot.*nested.*claude|claude code cannot be launched inside another claude code session|cannot launch claude code inside another/i.test(s)) return 'MCP_UNAVAILABLE';
+  if (/not inside a trusted directory|--skip-git-repo-check was not specified/i.test(s)) return 'WORKSPACE_UNTRUSTED';
   if (/permission[_ -](?:required|denied)|approval required|tool.*(?:soft.denied|requires approval)|sandbox denied/i.test(s)) return 'PERMISSION_REQUIRED';
   if (/rate[_ -]limit|too many requests|resource_exhausted|(?:HTTP|status(?: code)?|error code)\s*[:=]?\s*429\b|\b429\b(?=\s*$)/i.test(s)) return 'RATE_LIMITED';
   if (/overloaded|server[_ -]error|service[_ -]unavailable|internal[_ -]server[_ -]error|(?:HTTP|status(?: code)?|error code)\s*[:=]?\s*(?:500|502|503|504|529)\b|\b(?:500|502|503|504|529)\b(?=\s*$)/i.test(s)) return 'PROVIDER_OVERLOADED';
