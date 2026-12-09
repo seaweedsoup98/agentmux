@@ -10,10 +10,10 @@ import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, 
 import { NeedsInputError, type NeedsInput } from './model-policy.js';
 import { usageStatus } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
-import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continuation, type RequestEnvelope } from './host-push.js';
+import { HostPush, waitCommand, type CallMeta, type Continuation, type RequestEnvelope } from './host-push.js';
 
-/** How long the wait tool (and spawn for a host that cannot be woken) blocks before returning a running job.
- * Below the 60-second tool timeout of common MCP clients (Codex). */
+/** The wait tool's default timeout: how long it blocks before returning jobs that still run.
+ * Below the 60-second tool timeout of common MCP clients (Codex). spawn, spawn_many and send never block. */
 export const INLINE_WAIT_MS = 45_000;
 
 const INSTRUCTIONS =
@@ -22,7 +22,6 @@ const INSTRUCTIONS =
   'spawn, spawn_many and send return at once with job ids; the result comes to you, so do not poll. The reply\'s continuation says how: ' +
   '"background": run wait_command as a background shell command (Claude Code: Bash with run_in_background; AGY: run_command that goes async), then keep working or end your turn; you are woken with the results when it exits. ' +
   '"queue": the result arrives as a new message in this conversation when the job ends; keep working or end your turn. ' +
-  '"push": the result arrives as a channel event; tell the user what was dispatched and end your turn (if none arrives, call inbox). ' +
   '"wait": call wait with the job ids until they finish. ' +
   'Pass cwd, the absolute project folder. Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
   'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
@@ -164,7 +163,7 @@ export function buildServer(manager: AgentManager): McpServer {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
   const server = new McpServer(
     { name: 'agentmux', version },
-    { capabilities: { experimental: { [CHANNEL_CAPABILITY]: {} } }, instructions: fullTools ? INSTRUCTIONS : WORKER_INSTRUCTIONS },
+    { instructions: fullTools ? INSTRUCTIONS : WORKER_INSTRUCTIONS },
   );
   // Arguments that fail the input schema never reach a handler: the SDK reports them through this
   // method, so they take the same shape as every other tool error.
@@ -175,15 +174,14 @@ export function buildServer(manager: AgentManager): McpServer {
   server.server.onclose = () => { push.stop(); previousClose?.(); };
 
   type Ctx = { mcpReq: { signal: AbortSignal; _meta?: { progressToken?: string | number } & CallMeta; envelope?: RequestEnvelope; notify: (n: never) => Promise<void> } };
-  /** How the result of dispatched jobs reaches this host; only a host that cannot be woken blocks here. */
-  async function dispatched(jobIds: string[], ctx: Ctx, started: number, each = false) {
-    const how: Continuation = await push.dispatched(jobIds, ctx.mcpReq._meta, ctx.mcpReq.envelope);
-    if (how === 'wait') {
-      const settled = await settle(jobIds, INLINE_WAIT_MS - (Date.now() - started), ctx);
-      const pending = settled.jobs.some(j => j.status === 'queued' || j.status === 'running');
-      return { how, settled: { ...settled, ...(pending ? { continuation: how } : {}) } };
-    }
-    return { how, next: { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(jobIds, process.env, { any: each && jobIds.length > 1 }) } : {}) } };
+  /** How the result of dispatched jobs reaches this host. Nothing blocks here: the reply is the same shape
+   * in every continuation, and a host that must wait calls the wait tool. The wait command names the host
+   * the jobs' receipts are addressed to (job.replyToId), so only that host marks them read. */
+  async function dispatched(jobs: AgentJob[], ctx: Ctx, each = false) {
+    const ids = jobs.map(j => j.id);
+    const how: Continuation = await push.dispatched(ids, ctx.mcpReq._meta, ctx.mcpReq.envelope);
+    const host = jobs.find(j => j.replyToId)?.replyToId;
+    return { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(ids, process.env, { any: each && ids.length > 1, host }) } : {}) };
   }
   /** Wait for jobs and return them briefly; progress notifications go to hosts that asked for them. */
   async function settle(jobIds: string[], timeoutMs: number, ctx: Ctx) {
@@ -197,7 +195,7 @@ export function buildServer(manager: AgentManager): McpServer {
           progressToken: token, progress: ++sequence, message: jobs.map(progressLine).join('\n').slice(0, 4096),
         } } as never);
       } }),
-    }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0); throw error; });
+    }).catch(error => { if (ctx.mcpReq.signal.aborted) return manager.wait(jobIds, 0, { markRead: false }); throw error; });
     return { jobs: result.jobs.map((job, index) => brief(job, result.progress[index])) };
   }
   /** turn_timeout_ms, or its old name timeout_ms (0.6 hosts and skills still send it). */
@@ -231,10 +229,13 @@ export function buildServer(manager: AgentManager): McpServer {
       message: z.string().min(1).max(65_536).describe('The text.'),
       wake: z.boolean().default(false).describe('Also start a turn of an idle worker. Default: false.'),
     })),
-  }, async ({ to_agent_id, message: body, wake }) => {
+  }, async ({ to_agent_id, message: body, wake }, ctx) => {
     try {
       const sent = await manager.messageSend(to_agent_id, body, wake);
-      return text(clean({ id: sent.message.id, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError }));
+      // The wake job is dispatched like any other: the reply says how its result reaches this host.
+      // A worker has no wait tool unless worker spawning is on, so it gets no continuation.
+      const next = sent.wakeJob && !sent.wakeError && fullTools ? await dispatched([sent.wakeJob], ctx as never) : undefined;
+      return text(clean({ id: sent.message.id, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError, ...next }));
     } catch (error) { return failure(error); }
   });
 
@@ -258,12 +259,10 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: listed(z.object(spawnItem)),
   }, async (input, ctx) => {
     try {
-      const started = Date.now();
       const { agent, job } = await manager.spawn(options(input) as never);
       const head = describeAgent(agent);
-      const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text({ ...d.settled.jobs[0], ...head });
-      return text({ ...brief(job), ...head, ...d.next });
+      const next = await dispatched([job], ctx as never);
+      return text({ ...brief(job), ...head, ...next });
     } catch (error) { return failure(error); }
   });
 
@@ -275,7 +274,6 @@ export function buildServer(manager: AgentManager): McpServer {
     })),
   }, async ({ agents, wake }, ctx) => {
     try {
-      const started = Date.now();
       const results = await manager.spawnMany(agents.map(a => options(a) as never));
       const errors = results.flatMap(r => r.ok ? [] : [{ index: r.index, ...toolErrorPayload(r.cause ?? r.error) }]);
       const ok = results.flatMap(r => r.ok ? [r] : []);
@@ -291,9 +289,8 @@ export function buildServer(manager: AgentManager): McpServer {
       }
       const heads = new Map(ok.map(r => [r.job.id, describeAgent(r.agent)]));
       const extra = errors.length ? { errors } : {};
-      const d = await dispatched(ok.map(r => r.job.id), ctx as never, started, wake === 'each');
-      if (d.settled) return text({ ...d.settled, jobs: d.settled.jobs.map(j => ({ ...j, ...heads.get(String(j.job)) })), ...extra });
-      return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, ...d.next });
+      const next = await dispatched(ok.map(r => r.job), ctx as never, wake === 'each');
+      return text({ jobs: ok.map(r => ({ ...brief(r.job), ...heads.get(r.job.id) })), ...extra, ...next });
     } catch (error) { return failure(error); }
   });
 
@@ -302,17 +299,14 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.'), prompt: z.string().min(1).describe('The follow-up.') })),
   }, async ({ agent_id, prompt }, ctx) => {
     try {
-      const started = Date.now();
       const job = await manager.send(agent_id, prompt);
-      const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text(d.settled.jobs[0]);
-      return text({ ...brief(job), ...d.next });
+      return text({ ...brief(job), ...await dispatched([job], ctx as never) });
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('wait', {
     ...readOnly,
-    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result.',
+    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result. Marks the results it returns as read.',
     inputSchema: listed(z.object({
       job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
       timeout_ms: z.number().int().min(0).max(60_000).optional().describe('0 reads their state now. Default: 45000.'),
@@ -327,9 +321,17 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: listed(z.object({})),
   }, async () => {
     try {
-      return text((await manager.listSessions()).map(s => s.kind === 'external'
-        ? clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent })
-        : clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, cwd: s.worktreeCleanedAt ? s.baseCwd ?? s.cwd : s.cwd, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath })));
+      const sessions = await manager.listSessions();
+      // A worker with a running job shows that job's last progress line and how long it has run.
+      const running = sessions.flatMap(s => s.kind !== 'external' && s.status === 'running' && s.latestJobId ? [s.latestJobId] : []);
+      const progress = new Map<string, JobProgress>();
+      if (running.length) for (const p of await manager.jobProgress(running).catch(() => [] as JobProgress[])) progress.set(p.jobId, p);
+      return text(sessions.map(s => {
+        if (s.kind === 'external') return clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent });
+        const p = s.status === 'running' && s.latestJobId ? progress.get(s.latestJobId) : undefined;
+        return clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, cwd: s.worktreeCleanedAt ? s.baseCwd ?? s.cwd : s.cwd, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath,
+          progress: p ? progressLine(p) : undefined, elapsed_s: p ? Math.round(p.elapsedMs / 1000) : undefined });
+      }));
     } catch (error) { return failure(error); }
   });
 
@@ -352,11 +354,8 @@ export function buildServer(manager: AgentManager): McpServer {
     })),
   }, async ({ job_id, mode, prompt, provider, model, effects_checked }, ctx) => {
     try {
-      const started = Date.now();
       const { job } = await manager.recover({ jobId: job_id, mode, prompt, provider, model, refreshAuth: true, effectsChecked: effects_checked });
-      const d = await dispatched([job.id], ctx as never, started);
-      if (d.settled) return text(d.settled.jobs[0]);
-      return text({ ...brief(job), ...d.next });
+      return text({ ...brief(job), ...await dispatched([job], ctx as never) });
     } catch (error) { return failure(error); }
   });
 

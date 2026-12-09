@@ -29,14 +29,13 @@ A control tower dispatches work, keeps working or ends its turn, and continues t
 |---|---|---|
 | Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
 | Codex | `queue` | AgentMux runs `codex queue --thread <id>` for the thread that dispatched the job. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
-| Claude Code with the AgentMux channel | `push` | A channel event (research preview, opt-in; see [Claude Code channel](install.md#claude-code-channel-optional)). |
-| Managed workers, `codex exec`, other MCP clients | `wait` | The call waits up to 45 seconds; then `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
+| Managed workers, `codex exec`, other MCP clients | `wait` | The reply comes at once; the host calls `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
 
 No hook, daemon or settings change is needed for `background` and `queue`.
 
-Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID, warnings and a bounded result/error preview. It is not a new task and never wakes an agent. When `wait` (or an inline reply) already returned the result to that caller, the receipt is marked read, so the result is not delivered twice. If the control tower finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
+Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message contains the actual status, job ID, warnings and a bounded result/error preview. It is not a new task and never wakes an agent. When `wait`, the Codex queue or the host's own background `agentmux wait --host <id>` already returned the result to that caller, the receipt is marked read, so the result is not delivered twice; a `wait` that times out marks the jobs that had ended. `agentmux wait` without `--host`, as a person types it, prints results and marks nothing. If the control tower finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
 
-Managed workers wait up to 45 seconds in the call (below the 60-second tool timeout of common MCP clients) and then call `wait` until the job finishes. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
+The `wait` tool blocks up to 45 seconds per call by default (below the 60-second tool timeout of common MCP clients); call it again until the job finishes. `agentmux wait` that times out exits 1 and prints the command to run again. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
 
 There is no separate AgentMux user-facing monitor or session UI.
 
@@ -200,7 +199,6 @@ agentmux tray uninstall | start
 | `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json` and `agents.json` sit in its folder) |
 | `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job |
 | `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads |
-| `AGENTMUX_CLAUDE_CHANNEL=1` | Push results to Claude Code as channel events (set by `setup --claude-channel`) |
 | `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) |
 | `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH` | Absolute provider executable overrides |
 | `AGENTMUX_E2E_DELAY_MS`, `AGENTMUX_E2E_TIMEOUT_MS` | Pacing and timeout of the real-provider smoke run |

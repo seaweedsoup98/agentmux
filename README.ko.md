@@ -93,7 +93,7 @@ AGY한테 테스트 스위트를 프로파일링해서 느린 곳을 알려 달�
 | 유지하는 native session | `thread_id` | `session_id` | `conversation_id` |
 | Host일 때 결과가 오는 방법 | 같은 thread에 대기열 메시지 | 백그라운드 `agentmux wait` 명령 | 백그라운드 `agentmux wait` 명령 |
 
-Claude Code는 channel event로 결과를 받을 수도 있습니다(직접 켜야 함). Managed worker와 그 밖의 MCP client는 tool 호출 안에서 결과를 기다립니다. 기본값으로 worker는 다른 worker를 만들 수 없으며, 필요하면 `agentmux agents worker-spawn on`으로 켤 수 있습니다.
+그 밖의 MCP client와 `codex exec`는 작업 id를 곧바로 받고 `wait`로 결과를 받습니다. Claude Code에서 백그라운드 wait를 한 번에 승인하려면 허용 규칙 `Bash(agentmux wait:*)`를 추가하세요. PATH의 `agentmux`가 MCP 서버와 같은 설치이면 명령이 `agentmux wait`로 시작합니다. 기본값으로 worker는 다른 worker를 만들 수 없으며, 필요하면 `agentmux agents worker-spawn on`으로 켤 수 있습니다.
 
 **모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Setup이 각 agent를 기본 모델과 그 모델이 지원하는 thought level로 등록합니다. Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. 기본값은 나중에 CLI나 Windows tray에서 바꿀 수 있습니다.
 
@@ -149,7 +149,7 @@ agentmux agents set-default codex --model "6 luna" --thought medium
 
 ## 문서 (영문)
 
-- [Install](docs/install.md): 설치 방법, native plugin, Claude Code channel, 로컬 checkout
+- [Install](docs/install.md): 설치 방법, native plugin, 백그라운드 wait 승인, 로컬 checkout
 - [Reference](docs/reference.md): tool, 결과 전달, 모델, 메시지, CLI, 환경 변수
 - [Access and safety](docs/access.md): provider별 access mode, worker 권한, worktree
 - [Operations](docs/operations.md): doctor, 복구, 한도, 업그레이드, tray, 실제 provider 검증

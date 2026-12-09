@@ -98,7 +98,7 @@ test('two actual MCP stdio clients exchange named mail and receive terminal resu
     // which is then not repeated in the inbox.
     const launched=await a.call<{job:string;status:string;continuation:string;wait_command:string}>('spawn',{provider:'codex',prompt:'test',cwd,access:'read-only'});
     assert.equal(launched.continuation,'background');
-    assert.match(launched.wait_command,/ wait --state ".+" j_/);
+    assert.match(launched.wait_command,/ wait --host h_\w+ --state ".+" j_/);
     const woken=execSync(launched.wait_command,{encoding:'utf8',timeout:60_000});
     assert.match(woken,/finished/);assert.equal(JSON.parse(woken.trim().split(/\r?\n/)[1]).response,'confirmed');
     const done=await a.call<{jobs:{job:string;status:string}[]}>('wait',{job_ids:[launched.job],timeout_ms:0});

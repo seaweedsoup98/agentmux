@@ -132,14 +132,9 @@ All three native plugins bundle the orchestration skill and pin their matching p
 agentmux plugins install --hosts codex antigravity --replace-mcp
 ```
 
-## Claude Code channel (optional)
+## Approving the background wait in Claude Code
 
-By default Claude Code receives results through a background `agentmux wait` command (see [How results arrive](reference.md#how-results-arrive)). To receive them as channel events instead (research preview, opt-in):
-
-```bash
-agentmux setup --hosts claude --claude-channel
-claude --dangerously-load-development-channels server:agentmux
-```
+Claude Code receives results through a background `agentmux wait` command (see [How results arrive](reference.md#how-results-arrive)) and may ask before running it. Add the allow rule `Bash(agentmux wait:*)` to approve it once. The command starts with `agentmux wait` when the first `agentmux` on your PATH is the same install as the MCP server; otherwise it names that install's `node` and entry file.
 
 ## Windows tray (optional)
 
