@@ -8,8 +8,8 @@ import { doctorProviders, isBrokenProvider, type ProviderHealth } from './doctor
 import { legacyBackups, removeOwned } from './install/files.js';
 import { HOST_LABELS, sharedConfigPaths } from './install/host-config.js';
 import {
-  agyWorkerItem, backupsItem, createInstallContext, hostItems,
-  type InstallContext, type InstallItem, type ItemChange,
+  agyWorkerItem, backupsItem, createInstallContext, hostItems, mcpItems, statuslineItem, trayItem,
+  type InstallContext, type InstallItem, type ItemChange, type ItemCheck,
 } from './install/items.js';
 import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type Launch, type RuntimeSpec } from './install/launch.js';
 import { hostsToRestart, type HostProcess } from './install/report.js';
@@ -37,6 +37,9 @@ export interface SetupOptions {
   trayAutostart?: boolean;
   /** Register the installed agents (default true). */
   registerAgents?: boolean;
+  /** Update only what is installed: hosts with an AgentMux entry or plugin, and items that are
+   * outdated or broken. Nothing missing is installed, no agent is registered, and nothing is asked. */
+  refresh?: boolean;
   /** For tests: the registry, shortcut and tray process, the platform, the state file and the prompts. */
   windows?: WindowsShell;
   platform?: NodeJS.Platform;
@@ -74,9 +77,9 @@ export interface SetupResult {
 export async function runSetup(options: SetupOptions = {}): Promise<SetupResult> {
   const providers = await doctorProviders();
   const installed = providers.filter((item) => item.installed && !isBrokenProvider(item)).map((item) => item.provider);
-  const prompter = options.prompter ?? makePrompter(!options.yes && Boolean(input.isTTY && output.isTTY));
+  const refresh = Boolean(options.refresh);
+  const prompter = options.prompter ?? makePrompter(!refresh && !options.yes && Boolean(input.isTTY && output.isTTY));
   try {
-    const selectedHosts = options.hosts ?? await selectHosts(installed, Boolean(options.yes), prompter);
     const launch = currentLaunch();
     const runtime = options.runtime ?? await resolveRuntimeSpec(launch);
     const homeDir = options.homeDir ?? homedir();
@@ -95,9 +98,19 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
       changes.push(change);
       return change;
     };
+    const check = (item: InstallItem) => item.check(ctx).catch((error): ItemCheck => ({ state: 'unknown', detail: message(error) }));
+    // --refresh applies an item only when it is outdated or broken; one checked just before, so an
+    // item another one rewrote (Codex env_vars after its MCP entry) is seen as it is now.
+    const stale = async (item: InstallItem) => ['outdated', 'broken'].includes((await check(item)).state);
+    const apply = refresh
+      ? async (item: InstallItem): Promise<ItemChange> => (await stale(item)) ? record(item) : { status: 'unchanged', detail: 'up to date or not installed' }
+      : record;
+    const selectedHosts = options.hosts ?? (refresh
+      ? await hostsWithAgentmux(installed, check)
+      : await selectHosts(installed, Boolean(options.yes), prompter));
 
     const actions: SetupAction[] = [];
-    for (const host of selectedHosts) actions.push(await configureHost(host, providers.find((p) => p.provider === host), ctx, record));
+    for (const host of selectedHosts) actions.push(await configureHost(host, providers.find((p) => p.provider === host), ctx, apply));
     // A CLI that is installed but fails to start is shown, and left unconfigured.
     for (const broken of providers.filter((p) => isBrokenProvider(p) && !selectedHosts.includes(p.provider))) {
       actions.push({ host: broken.provider, status: 'skipped', method: broken.provider === 'antigravity' ? 'config' : 'cli', detail: brokenDetail(broken) });
@@ -109,16 +122,24 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
     }
     // AGY workers start the AgentMux server AGY's own config names and use the read-only profile,
     // whether or not AGY was chosen as a host (B5).
-    if (installed.includes('antigravity') && !selectedHosts.includes('antigravity') && options.registerAgents !== false) {
-      extras.push(extra('Antigravity workers', await record(agyWorkerItem)));
+    if (installed.includes('antigravity') && !selectedHosts.includes('antigravity') && (refresh || options.registerAgents !== false)) {
+      const workers = await apply(agyWorkerItem);
+      if (!refresh || workers.status !== 'unchanged') extras.push(extra('Antigravity workers', workers));
     }
-    if (options.registerAgents !== false) {
+    if (!refresh && options.registerAgents !== false) {
       extras.push(...(await setupAgents(installed, prompter, dryRun, providers)).map((a) => ({ ...a, item: 'Agent ' + a.item })));
     }
     let readiness = await setupReadiness(!dryRun, options.homeDir);
-    const statusline = await setupClaudeStatusline(prompter, ctx, options.claudeStatusline, readiness.find((r) => r.kind === 'claude'), record);
+    const statusline = refresh
+      ? await refreshExtra('Claude quota', statuslineItem, apply)
+      : await setupClaudeStatusline(prompter, ctx, options.claudeStatusline, readiness.find((r) => r.kind === 'claude'), record);
     if (statusline) extras.push(statusline);
-    const tray = await setupTray(prompter, ctx, { want: options.tray, autostart: options.trayAutostart, yes: Boolean(options.yes) }, (change) => changes.push(change));
+    let tray: ExtraAction | undefined;
+    if (!refresh) tray = await setupTray(prompter, ctx, { want: options.tray, autostart: options.trayAutostart, yes: Boolean(options.yes) }, (change) => changes.push(change));
+    else if (ctx.platform === 'win32' && await stale(trayItem)) {
+      // No autostart is given, so the tray keeps its value; a new executable stops the old tray first.
+      tray = extra('Tray', await record({ ...trayItem, apply: (c) => trayItem.apply(c, { start: true }) }));
+    }
     if (tray) extras.push(tray);
     if (statusline?.status === 'done') readiness = await setupReadiness(!dryRun, options.homeDir);
 
@@ -148,6 +169,18 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   } finally {
     prompter.close();
   }
+}
+
+/** For --refresh: the installed hosts that have an AgentMux entry or the native plugin. */
+async function hostsWithAgentmux(installed: ProviderName[], check: (item: InstallItem) => Promise<ItemCheck>): Promise<ProviderName[]> {
+  const found: ProviderName[] = [];
+  for (const host of installed) if ((await check(mcpItems[host])).state !== 'missing') found.push(host);
+  return found;
+}
+
+async function refreshExtra(label: string, item: InstallItem, apply: (item: InstallItem) => Promise<ItemChange>): Promise<ExtraAction | undefined> {
+  const change = await apply(item);
+  return change.status === 'unchanged' ? undefined : extra(label, change);
 }
 
 /** The items of one host: its MCP entry (or native plugin), skill, Codex env_vars, AGY worker profile. */

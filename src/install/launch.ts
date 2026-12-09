@@ -56,6 +56,15 @@ export function currentLaunch(): Launch {
 /** For tests: act as if launched another way (undefined restores detection). */
 export function overrideLaunch(launch: Launch | undefined): void { override = launch; }
 
+/** How this copy updates: a global npm install (inside a node_modules folder), npx's cache, or a
+ * source checkout (any other folder, `npm link` included), which updates with git. */
+export type InstallKind = 'global' | 'npx' | 'source';
+
+export function installKind(launch = currentLaunch()): InstallKind {
+  if (launch.kind === 'npx') return 'npx';
+  return /[\\/]node_modules[\\/]/i.test(launch.packageRoot) ? 'global' : 'source';
+}
+
 /** The published package spec, pinned to this version. */
 export function packageSpec(launch = currentLaunch()): string {
   return launch.packageName + '@' + launch.version;

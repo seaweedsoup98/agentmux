@@ -35,7 +35,7 @@ export async function runUninstallHandler(args: UninstallArgs, io: CliIo, option
   return result.ok ? EXIT_OK : EXIT_FAILED;
 }
 
-async function confirm(io: CliIo, question: string): Promise<boolean> {
+export async function confirm(io: CliIo, question: string): Promise<boolean> {
   io.stdout(question);
   const lines = createInterface({ input: io.stdin ?? process.stdin, terminal: false });
   try {
