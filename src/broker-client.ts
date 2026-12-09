@@ -280,7 +280,7 @@ async function retireOlder(statePath: string, endpoint: string, token: string, r
     'An older AgentMux broker (' + who(response) + ') is ' + (work.length ? 'finishing ' + count(work.length, 'job') : 'busy') +
     ', so this AgentMux ' + agentmuxVersion() + ' host started nothing and left it running.' +
     (work.length ? '\n' + work.join('\n') + '\n' : ' ') +
-    'Retry after that work ends' + (work.length ? ', or stop it with agentmux cancel <job id>' : '') +
+    'Retry after that work ends' + (work.length ? ', or stop it with ' + agentmuxCommand('cancel <job id>') : '') +
     '. Broker log: ' + brokerLogPath());
 }
 
