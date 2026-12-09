@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_STREAM_LINE_CHARS, MAX_STREAM_STDERR_CHARS, ProcessRunner } from '../src/process.js';
 import { runCommand } from '../src/command.js';
 import { writeFakeCommand } from './helpers.js';
+
+/** Inside some sandboxes (AGY's on Windows) taskkill fails with "The user name or password is
+ * incorrect", so nothing can end a process tree there. */
+function taskkillEndsProcesses(): boolean {
+  const probe = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore', windowsHide: true });
+  const result = spawnSync('taskkill', ['/pid', String(probe.pid), '/t', '/f'], { stdio: 'ignore', windowsHide: true });
+  probe.kill();
+  return result.status === 0;
+}
 
 test('streaming decoding preserves split UTF-8 in stdout and stderr', async () => {
   const runner = new ProcessRunner();
@@ -33,7 +43,7 @@ test('execution deadline terminates a running process and reports timeout', asyn
 });
 
 test('Windows cancellation terminates the command shim and its descendants', {
-  skip: process.platform !== 'win32',
+  skip: process.platform !== 'win32' || (!taskkillEndsProcesses() && 'taskkill cannot end processes here'),
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentmux-process-tree-'));
   const runner = new ProcessRunner();
@@ -200,4 +210,37 @@ test('buffered mode still enforces output cap for non-turn commands', async () =
   }, undefined, { maxOutputChars: 1024, timeoutMs: 5000 });
   assert.match(result.failure ?? '', /exceeded/);
   assert.equal(runner.activeCount(), 0);
+});
+
+test('a run ends soon after the process exits even when a process it started keeps the output open', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-process-held-'));
+  const runner = new ProcessRunner();
+  let holder: number | undefined;
+  try {
+    // The holder inherits stdout and stderr and outlives the command by a minute. It is detached:
+    // on Windows, Node otherwise ends its children when it exits.
+    await writeFakeCommand(root, 'leaver', [
+      '#!/usr/bin/env node',
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      "const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit', detached: true });",
+      "writeFileSync('holder.pid', String(holder.pid));",
+      'holder.unref();',
+      "console.log('done');",
+    ].join('\n'));
+    const command = join(root, process.platform === 'win32' ? 'leaver.cmd' : 'leaver');
+    const started = Date.now();
+    const result = await runner.run('held', { command, args: [], cwd: root }, undefined, 30_000);
+    holder = Number(await readFile(join(root, 'holder.pid'), 'utf8'));
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.timedOut, false);
+    assert.match(result.stdout, /done/);
+    assert.match(result.stderr, /stopped reading output 2 s after the process exited/);
+    assert.ok(Date.now() - started < 15_000, 'the run waited for the process holding the output');
+  } finally {
+    if (holder) {
+      try { process.kill(holder); } catch { /* Already gone. */ }
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

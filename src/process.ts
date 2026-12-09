@@ -6,6 +6,8 @@ import type { CommandSpec, ProcessResult } from './types.js';
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
 export const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024;
 export const MAX_STREAM_STDERR_CHARS = 64 * 1024;
+/** How long output may stay open after the process itself has exited. */
+export const PIPE_GRACE_MS = 2000;
 
 export interface ProcessRunOptions {
   timeoutMs?: number;
@@ -223,10 +225,35 @@ export class ProcessRunner {
         reject(error);
       });
 
+      // 'close' waits for every holder of the output pipes. A descendant that outlives the
+      // process (a background helper, or a tree taskkill could not end, as in AGY's sandbox)
+      // would hold them open forever. Once the process has exited, read what is already
+      // buffered, then stop. Time spent paused for our own line handlers does not count.
+      let pipesHeld = false;
+      let exitTimer: NodeJS.Timeout | undefined;
+      const stopReadingAfterExit = (): void => {
+        if (settled) return;
+        if (draining) {
+          exitTimer = setTimeout(stopReadingAfterExit, PIPE_GRACE_MS);
+          return;
+        }
+        pipesHeld = true;
+        stdoutStream.destroy();
+        stderrStream.destroy();
+      };
+      child.once('exit', () => {
+        exitTimer = setTimeout(stopReadingAfterExit, PIPE_GRACE_MS);
+      });
+
       child.once('close', (exitCode, signal) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(exitTimer);
+        if (pipesHeld) {
+          stderr = (stderr + '\nAgentMux stopped reading output ' + PIPE_GRACE_MS / 1000 +
+            ' s after the process exited: a process it started still held the output open.').trim();
+        }
         this.active.delete(jobId);
         if (stream) {
           if (droppingLine) {
