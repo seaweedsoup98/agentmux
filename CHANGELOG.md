@@ -17,6 +17,7 @@
 - Updated Claude quota setup guidance across `doctor`, readiness, the tray snapshot, and the `providers` tool to explain `agentmux usage claude-statusline install` and piping to `agentmux usage capture-claude --quiet` from a custom statusline script.
 - `agentmux agents list` now shows when a stored default thought level was cleared because it was invalid for the current model.
 - Replaced internal labels in CLI output with plain descriptions: usage windows show as `5-hour` and `weekly` (with Antigravity pool names like `Gemini` and `Claude/GPT`), `current-shell` shows as `broker off (starts when needed)`, and transports (`acp`, `app-server`, `cli`) include short descriptions.
+- `agentmux doctor` now shows the git version. Worktree isolation needs git 2.40 or later: an older git is `✗`, and a missing git is `-` because only worktree isolation uses it.
 - `agentmux doctor` and `agentmux agents check` now exit `1` when a check is `✗` (problem) and `0` when checks only have `✓`, `?`, or `-`. `agents` commands keep exit code `3` when a choice is needed, and `--json` output adds a `state` field per check while keeping all existing fields.
 
 ### The command line is stricter and easier to read

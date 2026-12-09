@@ -8,12 +8,14 @@ import {
   statuslineText,
 } from '../claude-statusline.js';
 import {
+  doctorGit,
   doctorHosts,
   doctorProviders,
   hostCheckState,
   isBrokenProvider,
   providerCheckState,
   type CheckState,
+  type GitHealth,
   type HostHealth,
 } from '../doctor.js';
 import { installNativePlugins } from '../plugin-install.js';
@@ -44,13 +46,24 @@ export function parseHostsOption(rawValues: readonly string[] | undefined): Prov
 
 export interface DoctorCheck {
   id: string;
-  category: 'provider' | 'host' | 'agent' | 'broker';
+  category: 'provider' | 'host' | 'agent' | 'broker' | 'git';
   target?: string;
   name: string;
   state: CheckState;
   detail: string;
   checkedAt?: string;
   step?: string;
+}
+
+/** Git matters only for worktree isolation: missing is optional, too old is a problem. */
+function gitDoctorCheck(git: GitHealth): DoctorCheck {
+  const state: CheckState = !git.installed ? 'na' : git.supported ? 'ok' : 'problem';
+  const detail = !git.installed
+    ? 'not installed (needed only for worktree isolation)'
+    : git.supported
+      ? (git.version ?? 'installed')
+      : (git.version ? git.version + ': ' : '') + (git.error ?? 'worktree isolation needs git ' + git.requiredVersion + ' or later');
+  return { id: 'git', category: 'git', name: 'git', state, detail };
 }
 
 export function formatExecutionEnvironment(env: string): string {
@@ -180,11 +193,14 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
     .map((p) => p.provider);
   const readiness = await checkReadiness({ statePath: store.path, providers: localProviders, probeUsage: false });
   const checks = buildDoctorChecks(providers, hosts, readiness, executionEnvironment, brokerNote);
+  const git = await doctorGit();
+  const gitCheck = gitDoctorCheck(git);
+  checks.push(gitCheck);
   const exitCode = checks.some((c) => c.state === 'problem') ? EXIT_FAILED : EXIT_OK;
   if (args.json) {
     io.stdout(
       JSON.stringify(
-        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote, readiness, checks },
+        { providers, hosts, executionEnvironment, localProviders, pathDifferences, brokerNote, git, readiness, checks },
         null,
         2,
       ) + '\n',
@@ -193,6 +209,7 @@ export async function runDoctorHandler(args: { json: boolean; usage: boolean }, 
   }
   printDoctor(io, providers, hosts);
   io.stdout('\nExecution environment: ' + formatExecutionEnvironment(executionEnvironment) + '\n');
+  io.stdout(checkMark(gitCheck.state) + ' Git: ' + gitCheck.detail + '\n');
   if (brokerNote) io.stdout('? Broker diagnostic: ' + brokerNote + '\n');
   if (pathDifferences.length) {
     io.stdout(
