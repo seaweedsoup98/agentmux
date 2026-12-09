@@ -14,6 +14,7 @@ import { redactDiagnostic } from './compatibility.js';
 import { createInstallContext, trayItem, type InstallContext } from './install/items.js';
 import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } from './install/launch.js';
 import { TRAY_EXE, trayInstallDir } from './install/tray.js';
+import { snapshotUpdate } from './install/update.js';
 import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { JobRuntime } from './runtime.js';
@@ -137,7 +138,8 @@ async function providerHealth(store: StateStore, usage: boolean, notes: string[]
   return await local.providers(options);
 }
 
-export async function traySnapshot(options: { usage?: boolean } = {}) {
+/** `startUpdateCheck` is for tests: what starts the background update check when the cached one is stale. */
+export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?: () => void } = {}) {
   const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
   const regPath = registryPath(store.path);
   const notes: string[] = [];
@@ -197,6 +199,8 @@ export async function traySnapshot(options: { usage?: boolean } = {}) {
     sessions,
     failures,
     notes,
+    // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
+    update: await snapshotUpdate(currentLaunch(), options.startUpdateCheck),
   };
 }
 

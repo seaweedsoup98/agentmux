@@ -45,6 +45,8 @@ agentmux setup
 
 Setup changes only what is out of date and stops an idle broker of the older version. Then fully quit and reopen your hosts.
 
+`agentmux update` does both from a global install: it installs the latest version, then runs that version's `setup --refresh`, which updates only what is already installed (`agentmux update --check` only looks).
+
 ### Uninstall
 
 ```powershell
@@ -153,6 +155,8 @@ Writable workers that run in parallel are isolated in Git worktrees; the host re
 ## Windows tray
 
 `agentmux tray install` adds a right-click menu with status, warnings, remaining quota and registration per provider. It never dispatches work or approves anything. See [docs/operations.md](docs/operations.md#windows-tray).
+
+When a newer AgentMux is published, the menu shows **Update to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
 
 ## Troubleshooting
 

@@ -40,6 +40,7 @@ import {
 import { formatCommandHelp, formatRootHelp } from './help.js';
 import { runStatusHandler } from './status.js';
 import { runUninstallHandler } from './uninstall.js';
+import { runUpdateHandler } from './update.js';
 import { matchCommandPath } from './parser.js';
 import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
 
@@ -228,6 +229,11 @@ export const CLI_TABLE: CommandTable = {
           aliases: ['tray-autostart'],
           description: 'Start the Windows tray on sign-in (Windows only)',
         },
+        {
+          name: 'refresh',
+          type: 'boolean',
+          description: 'Update only what is installed and out of date, and ask nothing (agentmux update runs it)',
+        },
       ],
       examples: [
         'agentmux setup --hosts codex,antigravity',
@@ -245,6 +251,7 @@ export const CLI_TABLE: CommandTable = {
             tray: ctx.options.tray as boolean | undefined,
             autostart: ctx.options.autostart as boolean | undefined,
             agents: ctx.options.agents as boolean | undefined,
+            refresh: ctx.options.refresh === true,
           },
           ctx.io,
         ),
@@ -268,6 +275,35 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) =>
         runDoctorHandler(
           { json: ctx.options.json === true, usage: ctx.options.usage === true },
+          ctx.io,
+        ),
+    },
+    {
+      path: ['update'],
+      summary: 'Update a global install to the latest AgentMux, then refresh what setup installed',
+      description:
+        'Asks npm for the latest published version (npm view @jiho.ko/agentmux dist-tags.latest, with your npm config). ' +
+        'With --check it only shows the running and latest versions and how AgentMux was launched; the answer is kept for 6 hours. ' +
+        'Without it, from a global install, it runs npm install -g with that version, then setup --refresh of the new version, ' +
+        'which updates only what is installed and out of date. It asks first; without a terminal only --yes updates. ' +
+        'npx runs whatever version you name, and a source checkout updates with git, so neither is updated. Exits 0 when already up to date.',
+      options: [
+        { name: 'check', type: 'boolean', description: 'Only show whether a newer version is published' },
+        { name: 'refresh', type: 'boolean', description: 'With --check: ask npm now instead of using the answer from the last 6 hours' },
+        { name: 'yes', type: 'boolean', short: 'y', description: 'Update without asking' },
+        { name: 'pause', type: 'boolean', hidden: true, description: 'Wait for Enter at the end (the tray\'s console window)' },
+        JSON_OPTION,
+      ],
+      examples: ['agentmux update --check', 'agentmux update', 'agentmux update --yes'],
+      run: (ctx) =>
+        runUpdateHandler(
+          {
+            check: ctx.options.check === true,
+            refresh: ctx.options.refresh === true,
+            yes: ctx.options.yes === true,
+            json: ctx.options.json === true,
+            pause: ctx.options.pause === true,
+          },
           ctx.io,
         ),
     },

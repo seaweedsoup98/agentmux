@@ -170,8 +170,10 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 ```text
 agentmux                 Start the MCP stdio server
 agentmux setup [--hosts <list>] [--yes] [--dry-run]   MCP and skills for installed hosts, register each agent, show readiness
+agentmux setup --refresh [--dry-run]   Update only what is installed and out of date; asks nothing
 agentmux status [--json]   What is installed, the broker, hosts to restart; exits 1 when an item is outdated or broken
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
+agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
 agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
 agentmux agents probe <kind> [--transport <name>]   Read the live model catalog (no prompt is sent)

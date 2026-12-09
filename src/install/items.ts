@@ -162,7 +162,9 @@ export const statuslineItem: InstallItem = {
   host: 'claude',
   async check(ctx) {
     let setting;
-    try { setting = await statuslineSetting(ctx.runtime, ctx.homeDir); } catch (error) { return { state: 'broken', detail: message(error), path: claudeSettingsFile(ctx.homeDir) }; }
+    // An unreadable settings.json says nothing about whether AgentMux set the statusline: unknown, not
+    // broken, so `setup --refresh` (which updates outdated and broken items) leaves it alone.
+    try { setting = await statuslineSetting(ctx.runtime, ctx.homeDir); } catch (error) { return { state: 'unknown', detail: 'cannot read ' + claudeSettingsFile(ctx.homeDir) + ': ' + message(error), path: claudeSettingsFile(ctx.homeDir) }; }
     const path = setting.file;
     if (setting.kind === 'own') return { state: 'installed', detail: 'feeds Claude quota to this AgentMux', path };
     if (setting.kind === 'own-outdated') return { state: 'outdated', detail: 'runs ' + setting.command + ', not this AgentMux', path };

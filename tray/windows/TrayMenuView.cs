@@ -18,6 +18,7 @@ namespace AgentMux.Tray
         private readonly ToolStripSeparator _sessionsSep;
         private readonly ToolStripSeparator _actionsSep;
         private readonly ToolStripMenuItem _agents;
+        private readonly ToolStripMenuItem _updateItem;
         private readonly ToolStripMenuItem _refreshItem;
         private readonly ToolStripMenuItem _autostart;
         private readonly ToolStripMenuItem _quit;
@@ -45,6 +46,7 @@ namespace AgentMux.Tray
         public Action<string, bool> OnAgentSetEnabled;
         public Action OnRegisterClick;
         public Action OnSettingsClick;
+        public Action OnUpdateClick;
         public Action OnRefreshClick;
         public Action OnAutostartClick;
         public Action OnQuitClick;
@@ -61,6 +63,7 @@ namespace AgentMux.Tray
             _sessionsSep = new ToolStripSeparator { Available = false };
             _actionsSep = new ToolStripSeparator();
             _agents = new ToolStripMenuItem("Agents");
+            _updateItem = new ToolStripMenuItem("Update", null, (s, e) => OnUpdateClick?.Invoke()) { Available = false };
             _refreshItem = new ToolStripMenuItem("Refresh", null, (s, e) => OnRefreshClick?.Invoke());
             _autostart = new ToolStripMenuItem("Start with Windows", null, (s, e) => OnAutostartClick?.Invoke());
             _quit = new ToolStripMenuItem("Quit", null, (s, e) => OnQuitClick?.Invoke());
@@ -85,6 +88,7 @@ namespace AgentMux.Tray
                 _sessionsSep,
                 _actionsSep,
                 _agents,
+                _updateItem,
                 _refreshItem,
                 _autostart,
                 _quit,
@@ -196,6 +200,8 @@ namespace AgentMux.Tray
                     (item, index) => SetText(item, EscapeMenuText(model.SessionLines[index])));
 
                 SetEnabled(_agents, model.AgentsMenuEnabled);
+                SetAvailable(_updateItem, model.UpdateVersion != null);
+                if (model.UpdateVersion != null) SetText(_updateItem, EscapeMenuText("Update to " + model.UpdateVersion + "…"));
                 SetEnabled(_refreshItem, model.RefreshEnabled);
                 SetText(_refreshItem, EscapeMenuText(model.RefreshText));
 

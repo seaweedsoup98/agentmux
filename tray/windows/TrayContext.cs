@@ -35,6 +35,9 @@ namespace AgentMux.Tray
         private bool _firstSnapshotPending = true;
         private bool _exiting;
         private bool _refreshAllRunning;
+        private bool _updateRunning;
+        /// <summary>The newest version a balloon was shown for, in this tray's memory.</summary>
+        private string _notifiedUpdate;
         private Task _activeRefresh;
         private bool _activeRefreshHasUsage;
         private bool _queuedRefresh;
@@ -78,6 +81,7 @@ namespace AgentMux.Tray
                 OnAgentSetEnabled = async (kind, enable) => await SetAgentEnabledAsync(kind, enable),
                 OnRegisterClick = () => OpenTrayDialog("register", "Register agent", () => new RegisterDialog(this)),
                 OnSettingsClick = () => OpenTrayDialog("settings", "Agent settings", () => new SettingsDialog(this)),
+                OnUpdateClick = async () => await UpdateAsync(),
                 OnRefreshClick = async () => await RefreshAllAsync(),
                 OnAutostartClick = ToggleAutostart,
                 OnQuitClick = () => ExitThread(),
@@ -314,6 +318,7 @@ namespace AgentMux.Tray
                 Snapshot = result.Json;
                 LastError = null;
                 Notify(result.Json, suppressBalloons: isFirstAttempt);
+                NotifyUpdate(result.Json);
             }
             else
             {
@@ -412,6 +417,15 @@ namespace AgentMux.Tray
             Balloon(fresh.Count == 1 ? "AgentMux job failed" : "AgentMux jobs failed", text, ToolTipIcon.Error);
         }
 
+        /// <summary>One balloon the first time each newer version is seen.</summary>
+        private void NotifyUpdate(Dictionary<string, object> snapshot)
+        {
+            var version = TrayModel.AvailableUpdate(snapshot);
+            if (version == null || version == _notifiedUpdate) return;
+            _notifiedUpdate = version;
+            Balloon("AgentMux " + version + " is available", "Choose Update to " + version + " in the AgentMux menu.", ToolTipIcon.Info);
+        }
+
         private void Balloon(string title, string text, ToolTipIcon icon)
         {
             if (_exiting || _smokeLog != null) return;
@@ -455,6 +469,55 @@ namespace AgentMux.Tray
             }
             if (!_exiting) await RefreshAsync();
             return result;
+        }
+
+        /// <summary>Asks `update --check --json` whether this AgentMux can update itself, confirms, then
+        /// starts `update --yes` in a console window of its own. That run's setup restarts the tray.</summary>
+        private async Task UpdateAsync()
+        {
+            if (_exiting || _cli == null || _updateRunning) return;
+            _updateRunning = true;
+            try
+            {
+                const string title = "AgentMux — Update";
+                var check = await _cli.RunAsync(TimeSpan.FromSeconds(60), "update", "--check", "--json");
+                if (_exiting) return;
+                var json = check.Json;
+                var error = J.Str(json, "error");
+                if (json == null || !string.IsNullOrEmpty(error))
+                {
+                    _dialogs.ShowMessage(null, title, "Could not check for a newer AgentMux", string.IsNullOrEmpty(error) ? DialogHost.FormatCliError(check) : error, MessageBoxIcon.Warning);
+                    return;
+                }
+                var current = J.Str(json, "current") ?? "?";
+                var latest = J.Str(json, "latest") ?? "?";
+                if (!J.Bool(json, "available"))
+                {
+                    _dialogs.ShowMessage(null, title, "AgentMux " + current + " is up to date", "The latest published version is " + latest + ".", MessageBoxIcon.Information);
+                    await RefreshAsync();
+                    return;
+                }
+                if (!J.Bool(json, "canUpdate"))
+                {
+                    _dialogs.ShowMessage(null, title, "AgentMux " + latest + " is available", J.Str(json, "reason") ?? "This AgentMux cannot update itself.", MessageBoxIcon.Information);
+                    return;
+                }
+                var confirmed = _dialogs.Confirm(
+                    null,
+                    title,
+                    "Update AgentMux " + current + " to " + latest + "?" + Environment.NewLine + Environment.NewLine +
+                    "A console window runs npm install -g, then the new version's setup --refresh. Setup restarts this tray. " +
+                    "When it is done, fully quit and reopen your hosts.",
+                    "Update",
+                    MessageBoxIcon.Question);
+                if (!confirmed || _exiting) return;
+                if (!_cli.StartVisible(out var startError, "update", "--yes", "--pause"))
+                    _dialogs.ShowMessage(null, title, "Could not start the update", startError, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                _updateRunning = false;
+            }
         }
 
         private async Task RefreshAllAsync()

@@ -366,14 +366,21 @@ export async function runSetupHandler(
     tray?: boolean;
     autostart?: boolean;
     agents?: boolean;
+    refresh?: boolean;
   },
   io: CliIo,
 ): Promise<number> {
+  if (args.refresh) {
+    const chosen = [args.hosts?.length ? '--hosts' : '', args.claudeStatusline !== undefined ? '--claude-statusline' : '',
+      args.tray !== undefined ? '--tray' : '', args.autostart !== undefined ? '--autostart' : '', args.agents !== undefined ? '--agents' : ''].filter(Boolean);
+    if (chosen.length) throw new UsageError('--refresh updates only what is installed and takes no choices: drop ' + chosen.join(', '));
+  }
   const hosts = parseHostsOption(args.hosts);
   const result = await runSetup({
     hosts,
     dryRun: args.dryRun,
     yes: args.yes,
+    ...(args.refresh ? { refresh: true } : {}),
     ...(args.claudeChannel !== undefined ? { claudeChannel: args.claudeChannel } : {}),
     ...(args.claudeStatusline !== undefined ? { claudeStatusline: args.claudeStatusline } : {}),
     ...(args.tray !== undefined ? { tray: args.tray } : {}),

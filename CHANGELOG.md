@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Update from the CLI and the tray
+- `agentmux update` installs the latest version from a global install (`npm install -g`), then runs the new version's `setup --refresh`. It asks first; without a terminal only `--yes` updates. From npx or a source checkout it says why not and exits 1.
+- `agentmux update --check` shows the running and latest versions and how AgentMux was launched. npm's answer is kept in `~/.agentmux/update-check.json` for 6 hours; `--refresh` asks again.
+- `agentmux setup --refresh` updates only what is installed and out of date, asks nothing and installs nothing new. The tray keeps its autostart setting, and agent registrations stay as they are.
+- The tray snapshot has an `update` field, read from the cached check only. The tray shows **Update to x.y.z** above Refresh, with one balloon per new version; it confirms, then runs `agentmux update --yes` in a console window.
+
 ## 0.7.0
 
 ### Upgrading from 0.6
