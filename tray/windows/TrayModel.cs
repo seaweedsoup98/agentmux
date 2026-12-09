@@ -112,6 +112,8 @@ namespace AgentMux.Tray
         public string SettingsText { get; }
         public bool SettingsEnabled { get; }
         public string SettingsTooltip { get; }
+        /// <summary>The newer version to offer ("Update to x.y.z"), or null.</summary>
+        public string UpdateVersion { get; }
 
         private TrayModel(
             TrayConnectionState connectionState,
@@ -132,7 +134,8 @@ namespace AgentMux.Tray
             string registerTooltip,
             string settingsText,
             bool settingsEnabled,
-            string settingsTooltip)
+            string settingsTooltip,
+            string updateVersion)
         {
             ConnectionState = connectionState;
             IconState = iconState;
@@ -153,6 +156,17 @@ namespace AgentMux.Tray
             SettingsText = settingsText;
             SettingsEnabled = settingsEnabled;
             SettingsTooltip = settingsTooltip;
+            UpdateVersion = updateVersion;
+        }
+
+        /// <summary>The snapshot's update field: the latest version when it is newer, otherwise null
+        /// (also when the check failed or has not run yet).</summary>
+        public static string AvailableUpdate(Dictionary<string, object> snapshot)
+        {
+            var update = J.Obj(snapshot, "update");
+            if (update == null || !J.Bool(update, "available")) return null;
+            var latest = J.Str(update, "latest");
+            return string.IsNullOrEmpty(latest) ? null : latest;
         }
 
         public static TrayModel Build(
@@ -248,7 +262,8 @@ namespace AgentMux.Tray
                 registerTooltip,
                 settingsText,
                 settingsEnabled,
-                settingsTooltip);
+                settingsTooltip,
+                cliAvailable ? AvailableUpdate(snapshot) : null);
         }
 
         private static List<TrayWarningItem> BuildWarningItems(

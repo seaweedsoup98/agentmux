@@ -186,6 +186,36 @@ namespace AgentMux.Tray
             return result;
         }
 
+        /// <summary>Runs AgentMux in a console window of its own and does not wait for it: no pipe, no
+        /// handle and no working directory of the tray's is kept, so the window outlives the tray
+        /// (an update's setup stops this tray and starts the new one). The window stays open until
+        /// a key is pressed, so its output can be read.</summary>
+        public bool StartVisible(string title, out string error, params string[] args)
+        {
+            error = null;
+            var line = string.Join(" ", new[] { _command }.Concat(_baseArgs).Concat(args.Where(a => a != null)).Select(Quote));
+            // /s: cmd removes only the outer quotes and runs the rest as written.
+            var psi = new ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                "/d /s /c \"title " + title + " & " + line + " & echo. & pause\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = false,
+                WorkingDirectory = _cwd ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            };
+            foreach (var pair in _env) psi.EnvironmentVariables[pair.Key] = pair.Value;
+            try
+            {
+                using (Process.Start(psi)) { }
+                return true;
+            }
+            catch (Exception e)
+            {
+                error = "Could not start " + _command + ": " + e.Message;
+                return false;
+            }
+        }
+
         private static void KillTree(int pid)
         {
             try
