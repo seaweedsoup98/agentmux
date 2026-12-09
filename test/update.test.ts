@@ -32,6 +32,7 @@ async function fakeNpm(): Promise<Npm> {
   await writeFile(latest, '0.8.0');
   const newSetup = "require('fs').appendFileSync(" + JSON.stringify(log) + ", 'setup ' + JSON.stringify([process.argv[1]].concat(process.argv.slice(2))) + String.fromCharCode(10)); console.log('the new setup ran');";
   await writeFakeCommand(bin, 'npm', [
+    '#!/usr/bin/env node',
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     'const args = process.argv.slice(2);',
