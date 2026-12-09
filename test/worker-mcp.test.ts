@@ -47,6 +47,30 @@ test('worker-mcp is a preference in settings.json and never creates agents.json'
   }
 });
 
+test('worker-spawn is a preference in settings.json and never creates agents.json', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'agentmux-worker-spawn-'));
+  try {
+    assert.equal((await cli(home, 'agents', 'list', '--json')).json.workerSpawn, false);
+
+    const on = await cli(home, 'agents', 'worker-spawn', 'on', '--json');
+    assert.equal(on.code, 0);
+    assert.equal(on.json.workerSpawn, true);
+    assert.equal(existsSync(join(home, 'agents.json')), false, 'agents.json would switch every provider to registered-only mode');
+    assert.equal(JSON.parse(await readFile(join(home, 'settings.json'), 'utf8')).workerSpawn, true);
+    assert.equal((await cli(home, 'agents', 'list', '--json')).json.workerSpawn, true);
+
+    const off = await cli(home, 'agents', 'worker-spawn', 'off', '--json');
+    assert.equal(off.code, 0);
+    assert.equal(off.json.workerSpawn, false);
+    assert.equal(JSON.parse(await readFile(join(home, 'settings.json'), 'utf8')).workerSpawn, undefined);
+    assert.equal((await cli(home, 'agents', 'list', '--json')).json.workerSpawn, false);
+
+    assert.equal((await cli(home, 'agents', 'worker-spawn', 'invalid', '--json')).code, 2);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test('the Claude worker MCP config is rewritten only when it changes and comes back after deletion', async () => {
   const home = await mkdtemp(join(tmpdir(), 'agentmux-worker-mcp-'));
   const statePath = join(home, 'state.json');

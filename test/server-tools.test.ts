@@ -3,10 +3,15 @@ import test from 'node:test';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { brief, buildServer } from '../src/server.js';
+import { AgentManager } from '../src/manager.js';
+import { StateStore } from '../src/state.js';
+import { settingsPath, updateSettings } from '../src/worker-mcp.js';
 import type { AgentJob } from '../src/types.js';
-import type { AgentManager } from '../src/manager.js';
 
 const done: AgentJob = {
   id: 'j_1', agentId: 'a_1', status: 'succeeded', createdAt: '2026-12-07T00:00:00.000Z', provider: 'codex',
@@ -22,9 +27,12 @@ test('a finished job is reported as its outcome without runtime plumbing', () =>
 async function connect(manager: Partial<AgentManager>, clientName = 'test', revision: '2025-11-25' | '2026-07-28' = '2025-11-25') {
   const stdin = new PassThrough(), stdout = new PassThrough();
   const lines = createInterface({ input: stdout });
-  const messages: Array<{ id?: number; result?: { tools?: Array<{ name: string }>; content?: Array<{ text: string }>; isError?: boolean } }> = [];
+  const messages: Array<{ id?: number; result?: { tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>; content?: Array<{ text: string }>; isError?: boolean } }> = [];
   lines.on('line', line => messages.push(JSON.parse(line)));
-  const server = serveStdio(() => buildServer({ attachMcp() {}, ...manager } as unknown as AgentManager), { transport: new StdioServerTransport(stdin, stdout) });
+  const resolved = typeof (manager as AgentManager).attachMcp === 'function'
+    ? (manager as AgentManager)
+    : ({ attachMcp() {}, ...manager } as unknown as AgentManager);
+  const server = serveStdio(() => buildServer(resolved), { transport: new StdioServerTransport(stdin, stdout) });
   let next = 0;
   async function request(method: string, params: Record<string, unknown>) {
     const id = ++next;
@@ -52,15 +60,66 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test', revi
   return { request, close };
 }
 
-test('the tool list stays small', async () => {
+test('the tool list stays small and annotates read-only host tools', async () => {
   const client = await connect({});
   try {
     const { tools } = await client.request('tools/list', {});
     assert.deepEqual(tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'providers',
       'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
+    const readOnlyTools = tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort();
+    assert.deepEqual(readOnlyTools, ['inbox', 'list', 'providers', 'wait']);
     assert.ok(JSON.stringify(tools).length < 8000, 'tool schemas cost ' + JSON.stringify(tools).length + ' characters');
     assert.ok(!JSON.stringify(tools).includes('"$schema"'), 'no tool repeats the $schema line');
   } finally { await client.close(); }
+});
+
+test('worker server exposes only message_send and inbox by default, and spawn tools when workerSpawn is on', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-worker-tools-'));
+  const statePath = join(root, 'state.json');
+  const store = new StateStore(statePath);
+  const now = new Date().toISOString();
+  await store.transaction((s) => {
+    s.agents.a_w1 = {
+      id: 'a_w1',
+      provider: 'claude',
+      cwd: root,
+      access: 'read-only',
+      status: 'running',
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+
+  const workerDefault = await AgentManager.create(store, 'a_w1');
+  const defaultClient = await connect(workerDefault);
+  let workerEnabled: AgentManager | undefined;
+  let enabledClient: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    const defaultList = await defaultClient.request('tools/list', {});
+    assert.deepEqual(defaultList.tools!.map(t => t.name).sort(), ['inbox', 'message_send']);
+    assert.deepEqual(
+      defaultList.tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort(),
+      ['inbox', 'message_send'],
+    );
+
+    await updateSettings(settingsPath(statePath), (s) => { s.workerSpawn = true; });
+    workerEnabled = await AgentManager.create(store, 'a_w1');
+    enabledClient = await connect(workerEnabled);
+    const enabledList = await enabledClient.request('tools/list', {});
+    assert.deepEqual(enabledList.tools!.map(t => t.name).sort(), ['inbox', 'kill', 'list', 'message_send', 'providers',
+      'recover', 'send', 'session_register', 'spawn', 'spawn_many', 'wait', 'workspace']);
+    assert.deepEqual(
+      enabledList.tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort(),
+      ['inbox', 'list', 'message_send', 'providers', 'wait'],
+    );
+    assert.ok(JSON.stringify(enabledList.tools).length < 8000, 'worker tool schemas cost ' + JSON.stringify(enabledList.tools).length + ' characters');
+  } finally {
+    await enabledClient?.close();
+    await workerEnabled?.shutdown();
+    await defaultClient.close();
+    await workerDefault.shutdown();
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
 });
 
 test('spawn returns at once with the way the result will reach the host', async () => {

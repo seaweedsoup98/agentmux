@@ -14,6 +14,7 @@ export type WorkerMcp = 'agentmux' | 'user';
 export interface AgentmuxSettings {
   version: 1;
   workerMcp?: Partial<Record<ProviderName, WorkerMcp>>;
+  workerSpawn?: boolean;
 }
 
 export function settingsPath(statePath: string): string {
@@ -49,6 +50,10 @@ export async function updateSettings<T>(path: string, mutate: (settings: Agentmu
 
 export async function workerMcpMode(statePath: string, provider: ProviderName): Promise<WorkerMcp> {
   return (await loadSettings(settingsPath(statePath))).workerMcp?.[provider] ?? 'agentmux';
+}
+
+export async function workerSpawnEnabled(statePath: string): Promise<boolean> {
+  return (await loadSettings(settingsPath(statePath))).workerSpawn === true;
 }
 
 /** The AgentMux MCP server a worker launches: this very build, so workers never run another

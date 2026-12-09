@@ -17,14 +17,19 @@ import { CHANNEL_CAPABILITY, HostPush, waitCommand, type CallMeta, type Continua
 export const INLINE_WAIT_MS = 45_000;
 
 const INSTRUCTIONS =
-  'When the user names Codex, Claude Code, AGY or Antigravity as a subagent, reviewer or worker, use AgentMux spawn, not a native subagent or shell command. ' +
+  'Use AgentMux only when the user names AgentMux or another coding agent (Codex, Claude Code, AGY / Antigravity) as a worker, reviewer or subagent; when they do, use AgentMux spawn, not a native subagent or shell command. ' +
+  'Do not use AgentMux just because parallel work might help. ' +
   'spawn, spawn_many and send return at once with job ids; the result comes to you, so do not poll. The reply\'s continuation says how: ' +
   '"background": run wait_command as a background shell command (Claude Code: Bash with run_in_background; AGY: run_command that goes async), then keep working or end your turn; you are woken with the results when it exits. ' +
   '"queue": the result arrives as a new message in this conversation when the job ends; keep working or end your turn. ' +
   '"push": the result arrives as a channel event; tell the user what was dispatched and end your turn (if none arrives, call inbox). ' +
   '"wait": call wait with the job ids until they finish. ' +
-  'Use read-only access for reviews and analysis. Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
+  'Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
+  'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
   'Report the worker\'s actual outcome, not only the job status. Workers message their parent with message_send to "parent".';
+
+const WORKER_INSTRUCTIONS =
+  'You are an AgentMux worker. Use message_send to "parent" to report back and inbox to read messages.';
 
 function clean<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== '')) as Partial<T>;
@@ -151,10 +156,15 @@ const spawnItem = Object.fromEntries(
 
 export function buildServer(manager: AgentManager): McpServer {
   manager.attachMcp();
+  // A worker gets only messaging unless worker spawning is on (decision 2).
+  const isWorker = Boolean(manager.isWorker);
+  const fullTools = !isWorker || Boolean(manager.workerSpawn);
+  // Claude plan mode allows only MCP tools marked read-only; --allowedTools does not open others.
+  const readOnly = { annotations: { readOnlyHint: true } };
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
   const server = new McpServer(
     { name: 'agentmux', version },
-    { capabilities: { experimental: { [CHANNEL_CAPABILITY]: {} } }, instructions: INSTRUCTIONS },
+    { capabilities: { experimental: { [CHANNEL_CAPABILITY]: {} } }, instructions: fullTools ? INSTRUCTIONS : WORKER_INSTRUCTIONS },
   );
   // Arguments that fail the input schema never reach a handler: the SDK reports them through this
   // method, so they take the same shape as every other tool error.
@@ -212,6 +222,37 @@ export function buildServer(manager: AgentManager): McpServer {
   // The model and thought level the worker was started with (registry defaults apply when none was named).
   const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, worktree: agent.worktreePath });
 
+  server.registerTool('message_send', {
+    // On a worker the server itself keeps the worker inside its access ceiling.
+    ...(isWorker ? readOnly : {}),
+    description: 'Send a message to a worker, to "parent", or to a live named host session.',
+    inputSchema: listed(z.object({
+      to_agent_id: z.string().min(1).describe('Worker or host session id or name, or "parent".'),
+      message: z.string().min(1).max(65_536).describe('The text.'),
+      wake: z.boolean().default(false).describe('Also start a turn of an idle worker. Default: false.'),
+    })),
+  }, async ({ to_agent_id, message: body, wake }) => {
+    try {
+      const sent = await manager.messageSend(to_agent_id, body, wake);
+      return text(clean({ id: sent.message.id, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError }));
+    } catch (error) { return failure(error); }
+  });
+
+  server.registerTool('inbox', {
+    ...readOnly,
+    description: 'Read your unread messages (marked read).',
+    inputSchema: listed(z.object({
+      wait_ms: z.number().int().min(0).max(60_000).default(0).describe('Long-poll up to this. Default: 0.'),
+      include_read: z.boolean().default(false).describe('Also show read ones (newest 50). Default: false.'),
+    })),
+  }, async ({ wait_ms, include_read }, ctx) => {
+    try {
+      return text((await manager.inbox({ unreadOnly: !include_read, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(message));
+    } catch (error) { return failure(error); }
+  });
+
+  if (!fullTools) return server;
+
   server.registerTool('spawn', {
     description: 'Use when the user names Codex, Claude Code or AGY (Antigravity) as a worker, reviewer or subagent. Returns at once; continuation says how the result reaches you.',
     inputSchema: listed(z.object(spawnItem)),
@@ -261,6 +302,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('wait', {
+    ...readOnly,
     description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result.',
     inputSchema: listed(z.object({
       job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
@@ -271,6 +313,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('list', {
+    ...readOnly,
     description: 'List your workers and named host sessions (alive: host still connected).',
     inputSchema: listed(z.object({})),
   }, async () => {
@@ -308,32 +351,6 @@ export function buildServer(manager: AgentManager): McpServer {
     } catch (error) { return failure(error); }
   });
 
-  server.registerTool('message_send', {
-    description: 'Send a message to a worker, to "parent", or to a live named host session.',
-    inputSchema: listed(z.object({
-      to_agent_id: z.string().min(1).describe('Worker or host session id or name, or "parent".'),
-      message: z.string().min(1).max(65_536).describe('The text.'),
-      wake: z.boolean().default(false).describe('Also start a turn of an idle worker. Default: false.'),
-    })),
-  }, async ({ to_agent_id, message: body, wake }) => {
-    try {
-      const sent = await manager.messageSend(to_agent_id, body, wake);
-      return text(clean({ id: sent.message.id, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError }));
-    } catch (error) { return failure(error); }
-  });
-
-  server.registerTool('inbox', {
-    description: 'Read your unread messages (marked read).',
-    inputSchema: listed(z.object({
-      wait_ms: z.number().int().min(0).max(60_000).default(0).describe('Long-poll up to this. Default: 0.'),
-      include_read: z.boolean().default(false).describe('Also show read ones (newest 50). Default: false.'),
-    })),
-  }, async ({ wait_ms, include_read }, ctx) => {
-    try {
-      return text((await manager.inbox({ unreadOnly: !include_read, markRead: true, waitMs: wait_ms, signal: ctx.mcpReq.signal })).map(message));
-    } catch (error) { return failure(error); }
-  });
-
   server.registerTool('session_register', {
     description: 'Only when the user asks to talk with an independently opened host: give this session a name others can message. Taking the name of an exited session reattaches its mailbox.',
     inputSchema: listed(z.object({
@@ -347,6 +364,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('providers', {
+    ...readOnly,
     description: 'Registered agents (defaults, models, effort levels), install, sign-in, cooldowns and quota. No model calls.',
     inputSchema: listed(z.object({
       refresh: z.boolean().optional().describe('Check again. Default: false.'),

@@ -93,7 +93,7 @@ AGY한테 테스트 스위트를 프로파일링해서 느린 곳을 알려 달�
 | 유지하는 native session | `thread_id` | `session_id` | `conversation_id` |
 | Host일 때 결과가 오는 방법 | 같은 thread에 대기열 메시지 | 백그라운드 `agentmux wait` 명령 | 백그라운드 `agentmux wait` 명령 |
 
-Claude Code는 channel event로 결과를 받을 수도 있습니다(직접 켜야 함). Managed worker와 그 밖의 MCP client는 tool 호출 안에서 결과를 기다립니다. 어떤 worker든 provider와 상관없이 자기 worker를 만들 수 있습니다.
+Claude Code는 channel event로 결과를 받을 수도 있습니다(직접 켜야 함). Managed worker와 그 밖의 MCP client는 tool 호출 안에서 결과를 기다립니다. 기본값으로 worker는 다른 worker를 만들 수 없으며, 필요하면 `agentmux agents worker-spawn on`으로 켤 수 있습니다.
 
 **모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Setup이 각 agent를 기본 모델과 그 모델이 지원하는 thought level로 등록합니다. Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. 기본값은 나중에 CLI나 Windows tray에서 바꿀 수 있습니다.
 
@@ -120,16 +120,18 @@ agentmux agents set-default codex --model "6 luna" --thought medium
 - MCP server는 host와 함께 시작됩니다. 작은 local broker가 job을 맡으므로 host를 닫아도 작업이 계속되고, 할 일이 없으면 종료됩니다.
 - Tool은 12개, 정의는 약 2k 토큰이고 응답은 짧은 JSON입니다.
 - Worker에게 보내는 후속 요청은 같은 native 대화를 이어 갑니다.
-- Worker는 자기 worker를 최대 4단계까지 만들 수 있으며, 부모보다 높은 access로 실행되지 않습니다.
+- 기본값으로 worker에는 `message_send`와 `inbox`만 열립니다. `agentmux agents worker-spawn on`을 켜면 최대 2단계까지 자기 worker를 만들 수 있으며, 부모보다 높은 access로 실행되지 않습니다.
 - Job, 메시지, 결과는 로컬 state 파일에 저장됩니다. AgentMux는 provider credential을 저장하지 않습니다.
 
 ## Access와 안전
 
 | `access` | Worker가 할 수 있는 일 |
 | --- | --- |
-| `read-only` | workspace 읽기와 검색, AgentMux 호출 |
-| `workspace-write` (기본값) | workspace 안의 수정까지. 명령 실행은 각 provider의 sandbox 규칙을 따름 |
+| `read-only` | workspace 읽기와 검색, AgentMux 호출 (Claude와 Antigravity는 명령을 실행할 수 없어 `git`도 불가) |
+| `workspace-write` (기본값) | workspace 안의 수정까지. 명령 실행은 각 provider의 규칙을 따름 |
 | `full` | 모든 작업, 묻지 않음 |
+
+`read-only` Claude worker는 파일을 읽고 검색할 수 있지만 명령을 실행할 수 없어 `git`도 쓸 수 없습니다. Claude worker는 사용자의 Claude 권한 허용(allow) 규칙을 따릅니다. Windows에서는 Claude와 Codex worker 모두 OS sandbox가 없습니다.
 
 **Worker는 승인을 기다리지 않습니다.** 각 provider는 level에 맞춰 묻지 않는 자체 모드로 실행됩니다. 그래도 물으면 AgentMux가 위 규칙대로 바로 답합니다. `full`보다 낮으면 workspace 밖 작업, sandbox 탈출, 다른 MCP server의 tool은 거부되고, 거부 내역은 job의 warnings에 남습니다. Worker 승인 때문에 누구에게도 묻지 않습니다.
 

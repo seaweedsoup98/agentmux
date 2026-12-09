@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Tighter worker defaults, read-only tools, and named-only triggering
+- Orchestration skills and server instructions now ask hosts to use AgentMux only when you name AgentMux or another coding agent (Codex, Claude Code, or Antigravity) as a worker, reviewer, or subagent—not simply because parallel work might help—and remind hosts to include diffs or exact file paths in review requests for read-only workers since read-only workers cannot run `git`.
+- Managed workers now see only `message_send` and `inbox` by default instead of all 12 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
+- Added MCP `readOnlyHint: true` annotations to read-only tools (`wait`, `list`, `inbox`, and `providers` on hosts, plus `message_send` and `inbox` on workers) so read-only Claude Code workers in plan mode can receive and send messages.
+- The Antigravity `agentmux-readonly` agent profile now includes `list_dir`, `grep_search`, and `find_by_name` alongside `read_file` while keeping command execution and file modifications disabled.
+- An Antigravity (ACP) turn that ends with an empty or whitespace-only answer after AgentMux refused a permission request is now recorded as failed (`PERMISSION_REQUIRED`) instead of `succeeded`, with the refusal warnings preserved.
+- The READMEs now say that a read-only Claude worker can read and search files but cannot run commands or `git`, that Claude workers follow your own permission allow rules, and that Windows has no OS sandbox for Claude or Codex workers.
+
 ### A run ends when its process ends
 - A worker run could wait forever after the provider CLI had exited if a process it started still held the output open. On Windows the timeout could not help, because the process it stops had already exited. This happened whenever `taskkill` could not end the process tree, for example inside Antigravity's sandbox: AgentMux's own tests hung there, and Antigravity then asked to leave its sandbox and was refused. AgentMux now reads the output that is already buffered and stops reading 2 seconds after the process exits. The job's stderr says when this happened.
 

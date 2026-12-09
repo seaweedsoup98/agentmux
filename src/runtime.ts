@@ -506,13 +506,18 @@ export class JobRuntime {
     await flusher.close();
     const sessionMismatch = !firstRun && Boolean(result.nativeSessionId && selected.nativeSessionId && result.nativeSessionId !== selected.nativeSessionId);
     if (result.nativeSessionId && !sessionMismatch) checkpoint = { ...checkpoint, nativeSessionId: result.nativeSessionId };
-    checkpoint = { ...checkpoint, ...(flusher.text ? { partialResponse: redactDiagnostic(flusher.text, 65536) } : {}), toolActivity: checkpoint.toolActivity || flusher.toolActivity, updatedAt: new Date().toISOString() };
+    checkpoint = { ...checkpoint, ...(flusher.text.trim() ? { partialResponse: redactDiagnostic(flusher.text, 65536) } : {}), toolActivity: checkpoint.toolActivity || flusher.toolActivity, updatedAt: new Date().toISOString() };
     const completed = !sessionMismatch && !result.error && !result.canceled && !result.timedOut && result.stopReason === 'end_turn' && Boolean(checkpoint.nativeSessionId);
     const quota = completed ? replyQuotaFailure(selected.provider, result.response) : undefined;
-    const ok = completed && !quota;
+    const denialWarnings = flusher.denialWarnings();
+    const emptyAfterRefusal = completed && !quota && !(result.response ?? flusher.text ?? '').trim() && denialWarnings.length > 0
+      ? makeFailure('PERMISSION_REQUIRED', 'execution', 'runtime', 'Turn ended with no answer after AgentMux refused: ' + flusher.deniedActions().join('; '))
+      : undefined;
+    const ok = completed && !quota && !emptyAfterRefusal;
     let failure: ProviderFailure | undefined;
     if (!ok) {
       if (quota) failure = quota;
+      else if (emptyAfterRefusal) failure = emptyAfterRefusal;
       else if (sessionMismatch) failure = makeFailure('PROTOCOL_MISMATCH','execution','runtime','Agent returned a different native session ID during resume');
       else if (result.timedOut) failure = makeFailure('EXECUTION_TIMEOUT','execution','runtime','Native turn exceeded its deadline');
       else if (result.errorKind === 'model') failure = makeFailure('MODEL_UNAVAILABLE','execution','runtime',result.error ?? 'Model could not be selected');
@@ -529,7 +534,7 @@ export class JobRuntime {
       const canceled = Boolean(job.cancelRequestedAt || agent.status === 'stopped');
       job.response = failure ? checkpoint.partialResponse : result.response ?? checkpoint.partialResponse;
       job.stderr = !ok && result.stderr.trim() ? redactDiagnostic(result.stderr, 8192) : undefined;
-      const warnings = [...flusher.denialWarnings(), ...runWarnings, ...result.configWarnings];
+      const warnings = [...denialWarnings, ...runWarnings, ...result.configWarnings];
       if (warnings.length) job.warnings = warnings.slice(0, 8);
       if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
       if (failure && !canceled) {
@@ -759,6 +764,10 @@ class NativeUpdateFlusher {
     if (!answer.allowed && this.denials.length < 5) this.denials.push(label + ' (' + answer.reason + ')');
     this.schedule();
     return answer.decision;
+  }
+
+  deniedActions(): readonly string[] {
+    return this.denials;
   }
 
   denialWarnings(): string[] {

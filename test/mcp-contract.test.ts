@@ -14,6 +14,7 @@ import { AgentManager } from '../src/manager.js';
 import { NeedsInputError, resolveSelection } from '../src/model-policy.js';
 import { buildServer, needsInputInstruction, toolErrorPayload } from '../src/server.js';
 import { StateStore } from '../src/state.js';
+import { settingsPath, updateSettings } from '../src/worker-mcp.js';
 import type { ExecutionController } from '../src/types.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -591,6 +592,7 @@ test('8. spawn joins an existing team by name or id, and send to self returns SE
     await waitTerminal(hostMgr, w1.data.job);
     await waitTerminal(hostMgr, w2.data.job);
 
+    await updateSettings(settingsPath(store.path), (s) => { s.workerSpawn = true; });
     const w1Mgr = await AgentManager.create(store, w1.data.agent);
     const w1Client = await connect(w1Mgr);
     try {
