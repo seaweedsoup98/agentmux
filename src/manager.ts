@@ -30,6 +30,7 @@ import type { EventsOptions, InboxOptions, WaitOptions } from './manager/mail.js
 export type { SpawnOptions, TeamCreateOptions } from './manager/spawn.js';
 export type { RecoverOptions } from './manager/turns.js';
 export type { InboxOptions, EventsOptions } from './manager/mail.js';
+export type { WorkspaceApplyOptions, WorkspaceDiffOptions } from './manager/worktrees.js';
 
 export interface DelegationListOptions {
   teamId?: string;
@@ -186,19 +187,23 @@ export class AgentManager {
     return mail.acknowledgeMessages(this.ctx, messageIds);
   }
 
-  workspaceStatus(agentId: string) {
+  async workspaceStatus(agentId: string) {
+    await this.reconcile();
     return worktrees.workspaceStatus(this.ctx, agentId);
   }
 
-  workspaceDiff(agentId: string) {
-    return worktrees.workspaceDiff(this.ctx, agentId);
+  async workspaceDiff(agentId: string, options?: worktrees.WorkspaceDiffOptions) {
+    await this.reconcile();
+    return worktrees.workspaceDiff(this.ctx, agentId, options);
   }
 
-  workspaceApply(agentId: string) {
-    return worktrees.workspaceApply(this.ctx, agentId);
+  async workspaceApply(agentId: string, options?: worktrees.WorkspaceApplyOptions) {
+    await this.reconcile();
+    return worktrees.workspaceApply(this.ctx, agentId, options);
   }
 
-  workspaceCleanup(agentId: string, force?: boolean) {
+  async workspaceCleanup(agentId: string, force?: boolean) {
+    await this.reconcile();
     return worktrees.workspaceCleanup(this.ctx, agentId, force);
   }
 

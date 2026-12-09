@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
-import { doctorProviders } from '../src/doctor.js';
+import { doctorGit, doctorProviders } from '../src/doctor.js';
 import { parseHostList, runSetup } from '../src/setup.js';
 import { writeFakeCommand } from './helpers.js';
 
@@ -434,6 +434,41 @@ process.exit(2);
     assert.equal(result.ok, false);
     assert.match(result.actions[0]?.detail ?? '', /Cannot safely update/);
     assert.equal(await readFile(configPath, 'utf8'), '{ invalid json');
+  } finally {
+    process.env.PATH = previousPath;
+  }
+});
+
+test('doctorGit checks minimum Git 2.40 requirement', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-doctor-git-'));
+  const bin = join(root, 'bin');
+  await mkdir(bin);
+
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + dirname(process.execPath);
+  try {
+    const missing = await doctorGit();
+    assert.equal(missing.installed, false);
+    assert.equal(missing.supported, false);
+    assert.equal(missing.requiredVersion, '2.40');
+
+    await writeFakeCommand(bin, 'git', `#!/usr/bin/env node
+console.log('git version 2.39.5');
+`);
+    const tooOld = await doctorGit();
+    assert.equal(tooOld.installed, true);
+    assert.equal(tooOld.supported, false);
+    assert.equal(tooOld.version, '2.39.5');
+    assert.match(tooOld.error ?? '', /2\.40/);
+
+    await writeFakeCommand(bin, 'git', `#!/usr/bin/env node
+console.log('git version 2.40.1.windows.1');
+`);
+    const supported = await doctorGit();
+    assert.equal(supported.installed, true);
+    assert.equal(supported.supported, true);
+    assert.equal(supported.version, '2.40.1');
+    assert.equal(supported.error, undefined);
   } finally {
     process.env.PATH = previousPath;
   }

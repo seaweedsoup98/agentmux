@@ -8,6 +8,7 @@ import { discoverExecutable } from './discovery.js';
 import { jsonObject, redactDiagnostic } from './compatibility.js';
 import type { ProviderName } from './types.js';
 import { hostAgentmuxTarget, type HostAgentmuxTarget } from './host-targets.js';
+import { isSupportedGitVersion, MIN_GIT_VERSION, parseGitVersion } from './workspace.js';
 
 export type AuthState = 'ready' | 'required' | 'unknown' | 'not_applicable';
 export type ProviderState = 'ready' | 'installed' | 'auth_required' | 'missing' | 'unhealthy';
@@ -322,4 +323,63 @@ async function advertisedCapabilities(provider: ProviderName, executable: string
   return Object.fromEntries(Object.entries(flags).map(([name, token]) => [
     name, !recognized ? 'unknown' : output.includes(token) ? 'advertised' : 'not_advertised',
   ]));
+}
+
+export interface GitHealth {
+  installed: boolean;
+  supported: boolean;
+  version?: string;
+  requiredVersion: string;
+  error?: string;
+}
+
+export async function doctorGit(): Promise<GitHealth> {
+  const requiredVersion = `${MIN_GIT_VERSION.major}.${MIN_GIT_VERSION.minor}`;
+  const result = await runCommand('git', ['--version'], {
+    timeoutMs: VERSION_TIMEOUT_MS,
+    maxOutput: 16 * 1024,
+  });
+  if (result.error) {
+    return {
+      installed: false,
+      supported: false,
+      requiredVersion,
+      error: redactDiagnostic(result.error),
+    };
+  }
+  if (result.timedOut || result.exitCode !== 0) {
+    return {
+      installed: true,
+      supported: false,
+      requiredVersion,
+      error: result.timedOut
+        ? 'Timed out while running git --version'
+        : redactDiagnostic(result.stderr || result.stdout || 'Exited with code ' + result.exitCode),
+    };
+  }
+
+  const line = firstLine(result.stdout || result.stderr) ?? '';
+  const parsed = parseGitVersion(line);
+  if (!parsed) {
+    return {
+      installed: true,
+      supported: false,
+      version: line ? redactDiagnostic(line, 160) : undefined,
+      requiredVersion,
+      error: `Could not parse git version (requires ${requiredVersion} or later for worktrees)`,
+    };
+  }
+
+  const supported = isSupportedGitVersion(parsed);
+  return {
+    installed: true,
+    supported,
+    version: parsed.display,
+    requiredVersion,
+    ...(supported
+      ? {}
+      : {
+          error: `Git ${requiredVersion} or later is required for isolated worktrees (found ${parsed.display})`,
+        }),
+  };
 }
