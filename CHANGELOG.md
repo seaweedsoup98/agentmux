@@ -35,7 +35,7 @@
 
 ### Tighter worker defaults, read-only tools, and named-only triggering
 - Orchestration skills and server instructions now ask hosts to use AgentMux only when you name AgentMux or another coding agent (Codex, Claude Code, or Antigravity) as a worker, reviewer, or subagent—not simply because parallel work might help—and remind hosts to include diffs or exact file paths in review requests for read-only workers since read-only workers cannot run `git`.
-- Managed workers now see only `message_send` and `inbox` by default instead of all 12 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
+- Managed workers now see only `message_send` and `inbox` by default instead of all 13 tools. Turn worker spawning back on with `agentmux agents worker-spawn on` (`off` restores the default); when enabled, nesting depth is now capped at 2 levels instead of 4.
 - Added MCP `readOnlyHint: true` annotations to read-only tools (`wait`, `list`, `inbox`, and `providers` on hosts, plus `message_send` and `inbox` on workers) so read-only Claude Code workers in plan mode can receive and send messages.
 - The Antigravity `agentmux-readonly` agent profile now includes `list_dir`, `grep_search`, and `find_by_name` alongside `read_file` while keeping command execution and file modifications disabled.
 - An Antigravity (ACP) turn that ends with an empty or whitespace-only answer after AgentMux refused a permission request is now recorded as failed (`PERMISSION_REQUIRED`) instead of `succeeded`, with the refusal warnings preserved.

@@ -4,7 +4,7 @@ import type { CommandSpec } from './types.js';
 
 export const CANCEL_COMMAND: CommandSpec = {
   path: ['cancel'],
-  summary: 'Stop a running turn; the worker stays',
+  summary: 'Stop a turn; the worker stays',
   description:
     'Stops one job, or the running turn of a worker given by id or name, and waits up to 10 seconds for it to end. ' +
     'The worker stays: its next turn continues the same native session. It never starts a broker.',

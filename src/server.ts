@@ -267,7 +267,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('spawn_many', {
-    description: 'Like spawn, for up to 16 workers in parallel (concurrent writers get separate worktrees). Use when the user names Codex, Claude Code or AGY (Antigravity) as workers.',
+    description: 'Like spawn, for up to 16 workers in parallel. Use when the user names Codex, Claude Code or AGY (Antigravity) as workers.',
     inputSchema: listed(z.object({
       agents: z.array(z.object(spawnFields)).min(1).max(16).describe('Each takes the arguments of spawn.'),
       wake: z.enum(['all', 'each']).optional().describe('"background" continuation: wake once when all end, or as each ends. Default: all.'),
@@ -336,7 +336,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('cancel', {
-    description: 'Stop a running turn. The worker stays; send continues its session.',
+    description: 'Stop a turn; the worker stays.',
     inputSchema: listed(z.object({ job_id: z.string().min(1).describe('Job id, or worker id or name.') })),
   }, async ({ job_id }) => {
     try {
@@ -346,7 +346,7 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('kill', {
-    description: 'Stop a worker for good, with the workers it started. Waits up to 10 s.',
+    description: 'Stop a worker and those it started, for good.',
     inputSchema: listed(z.object({ agent_id: z.string().min(1).describe('Worker id or name.') })),
   }, async ({ agent_id }) => {
     try {
@@ -357,9 +357,9 @@ export function buildServer(manager: AgentManager): McpServer {
   });
 
   server.registerTool('recover', {
-    description: 'Recover a failed, blocked or canceled job: retry (only if it never started), resume (same session) or handoff (new session). Set effects_checked after inspecting what it did.',
+    description: 'Continue a failed, blocked or canceled job: retry (never started), resume or handoff (new session).',
     inputSchema: listed(z.object({
-      job_id: z.string().min(1).describe('Job id, or a worker id or name (its blocked or latest job).'),
+      job_id: z.string().min(1).describe('Job id, or worker id or name.'),
       mode: z.enum(['retry', 'resume', 'handoff']).describe('How to recover.'),
       prompt: z.string().min(1).max(65536).optional().describe('The remaining work; required for resume. Default: the original task.'),
       provider: providerInput.optional().describe('Required for handoff. Default: none.'),
