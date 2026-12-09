@@ -122,6 +122,11 @@ test('an AGY reply that ends with its quota notice is a quota failure with the r
   assert.equal(failure?.safeToRetry, false);
   // Work done earlier in the same turn does not hide the notice on the last line.
   assert.equal(replyQuotaFailure('antigravity', 'Edited src/a.ts.\n' + notice, now)?.code, 'QUOTA_EXHAUSTED');
+  // The notice for a model from another vendor (Claude, GPT) has a hyphenated name.
+  const thirdParty = '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h51m38s.';
+  const other = replyQuotaFailure('antigravity', 'I will start by exploring the repo.\n' + thirdParty + '\n', now);
+  assert.equal(other?.code, 'QUOTA_EXHAUSTED');
+  assert.equal(other?.retryAt, new Date(now + (4 * 3600 + 51 * 60 + 38) * 1000).toISOString());
   // No reset time: still a quota failure, retried after the usual backoff.
   assert.equal(replyQuotaFailure('antigravity', '⚠ Individual quota reached.', now)?.retryAt, undefined);
   // Quoting the notice is not hitting it, and other providers report quota their own way.

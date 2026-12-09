@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### AGY's quota notice for Claude and GPT models
+- Antigravity reports an exhausted Claude or GPT quota as "⚠ Third-party quota reached ... Resets in 4h51m38s." AgentMux now treats that reply as a quota failure with its reset time, as it already did for "Individual quota reached", instead of reporting the turn as succeeded.
+
 ### Workers always know their folder, and writers no longer collide
 - `spawn` and `spawn_many` now need an absolute `cwd` when your agent host calls them. Before, a missing `cwd` meant whatever folder the AgentMux server happened to run in. A missing or relative `cwd` is now an `INVALID_INPUT` error that says to pass the absolute project folder; nothing is started or recorded, and one bad item refuses the whole `spawn_many` batch. A worker that starts its own children may still leave `cwd` out: the child uses the parent's folder, and a relative `cwd` is read from there. The orchestration skills and the server instructions tell hosts to pass it.
 - Every `spawn` and `spawn_many` reply, and every worker in `list`, shows the worker's `cwd` (and its `worktree` when it has one).
