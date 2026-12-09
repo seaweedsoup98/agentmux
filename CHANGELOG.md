@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### A run ends when its process ends
+- A worker run could wait forever after the provider CLI had exited if a process it started still held the output open. On Windows the timeout could not help, because the process it stops had already exited. This happened whenever `taskkill` could not end the process tree, for example inside Antigravity's sandbox: AgentMux's own tests hung there, and Antigravity then asked to leave its sandbox and was refused. AgentMux now reads the output that is already buffered and stops reading 2 seconds after the process exits. The job's stderr says when this happened.
+
 ### An Antigravity quota notice is a failure, not a result
 - When Antigravity ends a turn with its "Individual quota reached … Resets in 46m44s" notice, the job is now `blocked` with `QUOTA_EXHAUSTED` and a `retryAt` from the reset time. Before, it was recorded as `succeeded` with the notice as the response. New turns on the same Antigravity model are refused until then, and `recover` continues the blocked worker after the reset. A reply that only quotes the notice still succeeds.
 
