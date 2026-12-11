@@ -15,7 +15,9 @@ import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
-import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath } from './agents.js';
+import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath, type AgentRegistry, type RegisteredAgent } from './agents.js';
+import { catalogFromOtherVersion, ensureCurrentCatalogs } from './agent-upkeep.js';
+import { versionNumber } from './native-version.js';
 import { discoverCommand } from './discovery.js';
 import { answerPermission, type PermissionAnswer } from './permissions.js';
 import { withoutHostSession } from './broker-env.js';
@@ -38,6 +40,8 @@ export type JobRuntimeOptions = QueueDeliveryOptions;
 
 /** How often the execution owner delivers to Codex threads. */
 const DELIVERY_POLL_MS = 1500;
+/** How long providers() waits for a catalog probe after an agent CLI update before answering. */
+const CATALOG_WAIT_MS = 10_000;
 
 export class JobRuntime {
   private scanning = false;
@@ -65,8 +69,33 @@ export class JobRuntime {
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
     const state=await this.store.load();
-    const agentRegistry=await loadRegistry(registryPath(this.store.path)).catch(()=>undefined);
-    const health=await this.registry.all(state, await this.store.usage(state), options, agentRegistry);
+    const path=registryPath(this.store.path);
+    let agentRegistry=await loadRegistry(path).catch(()=>undefined);
+    let health=await this.registry.all(state, await this.store.usage(state), options, agentRegistry);
+    // An agent CLI updated since its catalog was read may offer other models: read it again (no
+    // prompt), then answer from the new catalog.
+    const changedKinds=(list: RuntimeProviderHealth[])=>{
+      const versions=Object.fromEntries(list.map(h=>[h.provider,h.version]));
+      return { versions, kinds: registeredAgents(agentRegistry).filter(a=>catalogFromOtherVersion(a,versions[a.kind])).map(a=>a.kind) };
+    };
+    let changed=changedKinds(health);
+    if(changed.kinds.length){
+      // Health is cached for 30s: a version from before an update would ask for the same probe on
+      // every call until it expires. Read the version again first.
+      for(const kind of changed.kinds)this.registry.invalidate(kind);
+      health=await this.registry.all(state, await this.store.usage(state), {...options,refresh:false}, agentRegistry);
+      changed=changedKinds(health);
+    }
+    if(changed.kinds.length){
+      // A broker request times out at 45s: wait for the probe a little, otherwise answer from the
+      // current catalog and let the probe finish for the next call.
+      const probe=ensureCurrentCatalogs(path,changed.kinds,changed.versions).catch(()=>[]);
+      const finished=await Promise.race([probe.then(()=>true),new Promise<false>(r=>setTimeout(()=>r(false),CATALOG_WAIT_MS).unref())]);
+      if(finished){
+        agentRegistry=await loadRegistry(path).catch(()=>agentRegistry);
+        health=await this.registry.all(state, await this.store.usage(state), {...options,refresh:false}, agentRegistry);
+      }
+    }
     if(!options.usage)return health;
     return Promise.all(health.map(async item=>{
       if(item.provider==='claude'||!item.executable||!item.installed||item.auth==='required')return item;
@@ -367,7 +396,7 @@ export class JobRuntime {
         return;
       }
       if (selected.transport && selected.transport !== 'cli') {
-        await this.executeNative(selected, request, probe.executable!, checkpoint);
+        await this.executeNative(selected, request, probe.executable!, checkpoint, probe.version);
         return;
       }
 
@@ -480,7 +509,7 @@ export class JobRuntime {
   }
 
   /** One turn over a long-lived native transport (ACP or Codex app-server). */
-  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint): Promise<void> {
+  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint, nativeVersion?: string): Promise<void> {
     const { agentId, jobId, prompt, firstRun } = request;
     let checkpoint = launchCheckpoint;
     const kind = selected.transport as 'acp' | 'app-server';
@@ -531,8 +560,10 @@ export class JobRuntime {
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
-      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it.
-      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp]),
+      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it. An
+      // updated agent CLI restarts it too: a running process keeps the old version (Codex installs
+      // releases side by side, AGY renames its old executable).
+      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp, versionNumber(nativeVersion) ?? null]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       ...(kind === 'acp' ? { mode: acpModeFor(selected.provider, selected.access) } : {}),
@@ -613,7 +644,7 @@ export class JobRuntime {
   }
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
-    executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
+    executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
   }> {
     const state=await this.readBeforeLaunch();
     const requested=agent.model??(!agent.nativeSessionId?state.providerDefaults?.[agent.provider]:undefined);
@@ -646,7 +677,7 @@ export class JobRuntime {
     }
     const block = activeBlock(await this.readBeforeLaunch(),agent.provider,model);
     if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code) && (probe.health.auth === 'ready' || agent.provider === 'antigravity'))) return {failure:blockAsPreflight(block)};
-    return { executable:probe.health.executable,model,authMethod:probe.health.authMethod };
+    return { executable:probe.health.executable,model,authMethod:probe.health.authMethod,version:probe.health.version };
   }
 
   /** Only retry state reads before launch, never a model turn. */
@@ -971,4 +1002,8 @@ function automaticSubscriptionSafe(provider: ProviderName): boolean {
       ? ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY']
       : ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GENAI_USE_VERTEXAI'];
   return !forbidden.some(key=>Boolean(process.env[key]));
+}
+
+function registeredAgents(registry: AgentRegistry | undefined): RegisteredAgent[] {
+  return Object.values(registry?.agents ?? {}).filter((a): a is RegisteredAgent => Boolean(a));
 }

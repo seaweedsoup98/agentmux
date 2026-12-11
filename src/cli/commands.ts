@@ -41,6 +41,7 @@ import { formatCommandHelp, formatRootHelp } from './help.js';
 import { runStatusHandler } from './status.js';
 import { runUninstallHandler } from './uninstall.js';
 import { runUpdateHandler } from './update.js';
+import { runAgentsUpdateHandler } from './agents-update.js';
 import { matchCommandPath } from './parser.js';
 import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
 
@@ -472,6 +473,35 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) =>
         runWithCliError(ctx.options.json === true, ctx.io, (out) =>
           agentsRefresh({ kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'update'],
+      summary: 'Update an agent CLI with its own update command, or check for newer versions',
+      description:
+        "Runs the agent's own update command (codex update, claude update, agy update), then reads a registered agent's " +
+        'model list again when its version changed. It refuses while that agent has running or queued jobs. ' +
+        'With --check it only shows the installed and latest versions: Codex and Claude Code are asked of npm ' +
+        '(npm view <package> dist-tags; Claude Code follows its autoUpdatesChannel), and the answer is kept for 6 hours. ' +
+        'Antigravity publishes no version to compare with.',
+      positionals: [{ ...KIND_POSITIONAL, required: false }],
+      options: [
+        { name: 'check', type: 'boolean', description: 'Only show whether newer versions are published' },
+        { name: 'refresh', type: 'boolean', description: 'With --check: ask npm now instead of using the answer from the last 6 hours' },
+        { name: 'pause', type: 'boolean', hidden: true, description: "Wait for Enter at the end (the tray's console window)" },
+        JSON_OPTION,
+      ],
+      examples: ['agentmux agents update --check', 'agentmux agents update codex'],
+      run: (ctx) =>
+        runAgentsUpdateHandler(
+          {
+            ...(ctx.positionals[0] !== undefined ? { kind: ctx.positionals[0] } : {}),
+            check: ctx.options.check === true,
+            refresh: ctx.options.refresh === true,
+            json: ctx.options.json === true,
+            pause: ctx.options.pause === true,
+          },
+          ctx.io,
         ),
     },
     {

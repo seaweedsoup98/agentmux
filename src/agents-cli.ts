@@ -1,6 +1,6 @@
-import { CATALOG_VERSION, catalogCurrent, refreshAgentCatalog } from './agent-upkeep.js';
+import { CATALOG_VERSION, catalogCurrent, refreshAgentCatalog, storeCatalog } from './agent-upkeep.js';
 import { checkReadiness, formatReadiness } from './readiness.js';
-import { knowsModelLevels, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
+import { LEVEL_ORDER, knowsModelLevels, levelName, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
   AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
 } from './agent-catalog.js';
@@ -183,6 +183,7 @@ export async function storeRegistration(path: string, kind: ProviderName, transp
       defaults: { model, ...(thoughtLevel ? { thoughtLevel } : {}) },
       catalog: result.catalog,
       catalogVersion: CATALOG_VERSION,
+      ...(result.nativeVersion ? { nativeVersion: result.nativeVersion } : {}),
       ...(result.agentInfo ? { agentInfo: result.agentInfo } : {}),
       registeredAt: previous?.registeredAt ?? now,
       updatedAt: now,
@@ -226,7 +227,7 @@ function describeListEntry(agent: RegisteredAgent): string {
 }
 
 const ROLE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/;
-const ROLE_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const ROLE_LEVELS = LEVEL_ORDER;
 
 export async function agentsList(out: CliOutput): Promise<number> {
   const path = currentRegistryPath();
@@ -329,9 +330,7 @@ export async function agentsSetDefault(
   const agent = await updateRegistry(path, (reg) => {
     const live = requireAgent(reg, kind);
     if (refreshed) {
-      live.catalog = refreshed.catalog;
-      live.catalogVersion = CATALOG_VERSION;
-      if (refreshed.agentInfo) live.agentInfo = refreshed.agentInfo;
+      storeCatalog(live, refreshed);
     }
     const defaults = { ...live.defaults };
     if (selection.model) defaults.model = selection.model.value;
@@ -466,7 +465,7 @@ export async function agentsRoleDefault(
   const level = args.effort?.trim().toLowerCase();
   if (level !== undefined && !ROLE_LEVELS.includes(level)) {
     throw new CliError('thought_unknown', 'Unknown thought level "' + args.effort + '". Use one of ' + ROLE_LEVELS.join(', '), EXIT_NEEDS_INPUT,
-      { status: 'needs_input', reason: 'thought_unknown', input: args.effort, candidates: ROLE_LEVELS.map((value) => ({ value, name: value })) });
+      { status: 'needs_input', reason: 'thought_unknown', input: args.effort, candidates: ROLE_LEVELS.map((value) => ({ value, name: levelName(value) })) });
   }
   // Role defaults live in agents.json, so setting one before any agent is registered must not
   // create an empty agents.json (which would switch every provider to registered-only mode).
