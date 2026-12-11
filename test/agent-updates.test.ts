@@ -306,3 +306,42 @@ test('agents update --check lists every agent with what to do', async () => {
   await assert.rejects(runAgentsUpdateHandler({ check: false, refresh: false, json: false }, captureIo().io), /Name the agent to update/);
   await assert.rejects(runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: true, json: false }, captureIo().io), /--refresh applies only with --check/);
 });
+
+test('a registered agent whose CLI changed version has its catalog read again, once per version', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-catalog-version-'));
+  const bin = join(root, 'bin');
+  await mkdir(bin, { recursive: true });
+  const versionFile = join(root, 'version.txt');
+  await writeFile(versionFile, '2.1.341');
+  await writeFakeCommand(bin, 'claude', [
+    '#!/usr/bin/env node',
+    "if (process.argv.includes('--version')) { console.log(require('node:fs').readFileSync(" + JSON.stringify(versionFile) + ", 'utf8').trim() + ' (Claude Code)'); process.exit(0); }",
+    'process.exit(9);',
+  ].join('\n'));
+  const path = join(root, 'agents.json');
+  const old = { models: [{ value: 'old-model', name: 'Old' }], thoughtLevels: [], modes: [], current: {}, configIds: {}, observedAt: '2026-01-01T00:00:00.000Z' };
+  await writeFile(path, JSON.stringify({ version: 1, agents: { claude: {
+    id: 'claude', kind: 'claude', enabled: true, transport: 'cli', defaults: { model: 'opus' }, catalog: old, catalogVersion: 2,
+    nativeVersion: '2.1.300', registeredAt: old.observedAt, updatedAt: old.observedAt,
+  } } }));
+  const { ensureCurrentCatalogs } = await import('../src/agent-upkeep.js');
+  const read = async () => JSON.parse(await readFile(path, 'utf8')).agents.claude;
+  await withEnv({ AGENTMUX_CLAUDE_PATH: join(bin, process.platform === 'win32' ? 'claude.cmd' : 'claude') }, async () => {
+    // The same version as recorded: nothing is probed.
+    await ensureCurrentCatalogs(path, undefined, { claude: '2.1.300 (Claude Code)' });
+    assert.equal((await read()).catalog.observedAt, old.observedAt);
+    // Another installed version: read again, and its version recorded.
+    await ensureCurrentCatalogs(path, undefined, { claude: '2.1.341 (Claude Code)' });
+    const after = await read();
+    assert.equal(after.nativeVersion, '2.1.341');
+    assert.ok(after.catalog.models.some((m: { value: string }) => m.value === 'opus'));
+    const firstRead = after.catalog.observedAt;
+    await ensureCurrentCatalogs(path, undefined, { claude: '2.1.341 (Claude Code)' });
+    assert.equal((await read()).catalog.observedAt, firstRead, 'one read per version');
+    // A later update in the same (long-lived) process is noticed too.
+    await writeFile(versionFile, '2.1.345');
+    await new Promise((r) => setTimeout(r, 5));
+    await ensureCurrentCatalogs(path, undefined, { claude: '2.1.345 (Claude Code)' });
+    assert.equal((await read()).nativeVersion, '2.1.345');
+  });
+});
