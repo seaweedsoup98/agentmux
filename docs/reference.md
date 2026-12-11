@@ -181,6 +181,7 @@ agentmux agents register <kind> --model <name> [--effort <level>] [--transport a
 agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]   Change its defaults
 agentmux agents enable|disable|remove|refresh <kind>   Enable, disable, remove, or re-read its catalog
 agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked
+agentmux agents update <kind> | --check [--refresh] [kind]   Run the agent CLI's own update (codex/claude/agy update), or show newer versions
 agentmux agents role-default <role> --effort <level> | --clear   Default effort for a worker role
 agentmux agents worker-mcp <claude|codex> <agentmux|user>   Which MCP servers managed workers load
 agentmux agents worker-spawn <on|off>   Let workers spawn their own workers (default off)

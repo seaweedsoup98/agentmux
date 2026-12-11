@@ -1,5 +1,5 @@
 import { AcpConnection, AcpError, type AcpLaunch } from '../acp/connection.js';
-import type { AgentCatalog, CatalogChoice } from '../acp/catalog.js';
+import { levelName, levelRank, type AgentCatalog, type CatalogChoice } from '../acp/catalog.js';
 import type {
   AcpTurnRequest, AcpTurnResult, NormalizedUpdate, TurnTransport,
 } from '../transport.js';
@@ -567,18 +567,15 @@ function parseModel(raw: any): CodexModel | undefined {
   };
 }
 
-const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-
 /** Visible models become the catalog; thought levels are the union of their reasoning efforts. */
 export function catalogFromModels(models: CodexModel[], observedAt = new Date().toISOString()): AgentCatalog {
   const visible = models.filter((m) => !m.hidden);
   const efforts = new Map<string, CatalogChoice>();
-  for (const model of visible) for (const effort of model.efforts) if (!efforts.has(effort)) efforts.set(effort, { value: effort, name: effort });
-  const rank = (v: string) => { const i = EFFORT_ORDER.indexOf(v); return i < 0 ? EFFORT_ORDER.length : i; };
+  for (const model of visible) for (const effort of model.efforts) if (!efforts.has(effort)) efforts.set(effort, { value: effort, name: levelName(effort) });
   const fallback = visible.find((m) => m.isDefault) ?? models.find((m) => m.isDefault);
   return {
     models: visible.map((m) => ({ value: m.id, name: m.displayName, ...(m.description ? { description: m.description } : {}) })),
-    thoughtLevels: [...efforts.values()].sort((a, b) => rank(a.value) - rank(b.value)),
+    thoughtLevels: [...efforts.values()].sort((a, b) => levelRank(a.value) - levelRank(b.value)),
     modes: [],
     current: { ...(fallback ? { model: fallback.id } : {}), ...(fallback?.defaultEffort ? { thoughtLevel: fallback.defaultEffort } : {}) },
     configIds: {},

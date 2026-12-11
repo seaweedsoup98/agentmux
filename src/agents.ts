@@ -26,6 +26,8 @@ export interface RegisteredAgent {
   agentInfo?: { name?: string; version?: string };
   /** Catalog format the stored catalog was probed with (agent-upkeep CATALOG_VERSION); absent = 1. */
   catalogVersion?: number;
+  /** The agent CLI's version number when the catalog was read; another installed version re-reads it. */
+  nativeVersion?: string;
   /** When an upgrade probe last failed, so other processes do not retry it at once. */
   catalogProbeFailedAt?: string;
   /** A change AgentMux made to this agent's defaults on its own, shown until the user sets them. */

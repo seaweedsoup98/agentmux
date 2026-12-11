@@ -297,6 +297,13 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.deepEqual(a1.activity, { label: 'read_file', state: 'running', at: state.jobs.j1.activity.at });
       assert.equal(a1.startedAt, state.jobs.j1.startedAt);
       assert.deepEqual(s.failures.map((f: any) => [f.id, f.failureCode, f.provider]), [['j2', 'QUOTA_EXHAUSTED', 'codex']]);
+      // Alerts: the failure, with what to do; a notice AgentMux wrote itself never becomes one.
+      const failed = s.alerts.find((a: any) => a.id === 'failures:j2');
+      assert.equal(failed.level, 'error');
+      assert.match(failed.detail, /What to do: Wait for reset/);
+      assert.ok(s.alerts.every((a: any) => a.action && ['action', 'error', 'update'].includes(a.level)));
+      assert.equal(s.providers.find((p: any) => p.provider === 'antigravity').update.checkable, false);
+      assert.equal(s.providers.find((p: any) => p.provider === 'codex').update.checkable, true);
       const agy = s.agents.find((a: any) => a.kind === 'antigravity');
       assert.equal(agy.health.installed, true);
       assert.ok('quota' in agy.usage);

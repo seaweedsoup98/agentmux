@@ -7,6 +7,7 @@ import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentmuxCommand, currentLaunch, installKind, type Launch } from '../install/launch.js';
 import { checkForUpdate, updateRefusal, type UpdateStatus } from '../install/update.js';
+import { discoverCommand } from '../discovery.js';
 import { agentmuxHome } from '../state.js';
 import { terminateTree } from '../process.js';
 import { EXIT_FAILED, EXIT_OK } from './exit-codes.js';
@@ -78,7 +79,10 @@ async function runUpdate(args: UpdateArgs, io: CliIo, options: UpdateOptions): P
   // Progress and the output of both steps go to stderr under --json, so stdout stays one document.
   const say = (text: string) => (args.json ? io.stderr(text) : io.stdout(text));
   say('\n> ' + formatCommand(install) + '\n');
-  const installed = await passThrough(install[0]!, install.slice(1), io, args.json);
+  // npm from PATH only: a bare name would also be looked up in the current folder (a repository).
+  const npm = await discoverCommand('npm');
+  if (!npm) return done(EXIT_FAILED, { updated: false, ...status }, '\nnpm was not found on PATH; nothing was changed.\n');
+  const installed = await passThrough(npm, install.slice(1), io, args.json);
   if (installed !== 0) {
     return done(EXIT_FAILED, { updated: false, ...status, npmExitCode: installed }, '\n' + formatCommand(install) + ' failed' + exitText(installed) + '; setup was not run.\n');
   }

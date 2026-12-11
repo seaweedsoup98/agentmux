@@ -2,7 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AcpSessionPool } from './acp/pool.js';
-import type { AgentCatalog, CatalogChoice } from './acp/catalog.js';
+import { levelName, levelRank, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
+import { readNativeVersion } from './native-version.js';
 import { ACP_PACKAGES, DEFAULT_TRANSPORT, type AgentTransportKind } from './agents.js';
 import { discoverExecutable } from './discovery.js';
 import { inspectProviderModels } from './models.js';
@@ -31,6 +32,8 @@ export interface AgentCatalogProbe {
   executable?: string;
   authMethods?: string[];
   note?: string;
+  /** The version number of the agent's own CLI when the catalog was read (src/native-version.ts). */
+  nativeVersion?: string;
 }
 
 export const TRANSPORTS: Record<ProviderName, AgentTransportKind[]> = {
@@ -65,15 +68,11 @@ export class AgentCatalogError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
-const LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const LEVEL_NAMES: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
-
 function levelChoices(values: Iterable<string>): CatalogChoice[] {
   const unique = [...new Set(values)];
-  unique.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return unique.map((value) => ({ value, name: LEVEL_NAMES[value] ?? value }));
+  unique.sort((a, b) => levelRank(a) - levelRank(b) || a.localeCompare(b));
+  return unique.map((value) => ({ value, name: levelName(value) }));
 }
-function rank(level: string): number { const i = LEVEL_ORDER.indexOf(level); return i < 0 ? LEVEL_ORDER.length : i; }
 
 /** Claude Code CLI accepts aliases and full model IDs. Static: no paid probe is sent. */
 export const CLAUDE_STATIC_MODELS: CatalogChoice[] = [
@@ -111,7 +110,17 @@ async function withProbeDir<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
   try { return await fn(cwd); } finally { await rm(cwd, { recursive: true, force: true }).catch(() => undefined); }
 }
 
+/** Read the agent's catalog without a prompt, with the version of its CLI, so a later version
+ * change can tell that the stored catalog may be out of date. */
 export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentOptions = {}): Promise<AgentCatalogProbe> {
+  const [probe, nativeVersion] = await Promise.all([
+    probeCatalog(kind, options),
+    readNativeVersion(kind, options.env).catch(() => undefined),
+  ]);
+  return { ...probe, ...(nativeVersion ? { nativeVersion } : {}) };
+}
+
+async function probeCatalog(kind: ProviderName, options: ProbeAgentOptions): Promise<AgentCatalogProbe> {
   const transport = parseTransport(kind, options.transport);
   const timeoutMs = options.timeoutMs ?? 60_000;
 

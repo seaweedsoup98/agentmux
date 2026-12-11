@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { formatCommand } from '../cli/shell-quote.js';
 import { compareVersions } from '../broker-protocol.js';
 import { firstLine, runCommand } from '../command.js';
+import { discoverCommand } from '../discovery.js';
 import { agentmuxHome } from '../state.js';
 import { parseJsonObject, readText, writeOwnedFile } from './files.js';
 import { installKind, type InstallKind, type Launch } from './launch.js';
@@ -60,8 +61,11 @@ export function updateStatus(cached: CachedCheck | undefined, current: string): 
 
 /** Ask npm for the version tagged latest. Never throws: a failure is the answer's error. */
 export async function fetchLatest(packageName: string): Promise<CachedCheck> {
-  const result = await runCommand('npm', ['view', packageName, 'dist-tags.latest'], { timeoutMs: NPM_VIEW_TIMEOUT_MS });
+  // npm from PATH only: a bare name would also be looked up in the current folder (a repository).
+  const npm = await discoverCommand('npm');
   const checkedAt = new Date().toISOString();
+  if (!npm) return { checkedAt, error: 'npm view ' + packageName + ' dist-tags.latest failed: npm was not found on PATH' };
+  const result = await runCommand(npm, ['view', packageName, 'dist-tags.latest'], { timeoutMs: NPM_VIEW_TIMEOUT_MS });
   const version = result.stdout.trim().split(/\r?\n/).pop()?.trim().replace(/^['"]|['"]$/g, '');
   if (result.exitCode === 0 && version && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) return { checkedAt, latest: version };
   const why = result.timedOut ? 'no answer in ' + NPM_VIEW_TIMEOUT_MS / 1000 + 's'
