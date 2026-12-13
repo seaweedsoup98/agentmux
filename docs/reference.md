@@ -175,6 +175,13 @@ agentmux status [--json]   What is installed, the broker, hosts to restart; exit
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
+agentmux accounts list [<kind>] [--json]   List account profiles
+agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
+agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers
+agentmux accounts status <kind> <account> [--json]   Show login and last quota observation
+agentmux accounts doctor [<kind>] [--json]   Check account login and identity
+agentmux accounts login <kind> <account>   Use the provider's native login interactively
+agentmux usage [--all] [--json]   Show account quota; --all refreshes supported accounts
 agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
 agentmux agents probe <kind>   Read the live model catalog (no prompt is sent)
 agentmux agents register <kind> --model <name> [--effort <level>]   Register an agent

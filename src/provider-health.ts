@@ -27,47 +27,50 @@ export interface RuntimeProviderHealth extends ProviderHealth {
 const HEALTH_TTL = 30_000;
 const MISSING_TTL = 5_000;
 const key = (provider: ProviderName, profile: string, model?: string) => JSON.stringify([provider,profile,model ?? null]);
-export const usageKey = (provider: ProviderName) => key(provider, profileKey(provider));
+export const usageKey = (provider: ProviderName, profile = profileKey(provider)) => key(provider, profile);
 
 /** One instance per execution owner. No polling, no credentials or inference. */
 export class ProviderRegistry {
-  private readonly cache = new Map<ProviderName, { executable?: string; staleOverride?: string; profile: string; expires: number; details: boolean; health: ProviderHealth }>();
-  private readonly pending = new Map<ProviderName, Promise<ProviderHealth>>();
+  private readonly cache = new Map<string, { executable?: string; staleOverride?: string; profile: string; expires: number; details: boolean; health: ProviderHealth }>();
+  private readonly pending = new Map<string, Promise<ProviderHealth>>();
 
-  invalidate(provider: ProviderName) { this.cache.delete(provider); }
+  invalidate(provider: ProviderName, profile = profileKey(provider)) { this.cache.delete(key(provider, profile)); }
 
   knownAlternatives(state: AgentmuxState, excluded: ProviderName): ProviderName[] {
-    return PROVIDERS.filter(p => p !== excluded && this.cache.get(p)?.health.auth === 'ready' && this.cache.get(p)?.health.authMethod === 'subscription' && this.cache.get(p)?.health.available === true &&
-      this.cache.get(p)!.expires > Date.now() && !activeBlock(state,p,state.providerDefaults?.[p]));
+    return PROVIDERS.filter(p => {
+      const cached = this.cache.get(key(p, profileKey(p)));
+      return p !== excluded && cached?.health.auth === 'ready' && cached.health.authMethod === 'subscription' && cached.health.available === true &&
+        cached.expires > Date.now() && !activeBlock(state,p,state.providerDefaults?.[p]);
+    });
   }
 
-  async inspect(provider: ProviderName, options: ProviderHealthOptions = {}): Promise<ProviderHealth> {
-    const resolved = await discoverExecutable(provider);
-    const profile = profileKey(provider);
-    const hit = this.cache.get(provider);
+  async inspect(provider: ProviderName, options: ProviderHealthOptions = {}, env = process.env, profile = profileKey(provider, env)): Promise<ProviderHealth> {
+    const resolved = await discoverExecutable(provider, env);
+    const cacheKey = key(provider, profile);
+    const hit = this.cache.get(cacheKey);
     if (!options.refresh && hit && hit.executable === resolved.executable && hit.staleOverride === resolved.staleOverride?.path &&
         hit.profile === profile && hit.expires > Date.now() && (!options.details || hit.details)) return hit.health;
-    const pending = this.pending.get(provider);
+    const pending = this.pending.get(cacheKey);
     if (pending) {
       const value = await pending;
       if (!options.details || value.capabilities) return value;
     }
-    const probe = checkProvider(provider, resolved.command, options.details === true);
-    this.pending.set(provider, probe);
+    const probe = checkProvider(provider, resolved.command, options.details === true, env);
+    this.pending.set(cacheKey, probe);
     try {
       const health = await probe;
-      this.cache.set(provider, { executable: resolved.executable, staleOverride: resolved.staleOverride?.path, profile, details: options.details === true,
+      this.cache.set(cacheKey, { executable: resolved.executable, staleOverride: resolved.staleOverride?.path, profile, details: options.details === true,
         expires: Date.now() + (health.installation === 'installed' ? HEALTH_TTL : MISSING_TTL), health });
       return health;
     } finally {
-      if (this.pending.get(provider) === probe) this.pending.delete(provider);
+      if (this.pending.get(cacheKey) === probe) this.pending.delete(cacheKey);
     }
   }
 
   /** `native`: the turn runs over the agent's own server (Codex App Server, AGY ACP), so the
    * headless CLI flags below do not apply. */
-  async preflight(provider: ProviderName, options: { refresh?: boolean; native?: boolean } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
-    const health = await this.inspect(provider, { ...(options.refresh ? { refresh: true } : {}), details: true });
+  async preflight(provider: ProviderName, options: { refresh?: boolean; native?: boolean; env?: NodeJS.ProcessEnv; profile?: string } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
+    const health = await this.inspect(provider, { ...(options.refresh ? { refresh: true } : {}), details: true }, options.env, options.profile);
     if (health.installation === 'missing') return { health, failure: makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe', health.error ?? 'CLI not found') };
     if (health.installation === 'broken') {
       const diagnosed = classifyFailure({ provider, exception: health.error, phase: 'preflight' });
@@ -134,8 +137,7 @@ function registration(entry: RegisteredAgent | undefined): Partial<RuntimeProvid
   };
 }
 
-export function activeBlock(state: AgentmuxState, provider: ProviderName, model?: string, now = Date.now()): ProviderBlock | undefined {
-  const profile = profileKey(provider);
+export function activeBlock(state: AgentmuxState, provider: ProviderName, model?: string, now = Date.now(), profile = profileKey(provider)): ProviderBlock | undefined {
   for (const k of [key(provider,profile), key(provider,profile,model ?? '@default')]) {
     const block = state.providerBlocks?.[k];
     if (block && Date.parse(block.until) > now) return block;
@@ -143,7 +145,7 @@ export function activeBlock(state: AgentmuxState, provider: ProviderName, model?
   return undefined;
 }
 
-export function rememberFailure(state: AgentmuxState, provider: ProviderName, model: string | undefined, failure: ProviderFailure, now = Date.now()): void {
+export function rememberFailure(state: AgentmuxState, provider: ProviderName, model: string | undefined, failure: ProviderFailure, now = Date.now(), profile = profileKey(provider)): void {
   let delay: number;
   switch (failure.code) {
     case 'AUTH_REQUIRED': case 'AUTH_EXPIRED': delay = 60_000; break;
@@ -155,7 +157,6 @@ export function rememberFailure(state: AgentmuxState, provider: ProviderName, mo
   }
   const hinted = failure.retryAt ? Date.parse(failure.retryAt) : NaN;
   const until = new Date(Number.isFinite(hinted) && hinted > now ? hinted : now + delay).toISOString();
-  const profile = profileKey(provider);
   // When pool membership is unknown, block only this requested model/default.
   const scopeModel = failure.scope === 'model' ? model ?? '@default' : undefined;
   const k = key(provider,profile,scopeModel);
@@ -167,8 +168,8 @@ export function rememberFailure(state: AgentmuxState, provider: ProviderName, mo
   for (const id of ids.slice(0, Math.max(0, ids.length - 64))) delete blocks[id];
 }
 
-export function clearAuthBlock(state: AgentmuxState, provider: ProviderName): void {
-  const k = key(provider,profileKey(provider));
+export function clearAuthBlock(state: AgentmuxState, provider: ProviderName, profile = profileKey(provider)): void {
+  const k = key(provider, profile);
   const old = state.providerBlocks?.[k];
   if (old && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(old.failure.code)) delete state.providerBlocks![k];
 }
@@ -177,8 +178,8 @@ export function blockAsPreflight(block: ProviderBlock): ProviderFailure {
     message: 'Provider temporarily blocked: ' + block.failure.code + '. ' + block.failure.message };
 }
 /** Merge a snapshot into the stored quota (StateStore.updateUsage). */
-export function rememberUsage(store: Record<string, UsageSnapshot>, snapshot: UsageSnapshot): void {
-  const k = usageKey(snapshot.provider);
+export function rememberUsage(store: Record<string, UsageSnapshot>, snapshot: UsageSnapshot, profile?: string): void {
+  const k = usageKey(snapshot.provider, profile);
   const previous = store[k];
   const windows = new Map<string, UsageSnapshot['windows'][number]>();
   if (snapshot.provider === 'claude' && previous) {

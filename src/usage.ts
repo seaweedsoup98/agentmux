@@ -47,11 +47,11 @@ export function parseCodexRateLimits(result: unknown, observedAt=new Date().toIS
 /** Official stdio RPCs only. No thread/turn/login/reset request is issued.
  * Account identity and credentials are never returned or persisted. */
 async function readCodexMetadata(
-  executable:string,kind:'usage'|'models',timeoutMs:number,cwd:string,
+  executable:string,kind:'usage'|'models'|'identity',timeoutMs:number,cwd:string,env?:NodeJS.ProcessEnv,
 ):Promise<{result?:Obj;note?:string}>{
   return new Promise(resolve=>{
     const child=spawn(executable,['app-server'],{
-      cwd,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',
+      cwd,env,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',
     });
     let settled=false,stage=0,chars=0;
     const reader=child.stdout?createInterface({input:child.stdout,crlfDelay:Infinity}):undefined;
@@ -76,8 +76,10 @@ async function readCodexMetadata(
       const result=object(event.result);
       if(stage===0){
         stage=1;send({method:'initialized',params:{}});
-        if(kind==='usage')send({method:'account/read',id:1,params:{refreshToken:false}});
+        if(kind!=='models')send({method:'account/read',id:1,params:{refreshToken:false}});
         else send({method:'model/list',id:1,params:{limit:100,includeHidden:false}});
+      }else if(kind==='identity'){
+        finish({result});
       }else if(kind==='usage'&&stage===1){
         const account=object(result?.account);
         if(!account||!['chatgpt','chatgptAuthTokens'].includes(String(account.type))){
@@ -100,8 +102,39 @@ async function readCodexMetadata(
   });
 }
 
-export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=homedir()):Promise<UsageProbe>{
-  const response=await readCodexMetadata(executable,'usage',timeoutMs,cwd);
+export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<{
+  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string;
+}> {
+  if (provider === 'codex') {
+    const {result} = await readCodexMetadata(executable, 'identity', 8_000, homedir(), env);
+    if (result?.account === null) return {state:'required'};
+    const account = object(result?.account);
+    const type = String(account?.type ?? '');
+    const email = account?.email;
+    if (!['chatgpt','chatgptAuthTokens'].includes(type) || typeof email !== 'string' || !email.trim()) return {state:'unknown'};
+    const plan = typeof account?.planType === 'string' ? account.planType : undefined;
+    return {state:'ready', identity:email.trim().toLowerCase(), plan};
+  }
+  if (provider === 'claude') {
+    const r = await runCommand(executable, ['auth','status'], {env,timeoutMs:5000,maxOutput:16384});
+    const a = jsonObject(r.stdout);
+    if (a?.loggedIn === false) return {state:'required'};
+    if (r.exitCode !== 0 || a?.loggedIn !== true || !/claude\.ai|oauth|subscription/i.test(String(a.authMethod ?? '')) ||
+        typeof a.email !== 'string' || !a.email.trim()) return {state:'unknown'};
+    return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined};
+  }
+  if (provider === 'antigravity') {
+    const r = await runCommand(executable, ['login','--status'], {env,timeoutMs:4000,maxOutput:4096});
+    const output = r.stdout + '\n' + r.stderr;
+    if (!r.timedOut && r.exitCode === 1 && /not signed|not logged|not authenticated|login required/i.test(output)) return {state:'required'};
+    const email = /^Signed in as ([^\s@]+@[^\s@]+\.[^\s@]+) \(Google OAuth\)\.\s*$/im.exec(output)?.[1];
+    if (r.exitCode === 0 && email) return {state:'ready',identity:email.toLowerCase()};
+  }
+  return {state:'unknown'};
+}
+
+export async function readCodexUsage(executable:string,timeoutMs=10_000,cwd=homedir(),env?:NodeJS.ProcessEnv):Promise<UsageProbe>{
+  const response=await readCodexMetadata(executable,'usage',timeoutMs,cwd,env);
   const snapshot=parseCodexRateLimits(response.result);
   return snapshot?{snapshot}:{note:response.note??'Codex returned no recognized rate-limit windows'};
 }
@@ -138,8 +171,8 @@ export function parseCodexModels(result:unknown):CodexCatalogModel[]{
   }
   return [...models.values()];
 }
-export async function readCodexModels(executable:string,timeoutMs=8000,cwd=homedir()):Promise<{models:CodexCatalogModel[];note?:string}>{
-  const r=await readCodexMetadata(executable,'models',timeoutMs,cwd);
+export async function readCodexModels(executable:string,timeoutMs=8000,cwd=homedir(),env?:NodeJS.ProcessEnv):Promise<{models:CodexCatalogModel[];note?:string}>{
+  const r=await readCodexMetadata(executable,'models',timeoutMs,cwd,env);
   const models=parseCodexModels(r.result);
   return {models,note:r.note??(!models.length?'Native catalog unavailable':undefined)};
 }
@@ -174,6 +207,12 @@ export function normalizeUsage(snapshot:UsageSnapshot|undefined):UsageSnapshot|u
   if(!snapshot||snapshot.source!=='agy-report'||snapshot.windows.length||!snapshot.report)return snapshot;
   const windows=parseAgyUsage(snapshot.report,snapshot.observedAt);
   return windows.length?{...snapshot,windows}:snapshot;
+}
+
+export function currentUsage(snapshot: UsageSnapshot | undefined, now = Date.now()): UsageSnapshot | undefined {
+  const normalized = normalizeUsage(snapshot);
+  return normalized && {...normalized, windows: normalized.windows.map(w => w.resetsAt && Date.parse(w.resetsAt) <= now
+    ? {...w, usedPercent:undefined, status:'reset'} : w)};
 }
 
 /** How a provider's quota can be read: windows, a report that could not be parsed, or nothing yet. */
@@ -241,14 +280,52 @@ export function formatUsageWindowLabel(
   return pool ? pool + ' ' + span : span;
 }
 
+export function parseAgyUsageJson(input: unknown, observedAt = new Date().toISOString()): UsageSnapshot | undefined {
+  const response = object(input);
+  const command = object(response?.command);
+  const groups = object(command?.data)?.groups;
+  if (command?.name !== 'usage' || !Array.isArray(groups)) return undefined;
+  const windows: UsageWindow[] = [];
+  for (const rawGroup of groups) {
+    const group = object(rawGroup);
+    if (!Array.isArray(group?.buckets)) continue;
+    const label = safeLabel(group?.name, 'Antigravity');
+    const pool = /^gemini/i.test(label) ? 'gemini' : /claude.*gpt/i.test(label) ? 'claude-gpt' : label;
+    for (const raw of group.buckets) {
+      const bucket = object(raw);
+      const window = bucket?.window;
+      if (typeof window !== 'string') continue;
+      const rawReset = bucket?.reset_time;
+      const time = typeof rawReset === 'string' ? Date.parse(rawReset) : NaN;
+      const resetsAt = Number.isFinite(time) ? new Date(time).toISOString() : undefined;
+      const remaining = bucket?.remaining_fraction;
+      // In the native JSON a disabled pool/window may emit 1 with a null reset.
+      // Until a reset is reported, do not present a fraction as current.
+      const usedPercent = resetsAt && typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1
+        ? Math.round((1 - remaining) * 10_000) / 100 : undefined;
+      windows.push({pool, window:safeLabel(window, 'unknown'), observedAt, resetsAt, usedPercent,
+        ...(!resetsAt ? {status:'unknown'} : {}), ...(window==='5h' ? {durationMinutes:300} : window==='weekly' ? {durationMinutes:10_080} : {})});
+    }
+  }
+  return {provider:'antigravity',source:'agy-json',observedAt,windows:windows.slice(0,32)};
+}
+
 /** /usage is a CLI-handled command, not an agent turn. Require the explicit
  * slash-command switch so a user setting cannot send /usage to the model. */
-export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir()):Promise<UsageProbe>{
-  const help=await runCommand(executable,['--help'],{cwd,timeoutMs:3000,maxOutput:64*1024});
+export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir(),env?:NodeJS.ProcessEnv):Promise<UsageProbe>{
+  const native = await runCommand(executable,['usage','--json'],{cwd,env,timeoutMs,maxOutput:64*1024});
+  if (native.exitCode === 0 && !native.timedOut) {
+    const snapshot = parseAgyUsageJson(jsonObject(native.stdout));
+    if (snapshot) return {snapshot};
+  }
+  if (native.timedOut || native.error) return {note:'Antigravity usage query did not finish'};
+  const unsupported = /unknown (?:command|subcommand|flag)|unrecognized|unexpected argument|no such command/i.test(native.stdout+'\n'+native.stderr);
+  if (native.exitCode !== 0 && !unsupported) return {note:'Antigravity did not return usage from the native command'};
+  const help=await runCommand(executable,['--help'],{cwd,env,timeoutMs:3000,maxOutput:64*1024});
   if(help.exitCode!==0||!(/--disable-slash-commands\b/.test(help.stdout+'\n'+help.stderr))){
     return {note:'AGY /usage probe skipped: explicit slash-command handling could not be verified; use native /usage'};
   }
-  const r=await runCommand(executable,['-p','/usage','--disable-slash-commands=false','--output-format','text'],{cwd,timeoutMs,maxOutput:16384});
+  const r=await runCommand(executable,['-p','/usage','--disable-slash-commands=false','--output-format','text'],{cwd,env,timeoutMs,maxOutput:16384});
   if(r.exitCode!==0||r.timedOut||r.error||!/\b(?:quota|usage|reset|remaining)\b/i.test(r.stdout)){
     return {note:'AGY did not return a recognized native quota report; use native /usage'};
   }

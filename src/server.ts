@@ -123,6 +123,7 @@ function listed<T extends z.ZodType>(schema: T, adjust?: (json: Record<string, a
 
 const spawnFields = {
   provider: providerInput,
+  account: z.string().max(32).optional(),
   prompt: z.string().min(1),
   access: z.enum(ACCESS_MODES).optional(),
   model: z.string().min(1).optional(),
@@ -137,6 +138,7 @@ const spawnFields = {
 };
 const spawnHelp: Record<keyof typeof spawnFields, string> = {
   provider: 'Agent kind.',
+  account: 'Account ID for a new worker. Default: configured profile for a host; inherit the parent account for the same provider.',
   prompt: 'The task.',
   access: 'Never above the parent\'s. Default: workspace-write; read-only under a read-only parent.',
   model: 'Default: the registered one.',
@@ -217,7 +219,7 @@ export function buildServer(manager: AgentManager): McpServer {
     });
   };
   // The model and thought level the worker was started with (registry defaults apply when none was named).
-  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, cwd: agent.cwd, worktree: agent.worktreePath });
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, account: agent.accountId, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, cwd: agent.cwd, worktree: agent.worktreePath });
 
   server.registerTool('message_send', {
     // On a worker the server itself keeps the worker inside its access ceiling.

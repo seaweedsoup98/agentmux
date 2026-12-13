@@ -81,11 +81,22 @@ export interface AgentTeam {
   updatedAt: string;
 }
 
+export interface AccountProfile {
+  id: string;
+  provider: ProviderName;
+  label: string;
+  kind: 'default' | 'isolated';
+  identitySalt?: string;
+  identityFingerprint?: string;
+}
+
 export interface AgentSession {
   id: string;
   name?: string;
   provider: ProviderName;
   requestedProvider?: ProviderName;
+  /** Fixed at spawn; older workers stay on the native default. */
+  accountId?: string;
   /** Profile used by the last launched native turn; never a credential. */
   executionProfile?: string;
   fallbackPolicy?: FallbackPolicy;
@@ -264,6 +275,10 @@ export interface AgentmuxState {
   events: AgentEvent[];
   /** Seq of the next event, kept here so it stays monotonic across processes and versions. */
   nextEventSeq: number;
+  accountProfiles?: Partial<Record<ProviderName, Record<string, AccountProfile>>>;
+  defaultAccounts?: Partial<Record<ProviderName, string>>;
+  accountUsageSalt?: string;
+  accountUsageChecks?: Record<string, { checkedAt: string; note?: string }>;
   providerBlocks?: Record<string, ProviderBlock>;
   /** Quota as AgentMux 0.6 stored it. It now lives in usage.json; the next write moves it there. */
   providerUsage?: Record<string, UsageSnapshot>;
@@ -391,7 +406,7 @@ export interface UsageWindow {
 
 export interface UsageSnapshot {
   provider: ProviderName;
-  source: 'codex-app-server' | 'claude-stream' | 'claude-statusline' | 'agy-report';
+  source: 'codex-app-server' | 'claude-stream' | 'claude-statusline' | 'agy-report' | 'agy-json';
   observedAt: string;
   windows: UsageWindow[];
   ordinaryUsageAllowed?: boolean;

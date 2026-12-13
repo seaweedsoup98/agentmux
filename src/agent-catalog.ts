@@ -118,7 +118,7 @@ async function probeCatalog(kind: ProviderName, options: ProbeAgentOptions): Pro
 
   if (kind === 'codex') {
     const executable = await requireExecutable(kind, options.env);
-    const result = await withProbeDir((cwd) => readCodexModels(executable, Math.min(timeoutMs, 30_000), cwd));
+    const result = await withProbeDir((cwd) => readCodexModels(executable, Math.min(timeoutMs, 30_000), cwd, options.env));
     if (!result.models.length) throw new AgentCatalogError('probe_failed', 'Codex model/list failed: ' + (result.note ?? 'no models'));
     const efforts = new Set<string>();
     for (const model of result.models) for (const effort of model.reasoningEfforts ?? []) efforts.add(effort);

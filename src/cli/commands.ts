@@ -1,3 +1,4 @@
+import { runAccounts, runAccountUsage } from './accounts.js';
 import { readFile } from 'node:fs/promises';
 import {
   agentsCheck,
@@ -337,6 +338,20 @@ export const CLI_TABLE: CommandTable = {
           ctx.io,
         ),
     },
+    { path: ['accounts'], summary: 'Configure account profiles without changing the native default login', defaultSubcommand: 'list' },
+    ...(['list', 'add', 'use', 'status', 'doctor', 'login'] as const).map((action): CommandSpec => {
+      const descriptions = {
+        list: 'List native and isolated account profiles', add: 'Create an isolated account profile',
+        use: 'Choose the default for new workers', status: 'Inspect the account and its last usage observation',
+        doctor: 'Check account login and identity', login: 'Sign in through the provider CLI in an isolated profile',
+      };
+      const required = !['list','doctor'].includes(action);
+      const positionals: PositionalSpec[] = [{...KIND_POSITIONAL, required}];
+      if (required) positionals.push({name:'account', description:'Local account ID'});
+      if (action === 'add') positionals.push({name:'label', required:false, description:'Short label, not an email address'});
+      return {path:['accounts',action],summary:descriptions[action],positionals,options:action==='login' ? [] : [JSON_OPTION],
+        run:ctx=>runAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io)};
+    }),
     {
       path: ['agents'],
       summary: 'Manage registered worker agents and defaults',
@@ -598,7 +613,9 @@ export const CLI_TABLE: CommandTable = {
     CANCEL_COMMAND,
     {
       path: ['usage'],
-      summary: 'Manage Claude Code quota statusline capture',
+      summary: 'Inspect account quota or manage Claude Code statusline capture',
+      options: [JSON_OPTION, {name:'all',type:'boolean',description:'Refresh and show quota for all configured accounts'}],
+      run: ctx => runAccountUsage(ctx.io,{json:ctx.options.json===true,refresh:ctx.options.all===true}),
     },
     {
       path: ['usage', 'capture-claude'],
