@@ -81,11 +81,14 @@ export interface AgentTeam {
   updatedAt: string;
 }
 
+export interface WslAgyProfile { distro: string; home: string }
+
 export interface AccountProfile {
   id: string;
   provider: ProviderName;
   label: string;
   kind: 'default' | 'isolated';
+  wsl?: WslAgyProfile;
   identitySalt?: string;
   identityFingerprint?: string;
 }

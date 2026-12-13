@@ -1,3 +1,4 @@
+import { wslAgyCommand, wslAgyUsage } from '../agy-wsl.js';
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -37,12 +38,12 @@ function storeForCli() {
 }
 
 export async function runAccounts(action: 'list' | 'add' | 'use' | 'status' | 'doctor' | 'login',
-  args: string[], json: boolean, io: CliIo): Promise<number> {
+  args: string[], json: boolean, io: CliIo, wslDistro?:string): Promise<number> {
   const store = storeForCli();
   const provider = args[0] ? parseAgentKind(args[0]) : undefined;
   if (action === 'add' || action === 'use') {
     if (process.env.AGENTMUX_AGENT_ID) throw new Error('Only the local user can change account settings.');
-    if (action === 'add') await addAccount(store, provider!, args[1], args[2]);
+    if (action === 'add') await addAccount(store, provider!, args[1], args[2], wslDistro);
     else await setDefaultAccount(store, provider!, args[1]);
   }
   if (action === 'login') {
@@ -50,7 +51,7 @@ export async function runAccounts(action: 'list' | 'add' | 'use' | 'status' | 'd
     const account = selectAccount(await store.load(), provider!, args[1]);
     if (account.kind !== 'isolated') throw new Error('Use the provider CLI directly to sign in to your native default account.');
     const env = await accountEnvironment(store, account);
-    const {executable} = await discoverExecutable(account.provider, env);
+    const executable = account.wsl ? 'wsl.exe' : (await discoverExecutable(account.provider, env)).executable;
     if (!executable) throw new Error('Provider executable not found.');
     const previous = account.identityFingerprint && await verifyAccountIdentity(store, account, executable, env);
     if (previous && previous.state === 'verified') {
@@ -58,9 +59,10 @@ export async function runAccounts(action: 'list' | 'add' | 'use' | 'status' | 'd
       return 0;
     }
     if (previous && previous.state === 'drift') throw new Error('This directory is signed in as a different account. Use a new profile or restore the pinned account.');
-    const loginArgs = account.provider === 'codex' ? ['login'] : ['auth', 'login'];
+    const call = account.wsl ? await wslAgyCommand(account.wsl,['login','--no-browser']) :
+      {command:executable,args:account.provider === 'codex' ? ['login'] : ['auth','login']};
     const code = await new Promise<number>((resolve, reject) => {
-      const child = spawn(executable, loginArgs, {env:nativeProcessEnvironment(executable, env),stdio:'inherit',windowsHide:true});
+      const child = spawn(call.command, call.args, {env:nativeProcessEnvironment(call.command, env),stdio:'inherit',windowsHide:true});
       child.once('error',reject);
       child.once('exit', (status) => resolve(status ?? 1));
     });
@@ -88,29 +90,32 @@ export async function runAccountUsage(io: CliIo, options: {
   const rows = [];
   for (const profile of options.profiles ?? accountProfiles(state)) {
     try {
-      const env = await accountEnvironment(store, profile);
-      const scope = accountScope(profile, env);
-      const probe = await health.inspect(profile.provider, {}, env, scope);
+      const account = selectAccount(state,profile.provider,profile.id);
+      const env = await accountEnvironment(store, account);
+      const scope = accountScope(account, env);
+      const probe = account.wsl ? {executable:'wsl.exe',auth:'unknown'} as const
+        : await health.inspect(profile.provider, {}, env, scope);
       const executable = probe.executable;
       const identity = executable && probe.auth !== 'required'
-        ? profile.kind === 'default' ? await nativeDefaultUsageScope(store, profile, executable, env)
-          : await verifyAccountIdentity(store, profile, executable, env)
+        ? profile.kind === 'default' ? await nativeDefaultUsageScope(store, account, executable, env)
+          : await verifyAccountIdentity(store, account, executable, env)
         : {state:probe.auth === 'required' ? 'required' as const : 'unknown' as const};
       const verified = identity.state === 'verified';
       const quotaKey = verified ? usageKey(profile.provider, 'scope' in identity ? identity.scope : scope) : undefined;
       const quotaScope = 'scope' in identity ? identity.scope : scope;
-      let note = identity.state === 'drift' ? 'Account changed; restore the original login or create a new profile.' : undefined;
+      let note = identity.state === 'drift' ? 'Account changed; restore the original login or create a new profile.'
+        : identity.state === 'missing' ? 'Install the official Linux Antigravity CLI in the selected WSL distribution.' : undefined;
       if (quotaKey && options.refresh && executable && profile.provider !== 'claude') {
         const key = store.path + '\0' + quotaKey;
         let pending = usageInFlight.get(key);
         if (!pending) {
           const method = profile.provider === 'codex' ? readCodexUsage : readAgyUsage;
           pending = refreshOnce(store,quotaKey,async () => {
-            let result = await method(executable, undefined, undefined, env);
+            let result = account.wsl ? await wslAgyUsage(account.wsl) : await method(executable, undefined, undefined, env);
             if (result.snapshot) {
               const stillSame = profile.kind === 'isolated'
-                ? (await verifyAccountIdentity(store, profile, executable, env)).state === 'verified'
-                : (await nativeDefaultUsageScope(store, profile, executable, env)).scope === quotaScope;
+                ? (await verifyAccountIdentity(store, account, executable, env)).state === 'verified'
+                : (await nativeDefaultUsageScope(store, account, executable, env)).scope === quotaScope;
               if (!stillSame) result = {note:'Account changed during the usage query; the observation was discarded.'};
               else await store.updateUsage(usage => rememberUsage(usage, result.snapshot!, quotaScope));
             }

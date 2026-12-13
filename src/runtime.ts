@@ -1,3 +1,4 @@
+import { bridgeWslMcp, linuxPath, translateWslPermission, wslAgyCommand } from './agy-wsl.js';
 import { DEFAULT_ACCOUNT, accountEnvironment, accountScope, nativeDefaultUsageScope, selectAccount, verifyAccountIdentity } from './accounts.js';
 import { ProcessRunner } from './process.js';
 import { getProvider } from './providers.js';
@@ -41,6 +42,8 @@ export type JobRuntimeOptions = QueueDeliveryOptions;
 const DELIVERY_POLL_MS = 1500;
 /** How long providers() waits for a catalog probe after an agent CLI update before answering. */
 const CATALOG_WAIT_MS = 10_000;
+
+interface WslLaunch { command: string; args: string[]; sessionCwd: string; distro: string }
 
 export class JobRuntime {
   private scanning = false;
@@ -384,7 +387,7 @@ export class JobRuntime {
         return;
       }
       if (transportFor(selected.provider) !== 'cli') {
-        await this.executeNative(selected, request, probe.executable!, checkpoint, probe.env!, probe.profile, probe.version);
+        await this.executeNative(selected, request, probe.executable!, checkpoint, probe.env!, probe.profile, probe.version, probe.wsl);
         return;
       }
 
@@ -511,7 +514,7 @@ export class JobRuntime {
   }
 
   /** One turn over a long-lived native transport (ACP or Codex app-server). */
-  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint, baseEnv: NodeJS.ProcessEnv, profile: string | undefined, nativeVersion?: string): Promise<void> {
+  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint, baseEnv: NodeJS.ProcessEnv, profile: string | undefined, nativeVersion?: string, wsl?: WslLaunch): Promise<void> {
     const { agentId, jobId, prompt, firstRun } = request;
     let checkpoint = launchCheckpoint;
     const kind = transportFor(selected.provider) as 'acp' | 'app-server';
@@ -521,8 +524,8 @@ export class JobRuntime {
       return;
     }
     // The agent's own CLI, found by preflight: `agy acp` (AGY) or `codex app-server` (Codex).
-    const command = executable;
-    const args = kind === 'acp' ? agyAcpArgs(selected.access) : [...CODEX_APP_SERVER_ARGS];
+    const command = wsl?.command ?? executable;
+    const args = wsl?.args ?? (kind === 'acp' ? agyAcpArgs(selected.access) : [...CODEX_APP_SERVER_ARGS]);
     const env = agentEnvironment(selected, baseEnv);
     env.AGENTMUX_STATE_PATH = this.store.path;
     const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
@@ -533,7 +536,8 @@ export class JobRuntime {
     const runWarnings: string[] = [];
     let mcpServers: Awaited<ReturnType<typeof acpWorkerMcpServers>> | undefined;
     let isolateMcp = false;
-    if (kind === 'acp' && selected.provider !== 'antigravity') mcpServers = await acpWorkerMcpServers(env);
+    if (wsl) mcpServers = await bridgeWslMcp(wsl.distro,await acpWorkerMcpServers(env));
+    else if (kind === 'acp' && selected.provider !== 'antigravity') mcpServers = await acpWorkerMcpServers(env);
     else if (kind === 'app-server') {
       const mode = await workerMcpMode(this.store.path, 'codex').catch((error) => {
         runWarnings.push('Could not read AgentMux settings (' + (error instanceof Error ? error.message : String(error)) + '); this Codex worker loads your own MCP servers.');
@@ -546,7 +550,7 @@ export class JobRuntime {
     }
     const result = await transport.runTurn({
       agentId, jobId,
-      launch: { command, args, cwd: selected.cwd, env },
+      launch: { command, args, cwd: selected.cwd, ...(wsl ? {sessionCwd:wsl.sessionCwd} : {}), env },
       // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it. An
       // updated agent CLI restarts it too: a running process keeps the old version (Codex installs
       // releases side by side, AGY renames its old executable).
@@ -574,7 +578,7 @@ export class JobRuntime {
       // AGY's --sandbox (acpLaunchArgs) contains the commands it runs below full access.
       onPermission: (permission) => flusher.permission(permission, answerPermission({
         access: selected.access, cwd: selected.cwd, sandboxedCommands: kind === 'acp' && selected.provider === 'antigravity',
-      }, permission)),
+      }, wsl ? translateWslPermission(permission,wsl.sessionCwd,selected.cwd) : permission)),
     });
     await flusher.close();
     const sessionMismatch = !firstRun && Boolean(result.nativeSessionId && selected.nativeSessionId && result.nativeSessionId !== selected.nativeSessionId);
@@ -631,7 +635,7 @@ export class JobRuntime {
   }
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
-    env?: NodeJS.ProcessEnv; profile?: string; quotaProfile?: string; executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
+    env?: NodeJS.ProcessEnv; profile?: string; quotaProfile?: string; wsl?: WslLaunch; executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
   }> {
     const state=await this.readBeforeLaunch();
     const account = selectAccount(state, agent.provider, agent.accountId ?? DEFAULT_ACCOUNT);
@@ -644,6 +648,24 @@ export class JobRuntime {
       return {profile,failure:makeFailure('SESSION_NOT_FOUND','preflight','runtime','Execution profile changed; inspect old session and explicitly start a new native session')};
     }
     if (existing && !authOverride) return {profile,failure:blockAsPreflight(existing)};
+    if (account.wsl) {
+      const identity = await verifyAccountIdentity(this.store,account,'wsl.exe',env);
+      if (identity.state === 'missing') return {profile,failure:makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe','Install the official Linux Antigravity CLI in this WSL distribution.')};
+      if (identity.state !== 'verified') {
+        const failure = makeFailure('AUTH_REQUIRED','preflight','probe',identity.state === 'drift'
+          ? 'This WSL profile is signed in as a different Google account.'
+          : 'The selected WSL profile did not confirm a Google subscription login.');
+        return {profile,failure:{...failure,action:'Run agentmux accounts login agy '+account.id+' in a terminal.'}};
+      }
+      try {
+        const sessionCwd = await linuxPath(account.wsl.distro,agent.cwd);
+        const command = await wslAgyCommand(account.wsl,agyAcpArgs(agent.access),sessionCwd);
+        return {profile,env,executable:command.command,model:requested,authMethod:'subscription',
+          wsl:{...command,sessionCwd,distro:account.wsl.distro}};
+      } catch {
+        return {profile,failure:makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','probe','The Windows workspace could not be mapped to the Antigravity WSL distribution.')};
+      }
+    }
     const deadline = Date.now() + 30_000;
     const native = transportFor(agent.provider) !== 'cli';
     let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth,native,env,profile});

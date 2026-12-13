@@ -102,6 +102,16 @@ async function readCodexMetadata(
   });
 }
 
+export function parseAgyLoginStatus(r: Pick<import('./command.js').CommandResult,'stdout'|'stderr'|'timedOut'|'exitCode'>): {
+  state:'ready'|'required'|'unknown'; identity?:string; plan?:string;
+} {
+  const output = r.stdout + '\n' + r.stderr;
+  if (!r.timedOut && r.exitCode === 1 && /not signed|not logged|not authenticated|login required|please log in/i.test(output)) return {state:'required'};
+  const email = /^Signed in as ([^\s@]+@[^\s@]+\.[^\s@]+) \(Google OAuth\)\.\s*$/im.exec(output)?.[1];
+  if (r.exitCode === 0 && email) return {state:'ready',identity:email.toLowerCase()};
+  return {state:'unknown'};
+}
+
 export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<{
   state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string;
 }> {
@@ -124,11 +134,7 @@ export async function readSubscriptionIdentity(provider: ProviderName, executabl
     return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined};
   }
   if (provider === 'antigravity') {
-    const r = await runCommand(executable, ['login','--status'], {env,timeoutMs:4000,maxOutput:4096});
-    const output = r.stdout + '\n' + r.stderr;
-    if (!r.timedOut && r.exitCode === 1 && /not signed|not logged|not authenticated|login required/i.test(output)) return {state:'required'};
-    const email = /^Signed in as ([^\s@]+@[^\s@]+\.[^\s@]+) \(Google OAuth\)\.\s*$/im.exec(output)?.[1];
-    if (r.exitCode === 0 && email) return {state:'ready',identity:email.toLowerCase()};
+    return parseAgyLoginStatus(await runCommand(executable, ['login','--status'], {env,timeoutMs:4000,maxOutput:4096}));
   }
   return {state:'unknown'};
 }

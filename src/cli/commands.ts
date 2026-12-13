@@ -349,8 +349,9 @@ export const CLI_TABLE: CommandTable = {
       const positionals: PositionalSpec[] = [{...KIND_POSITIONAL, required}];
       if (required) positionals.push({name:'account', description:'Local account ID'});
       if (action === 'add') positionals.push({name:'label', required:false, description:'Short label, not an email address'});
-      return {path:['accounts',action],summary:descriptions[action],positionals,options:action==='login' ? [] : [JSON_OPTION],
-        run:ctx=>runAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io)};
+      return {path:['accounts',action],summary:descriptions[action],positionals,options:action==='login' ? [] : [
+          JSON_OPTION, ...(action==='add' ? [{name:'wsl-distro',type:'string' as const,arg:'<distro>',description:'WSL distribution for isolated Antigravity login'}] : [])],
+        run:ctx=>runAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io,ctx.options['wsl-distro'] as string | undefined)};
     }),
     {
       path: ['agents'],

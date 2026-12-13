@@ -8,6 +8,7 @@
   },
   "files": [
     "dist",
+    "scripts/agy-wsl.sh",
     "plugins",
     "tray/win-x64/agentmux-tray.exe",
     "tray/win-x64/agentmux-tray.exe.config",

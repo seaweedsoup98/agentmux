@@ -1,5 +1,6 @@
+import { createWslAgyProfile, validateWslProfile, wslAgyIdentity } from './agy-wsl.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { profileKey } from './discovery.js';
 import { readSubscriptionIdentity } from './usage.js';
@@ -25,7 +26,7 @@ function defaultProfile(provider: ProviderName): AccountProfile {
 export function accountProfiles(state: AgentmuxState, provider?: ProviderName) {
   return (provider ? [provider] : PROVIDERS).flatMap(kind => [
     defaultProfile(kind), ...Object.values(state.accountProfiles?.[kind] ?? {}),
-  ].map(({ id, provider, label, kind }) => ({ id, provider, label, kind, isDefault: (state.defaultAccounts?.[provider] ?? DEFAULT_ACCOUNT) === id })));
+  ].map(({ id, provider, label, kind, wsl }) => ({ id, provider, label, kind, ...(wsl ? {wslDistro:wsl.distro} : {}), isDefault: (state.defaultAccounts?.[provider] ?? DEFAULT_ACCOUNT) === id })));
 }
 
 export function selectAccount(state: AgentmuxState, provider: ProviderName, explicit?: string): AccountProfile {
@@ -43,10 +44,11 @@ function profileRoot(store: Pick<StateStore, 'path'>, provider: ProviderName, id
   return resolve(dirname(store.path), 'accounts', provider, accountId(id));
 }
 
-export async function addAccount(store: StateStore, provider: ProviderName, id: string, label?: string): Promise<AccountProfile> {
+export async function addAccount(store: StateStore, provider: ProviderName, id: string, label?: string, wslDistro?: string): Promise<AccountProfile> {
   id = accountId(id);
   if (id === DEFAULT_ACCOUNT) throw new ToolError('INVALID_INPUT', 'The native default profile already exists.', 'Check agentmux accounts list or accounts help.');
-  if (provider === 'antigravity') throw new ToolError('INVALID_INPUT', 'Isolated Antigravity login is not enabled until native profile isolation is verified.', 'Check agentmux accounts list or accounts help.');
+  if (provider === 'antigravity' && !wslDistro) throw new ToolError('INVALID_INPUT', 'Antigravity requires a WSL distribution for isolated login.', 'Pass --wsl-distro Ubuntu (or the name of another WSL distribution).');
+  if (provider !== 'antigravity' && wslDistro) throw new ToolError('INVALID_INPUT', 'The WSL backend applies only to Antigravity.', 'Omit --wsl-distro for this provider.');
   const name = label?.trim() || id;
   if (name.length > 64 || /[\p{Cc}@]/u.test(name)) throw new ToolError('INVALID_INPUT', 'Use a short account label, not an email address.', 'Check agentmux accounts list or accounts help.');
   const profile: AccountProfile = { id, label: name, provider, kind: 'isolated' };
@@ -59,6 +61,15 @@ export async function addAccount(store: StateStore, provider: ProviderName, id: 
     // Never adopt a pre-existing directory; it may have been used by a different account.
     await mkdir(root, { mode: 0o700 });
     if (provider === 'codex') await writeFile(join(root, 'config.toml'), 'cli_auth_credentials_store = "file"\n', {flag:'wx', mode:0o600});
+    if (provider === 'antigravity') {
+      const wsl = await createWslAgyProfile(wslDistro!).catch(async error => {
+        await rmdir(root).catch(() => undefined);
+        throw error;
+      });
+      profile.wsl = wsl;
+      // The Windows metadata directory protects bulk purge; the login remains inside WSL.
+      await writeFile(join(root,'wsl-profile.json'), JSON.stringify(wsl)+'\n', {flag:'wx',mode:0o600});
+    }
     entries[id] = profile;
     return profile;
   });
@@ -83,7 +94,11 @@ export async function accountEnvironment(
   store: Pick<StateStore, 'path'>, profile: AccountProfile, base: NodeJS.ProcessEnv = process.env,
 ): Promise<NodeJS.ProcessEnv> {
   if (profile.kind === 'default') return base;
-  if (profile.provider === 'antigravity') throw new ToolError('INVALID_INPUT', 'Isolated Antigravity login is not enabled.', 'Check agentmux accounts list or accounts help.');
+  if (profile.provider === 'antigravity') {
+    if (!profile.wsl) throw new ToolError('INVALID_INPUT', 'This Antigravity profile has no WSL backend.', 'Add a new WSL profile.');
+    validateWslProfile(profile.wsl);
+    return base;
+  }
   const root = profileRoot(store, profile.provider, profile.id);
   const normalized = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
   // Fail closed if the directory went away or any component now points elsewhere.
@@ -97,6 +112,7 @@ export async function accountEnvironment(
 
 export function accountScope(profile: AccountProfile, env: NodeJS.ProcessEnv): string {
   const native = profileKey(profile.provider, env);
+  if (profile.wsl) return profile.id + ':wsl:' + createHash('sha256').update(JSON.stringify(profile.wsl)).digest('hex').slice(0,24);
   return profile.kind === 'default' ? native : profile.id + ':' + native;
 }
 
@@ -104,7 +120,8 @@ export function accountScope(profile: AccountProfile, env: NodeJS.ProcessEnv): s
  * No tokens or account identifier leave this function or reach state. */
 export async function verifyAccountIdentity(store: StateStore, profile: AccountProfile, executable: string, env: NodeJS.ProcessEnv) {
   if (profile.kind === 'default') return { state: 'native-default' as const };
-  const native = await readSubscriptionIdentity(profile.provider, executable, env);
+  const native = profile.wsl ? await wslAgyIdentity(profile.wsl) : await readSubscriptionIdentity(profile.provider, executable, env);
+  if (native.state === 'missing') return {state:'missing' as const};
   if (!native.identity) return { state: native.state };
   return store.transaction(state => {
     const entry = selectAccount(state, profile.provider, profile.id);

@@ -176,7 +176,7 @@ agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and opti
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
 agentmux accounts list [<kind>] [--json]   List account profiles
-agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
+agentmux accounts add <kind> <account> [<label>] [--wsl-distro <distro>] [--json]   Create an isolated native profile
 agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers
 agentmux accounts status <kind> <account> [--json]   Show login and last quota observation
 agentmux accounts doctor [<kind>] [--json]   Check account login and identity
