@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp,mkdir,rm,readFile,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join,delimiter,dirname } from 'node:path';
 import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
-import { writeFakeCommand } from './helpers.js';
+import { writeFakeCommand, writeProtocolCommand } from './helpers.js';
 import { settingsPath, updateSettings } from '../src/worker-mcp.js';
 
 async function fixture(run:(x:{root:string;bin:string;cwd:string;store:StateStore;manager:AgentManager;log:string;auth:string})=>Promise<void>){
@@ -28,7 +29,12 @@ async function fixture(run:(x:{root:string;bin:string;cwd:string;store:StateStor
 
 type Fixture=Parameters<Parameters<typeof fixture>[0]>[0];
 async function install(x:Fixture,provider:'codex'|'claude'|'antigravity'){
-  const command=provider==='antigravity'?'agy':provider;
+  if(provider==='antigravity'){
+    const peer=fileURLToPath(new URL('./fixtures/resilience-agy-peer.cjs', import.meta.url));
+    await writeProtocolCommand(x.bin,'agy',peer,[x.log]);
+    return;
+  }
+  const command=provider;
   const src=[
     '#!/usr/bin/env node',
     "const fs=require('node:fs');const args=process.argv.slice(2);",

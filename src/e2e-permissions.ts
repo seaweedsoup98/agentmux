@@ -41,7 +41,7 @@ const probe = kind === 'codex' ? await CodexAppServerPool.probe(codexAppServerLa
   : await AcpSessionPool.probe({ command: exe, args: ['acp', '--sandbox'], cwd: repo });
 await updateRegistry(registryPath(statePath), (registry) => {
   const now = new Date().toISOString();
-  registry.agents[kind] = { id: kind, kind, enabled: true, transport: kind === 'codex' ? 'app-server' : 'acp', defaults: {},
+  registry.agents[kind] = { id: kind, kind, enabled: true, defaults: {},
     catalog: probe.catalog, agentInfo: probe.agentInfo, registeredAt: now, updatedAt: now };
 });
 // Without a named model, the provider's own default (what it reports as current) is used.

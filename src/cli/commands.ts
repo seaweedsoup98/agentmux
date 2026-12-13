@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
 import {
-  TRANSPORT_DESCRIPTIONS,
   agentsCheck,
   agentsList,
   agentsProbe,
@@ -68,20 +67,6 @@ const DRY_RUN_OPTION: OptionSpec = {
 const KIND_POSITIONAL: PositionalSpec = {
   name: 'kind',
   description: 'Agent kind: antigravity (agy), codex, or claude',
-};
-
-const TRANSPORT_OPTION: OptionSpec = {
-  name: 'transport',
-  type: 'string',
-  arg: '<name>',
-  description:
-    'Transport override: acp (' +
-    TRANSPORT_DESCRIPTIONS.acp +
-    '), app-server (' +
-    TRANSPORT_DESCRIPTIONS['app-server'] +
-    '), or cli (' +
-    TRANSPORT_DESCRIPTIONS.cli +
-    ')',
 };
 
 const MODEL_OPTION: OptionSpec = {
@@ -368,23 +353,15 @@ export const CLI_TABLE: CommandTable = {
       path: ['agents', 'probe'],
       summary: 'Read a live model catalog without sending a prompt',
       positionals: [KIND_POSITIONAL],
-      options: [TRANSPORT_OPTION, JSON_OPTION],
+      options: [JSON_OPTION],
       run: (ctx) =>
-        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
-          agentsProbe(
-            {
-              kind: ctx.positionals[0],
-              transport: ctx.options.transport as string | undefined,
-            },
-            out,
-          ),
-        ),
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => agentsProbe({ kind: ctx.positionals[0] }, out)),
     },
     {
       path: ['agents', 'register'],
       summary: 'Register a worker agent with a default model and effort',
       positionals: [KIND_POSITIONAL],
-      options: [MODEL_OPTION, EFFORT_OPTION, TRANSPORT_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
+      options: [MODEL_OPTION, EFFORT_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
       examples: [
         'agentmux agents register codex --model gpt-5.5-codex --effort high',
         'agentmux agents register claude --model claude-opus-4-7',
@@ -396,7 +373,6 @@ export const CLI_TABLE: CommandTable = {
               kind: ctx.positionals[0],
               model: ctx.options.model as string | undefined,
               effort: ctx.options.effort as string | undefined,
-              transport: ctx.options.transport as string | undefined,
               probeUsage: ctx.options.usage !== false,
             },
             out,

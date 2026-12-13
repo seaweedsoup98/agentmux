@@ -9,7 +9,7 @@ import { registryPath, updateRegistry } from '../src/agents.js';
 import { AgentManager } from '../src/manager.js';
 import { NeedsInputError } from '../src/model-policy.js';
 import { StateStore } from '../src/state.js';
-import { writeFakeCommand } from './helpers.js';
+import { writeProtocolCommand } from './helpers.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-runtime-agent.mjs', import.meta.url));
 const CATALOG = parseCatalog({ configOptions: [
@@ -25,13 +25,13 @@ async function setup(defaults: { model?: string; thoughtLevel?: string } = {}) {
   await mkdir(bin);
   await mkdir(cwd);
   // Health probes of the native CLI; the turn itself runs over the ACP fixture.
-  await writeFakeCommand(bin, 'agy', '#!/usr/bin/env node\n// conversation_id\nprocess.exit(0);\n');
+  await writeProtocolCommand(bin, 'agy', FIXTURE);
   const statePath = join(root, 'state.json');
   await updateRegistry(registryPath(statePath), (registry) => {
     const now = new Date().toISOString();
     registry.agents.antigravity = {
-      id: 'antigravity', kind: 'antigravity', enabled: true, transport: 'acp',
-      command: process.execPath, args: [FIXTURE], defaults, catalog: CATALOG, registeredAt: now, updatedAt: now,
+      id: 'antigravity', kind: 'antigravity', enabled: true,
+      defaults, catalog: CATALOG, registeredAt: now, updatedAt: now,
     };
     registry.roleDefaults = { reviewer: { thoughtLevel: 'high' } };
   });

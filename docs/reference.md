@@ -78,7 +78,7 @@ Version numbers must match. If no model is named, the default chosen at registra
 | --- | --- | --- |
 | Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` |
 | Codex | Codex app-server (official JSON-RPC) | `thread_id` |
-| Claude Code | headless CLI (`claude -p`); `claude-agent-acp` optional | `session_id` |
+| Claude Code | headless CLI (`claude -p`) | `session_id` |
 
 With the ACP and app-server transports, one agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. The CLI transport starts a process per turn and resumes the native session by ID. Tool calls, plans, context-window usage and cost are recorded on the job and in the event journal; `wait` shows the current activity.
 
@@ -176,8 +176,8 @@ agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and opti
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
 agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
-agentmux agents probe <kind> [--transport <name>]   Read the live model catalog (no prompt is sent)
-agentmux agents register <kind> --model <name> [--effort <level>] [--transport acp|app-server|cli]   Register an agent
+agentmux agents probe <kind>   Read the live model catalog (no prompt is sent)
+agentmux agents register <kind> --model <name> [--effort <level>]   Register an agent
 agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]   Change its defaults
 agentmux agents enable|disable|remove|refresh <kind>   Enable, disable, remove, or re-read its catalog
 agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked

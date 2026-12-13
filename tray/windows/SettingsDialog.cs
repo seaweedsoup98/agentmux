@@ -238,9 +238,8 @@ namespace AgentMux.Tray
             Ui.Select(_model, J.Str(agent, "defaults", "model"));
             FillLevels(catalog, J.Str(agent, "defaults", "thoughtLevel"));
             var info = J.Obj(agent, "agentInfo");
-            _info.Text = "Transport " + J.Str(agent, "transport") +
-                (info != null ? " · " + J.Str(info, "name") + " " + J.Str(info, "version") : "") +
-                " · catalog checked " + J.Ago(J.Str(catalog, "observedAt")) +
+            _info.Text = (info != null ? J.Str(info, "name") + " " + J.Str(info, "version") + "  |  " : "") +
+                "Catalog checked " + J.Ago(J.Str(catalog, "observedAt")) +
                 Environment.NewLine + "Default changes apply to new sessions, not running ones.";
             _loading = false;
             UpdateControlStates();

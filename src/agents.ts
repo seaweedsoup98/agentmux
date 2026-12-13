@@ -5,22 +5,25 @@ import type { AgentCatalog } from './acp/catalog.js';
 import { PROVIDERS, type AccessMode, type ProviderName } from './types.js';
 
 /** User-managed agent registry (~/.agentmux/agents.json), edited by the tray or
- * `agentmux agents`. When the file does not exist AgentMux keeps v0.2 behaviour:
- * every installed provider is usable through its headless CLI. */
+ * `agentmux agents`. When the file does not exist, each installed provider is
+ * usable through its fixed transport without registering it first. */
 
 export type AgentTransportKind = 'acp' | 'app-server' | 'cli';
 
-/** Default transport per kind: first-party protocols where they exist, the v0.2 CLI otherwise. */
-export const DEFAULT_TRANSPORT: Record<ProviderName, AgentTransportKind> = { antigravity: 'acp', codex: 'app-server', claude: 'cli' };
+/** The one transport each agent runs over, registered or not; users never choose one. Codex: its
+ * App Server (persistent, thread/resume, turn/interrupt, model/list). AGY: its built-in ACP server
+ * (persistent, session/resume and session/load, per-model efforts). Claude Code: its headless CLI
+ * (--resume each turn, quota events, strict MCP config); its ACP adapter needs another install.
+ * A conversation started on another transport resumes on these (verified for AGY CLI -> ACP and
+ * codex exec -> App Server). */
+export const AGENT_TRANSPORT: Record<ProviderName, AgentTransportKind> = { antigravity: 'acp', codex: 'app-server', claude: 'cli' };
+
+export function transportFor(kind: ProviderName): AgentTransportKind { return AGENT_TRANSPORT[kind]; }
 
 export interface RegisteredAgent {
   id: ProviderName;
   kind: ProviderName;
   enabled: boolean;
-  transport: AgentTransportKind;
-  /** ACP launch override; defaults per kind are used when absent. */
-  command?: string;
-  args?: string[];
   defaults: { model?: string; thoughtLevel?: string };
   catalog?: AgentCatalog;
   agentInfo?: { name?: string; version?: string };
@@ -44,11 +47,6 @@ export interface AgentRegistry {
   roleDefaults?: Record<string, RoleDefault>;
 }
 
-export const ACP_PACKAGES: Record<ProviderName, { command: string; install?: string; label: string }> = {
-  antigravity: { command: 'agy', label: 'Antigravity (agy acp)' },
-  codex: { command: 'codex-acp', install: 'npm install -g @agentclientprotocol/codex-acp', label: 'Codex (codex-acp)' },
-  claude: { command: 'claude-agent-acp', install: 'npm install -g @agentclientprotocol/claude-agent-acp', label: 'Claude Code (claude-agent-acp)' },
-};
 
 export function registryPath(statePath: string): string {
   return join(dirname(statePath), 'agents.json');
@@ -65,6 +63,7 @@ export async function loadRegistry(path: string): Promise<AgentRegistry | undefi
   for (const key of Object.keys(parsed.agents)) {
     if (!(PROVIDERS as readonly string[]).includes(key)) delete (parsed.agents as Record<string, unknown>)[key];
   }
+  for (const agent of Object.values(parsed.agents)) if (agent) dropLegacyTransport(agent);
   return parsed;
 }
 
@@ -101,29 +100,30 @@ export async function replaceFile(from: string, to: string): Promise<void> {
   }
 }
 
-/** ACP launch arguments for a kind and access ceiling (before the per-session mode is applied). */
-export function acpLaunchArgs(agent: Pick<RegisteredAgent, 'kind' | 'args'>, access: AccessMode): string[] {
-  const base = agent.args ?? (agent.kind === 'antigravity' ? ['acp'] : []);
-  if (agent.kind !== 'antigravity') return [...base];
-  if (access === 'read-only') return [...base, '--sandbox', '--agent', 'agentmux-readonly'];
-  if (access === 'full') return [...base, '--dangerously-skip-permissions'];
-  return [...base, '--sandbox'];
+/** Registrations from AgentMux 0.7 and earlier name a transport and may carry a launch override
+ * for it. Both are dropped (the next write leaves them out); a catalog read over another transport
+ * than the agent's own is marked old, so it is read again. */
+function dropLegacyTransport(agent: RegisteredAgent): void {
+  const legacy = agent as RegisteredAgent & { transport?: string; command?: unknown; args?: unknown };
+  if (legacy.transport !== undefined && legacy.transport !== AGENT_TRANSPORT[agent.kind]) delete agent.catalogVersion;
+  delete legacy.transport;
+  delete legacy.command;
+  delete legacy.args;
 }
 
-/** The ACP mode a worker runs in for each access level, by exact name (docs/design/worker-policy.md).
- * AGY read-only stays in `default`: its `plan` mode writes a plan file and waits for approval. */
-const ACP_MODES: Record<ProviderName, Record<AccessMode, string>> = {
-  antigravity: { 'read-only': 'default', 'workspace-write': 'accept-edits', full: 'accept-edits' },
-  claude: { 'read-only': 'plan', 'workspace-write': 'acceptEdits', full: 'bypassPermissions' },
-  codex: { 'read-only': 'read-only', 'workspace-write': 'workspace-write', full: 'agent-full-access' },
-};
-
-export function acpModeFor(kind: ProviderName, access: AccessMode): string {
-  return ACP_MODES[kind][access];
+/** AGY's ACP arguments for an access ceiling (before the per-session mode is applied). */
+export function agyAcpArgs(access: AccessMode): string[] {
+  if (access === 'read-only') return ['acp', '--sandbox', '--agent', 'agentmux-readonly'];
+  if (access === 'full') return ['acp', '--dangerously-skip-permissions'];
+  return ['acp', '--sandbox'];
 }
 
-export function acpCommand(agent: Pick<RegisteredAgent, 'kind' | 'command'>): string {
-  return agent.command ?? ACP_PACKAGES[agent.kind].command;
+/** The ACP mode an AGY worker runs in for each access level, by exact name (docs/design/worker-policy.md).
+ * Read-only stays in `default`: AGY's `plan` mode writes a plan file and waits for approval. */
+const AGY_MODES: Record<AccessMode, string> = { 'read-only': 'default', 'workspace-write': 'accept-edits', full: 'accept-edits' };
+
+export function agyModeFor(access: AccessMode): string {
+  return AGY_MODES[access];
 }
 
 export function publicRegistryAgent(agent: RegisteredAgent) {

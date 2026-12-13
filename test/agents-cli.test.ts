@@ -126,7 +126,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(r.json.ok, true);
       assert.equal(r.json.action, 'registered');
       assert.equal(r.json.agent.kind, 'antigravity');
-      assert.equal(r.json.agent.transport, 'acp');
+      assert.equal(r.json.agent.transport, undefined);
       assert.equal(r.json.agent.enabled, true);
       assert.deepEqual(r.json.agent.defaults, { model: 'gemini-3.8-flash', modelName: 'Gemini 3.8 Flash', thoughtLevel: 'high', thoughtLevelName: 'High' });
       assert.deepEqual(r.json.agent.agentInfo, { name: 'Fake AGY', version: '9.9.9' });
@@ -143,7 +143,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
     await t.test('codex registers from app-server model/list with reasoning efforts as thought levels', async () => {
       const r = await cli(env, 'agents', 'register', 'codex', '--model', 'codex 5.5', '--thought', 'extra', '--json');
       assert.equal(r.code, 0, r.stderr + r.stdout);
-      assert.equal(r.json.agent.transport, 'app-server');
+      assert.equal(r.json.agent.transport, undefined);
       assert.equal(r.json.agent.defaults.model, 'gpt-5.5-codex');
       assert.equal(r.json.agent.defaults.thoughtLevel, 'xhigh');
       assert.deepEqual(r.json.agent.catalog.thoughtLevels.map((l: any) => l.value), ['low', 'medium', 'high', 'xhigh']);
@@ -155,7 +155,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
     await t.test('claude registers from the static alias catalog', async () => {
       const r = await cli(env, 'agents', 'register', 'claude-code', '--model', 'claude opus 5.5', '--thought', 'max', '--json');
       assert.equal(r.code, 0, r.stderr + r.stdout);
-      assert.equal(r.json.agent.transport, 'cli');
+      assert.equal(r.json.agent.transport, undefined);
       assert.equal(r.json.agent.defaults.model, 'claude-opus-5-5');
       assert.equal(r.json.agent.defaults.thoughtLevel, 'max');
       const alias = await cli(env, 'agents', 'set-default', 'claude', '--model', 'sonnet', '--json');
@@ -163,8 +163,8 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(alias.json.agent.defaults.model, 'sonnet');
       assert.equal(alias.json.agent.defaults.thoughtLevel, 'max');
       const unsupported = await cli(env, 'agents', 'register', 'claude', '--transport', 'app-server', '--model', 'opus', '--json');
-      assert.equal(unsupported.code, 1);
-      assert.equal(unsupported.json.error.code, 'unsupported_transport');
+      assert.equal(unsupported.code, 2);
+      assert.match(unsupported.stderr + unsupported.stdout, /--transport/);
     });
 
     await t.test('set-default, enable/disable, role defaults and remove go through the registry', async () => {
@@ -216,8 +216,8 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.equal(list.code, 0);
       assert.deepEqual(list.json.agents.map((a: any) => [a.kind, a.enabled]), [['codex', false], ['antigravity', true]]);
       assert.deepEqual(list.json.roleDefaults, { reviewer: { thoughtLevel: 'high' } });
-      assert.deepEqual(list.json.kinds.map((k: any) => [k.kind, k.registered, k.defaultTransport]),
-        [['codex', true, 'app-server'], ['claude', false, 'cli'], ['antigravity', true, 'acp']]);
+      assert.deepEqual(list.json.kinds.map((k: any) => [k.kind, k.registered]),
+        [['codex', true], ['claude', false], ['antigravity', true]]);
       const stored = JSON.parse(await readFile(registry, 'utf8'));
       assert.equal(stored.version, 1);
       assert.equal(stored.agents.antigravity.defaults.model, 'gemini-3.8-pro');

@@ -294,7 +294,7 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
       fallbackPolicy: options.fallbackPolicy ?? 'suggest',
       fallbackProviders: options.fallbackProviders,
       effort: selection.effort,
-      ...(selection.transport ? { transport: selection.transport } : {}),
+      transport: selection.transport,
       role: options.role,
       access,
       timeoutMs,

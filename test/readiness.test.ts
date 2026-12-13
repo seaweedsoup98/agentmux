@@ -6,7 +6,6 @@ import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { TRANSPORT_DESCRIPTIONS } from '../src/agents-cli.js';
 import { runCli } from '../src/cli.js';
 import { EXIT_FAILED, EXIT_NEEDS_INPUT, EXIT_OK, type CliIo } from '../src/cli/index.js';
 import { formatExecutionEnvironment } from '../src/cli/handlers.js';
@@ -507,16 +506,9 @@ test('human names replace internal window, broker-off, and transport labels', as
   assert.equal(formatExecutionEnvironment('current-shell'), 'broker off (starts when needed)');
   assert.equal(formatExecutionEnvironment('broker'), 'broker running');
 
-  assert.ok(TRANSPORT_DESCRIPTIONS.acp.length > 0);
-  assert.ok(TRANSPORT_DESCRIPTIONS['app-server'].length > 0);
-  assert.ok(TRANSPORT_DESCRIPTIONS.cli.length > 0);
-
   const helpCap = captureIo();
   assert.equal(await runCli(['agents', 'register', '--help'], helpCap.io), EXIT_OK);
-  for (const desc of Object.values(TRANSPORT_DESCRIPTIONS)) {
-    const normalized = helpCap.stdout.replace(/\s+/g, ' ');
-    assert.ok(normalized.includes(desc), 'help missing transport description: ' + desc);
-  }
+  assert.doesNotMatch(helpCap.stdout, /--transport/);
 
   const root = await mkdtemp(join(tmpdir(), 'agentmux-human-names-'));
   const home = join(root, 'home');
@@ -624,7 +616,7 @@ test('agents list shows cleared-default notice in human output and preserves JSO
       const human = captureIo();
       assert.equal(await runCli(['agents', 'list'], human.io), EXIT_OK);
       assert.ok(human.stdout.includes(noticeMsg), human.stdout);
-      assert.ok(human.stdout.includes(TRANSPORT_DESCRIPTIONS.acp), human.stdout);
+      assert.doesNotMatch(human.stdout, /--transport/);
 
       const jsonCap = captureIo();
       assert.equal(await runCli(['agents', 'list', '--json'], jsonCap.io), EXIT_OK);

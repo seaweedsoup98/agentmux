@@ -65,25 +65,19 @@ namespace AgentMux.Tray
         public bool Registered { get; }
         public bool Enabled { get; }
         public bool? Installed { get; }
-        public string DefaultTransport { get; }
-        public IReadOnlyList<string> Transports { get; }
 
         public TrayKindItem(
             string kind,
             string label,
             bool registered,
             bool enabled,
-            bool? installed,
-            string defaultTransport,
-            IReadOnlyList<string> transports)
+            bool? installed)
         {
             Kind = kind;
             Label = label;
             Registered = registered;
             Enabled = enabled;
             Installed = installed;
-            DefaultTransport = defaultTransport;
-            Transports = transports;
         }
     }
 
@@ -431,9 +425,7 @@ namespace AgentMux.Tray
                     var installed = J.TryBool(k, "installed");
                     if (!installed.HasValue && providerInstalled.TryGetValue(kind, out var provInst))
                         installed = provInst;
-                    var defaultTransport = J.Str(k, "defaultTransport");
-                    var transports = J.Strings(k, "transports");
-                    items.Add(new TrayKindItem(kind, label, registered, enabled, installed, defaultTransport, transports));
+                    items.Add(new TrayKindItem(kind, label, registered, enabled, installed));
                 }
             }
 
@@ -449,9 +441,7 @@ namespace AgentMux.Tray
                         KindLabel(kind),
                         false,
                         false,
-                        installed,
-                        null,
-                        new List<string>()));
+                        installed));
                 }
             }
 

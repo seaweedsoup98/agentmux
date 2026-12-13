@@ -3,7 +3,7 @@
 import { knowsModelLevels, levelsForModel } from './acp/catalog.js';
 import { KIND_LABELS } from './agent-catalog.js';
 import { catalogCurrent } from './agent-upkeep.js';
-import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
+import { loadRegistry, registryPath, transportFor, type AgentRegistry } from './agents.js';
 import { claudeStatuslineState } from './claude-statusline.js';
 import { checkProvider, isBrokenProvider, loginHint, type CheckState, type ProviderHealth } from './doctor.js';
 import { CLAUDE_MODEL_ID } from './model-policy.js';
@@ -219,7 +219,7 @@ function assemble(
     defaults = { ok: true, state: 'ok', model, ...(thoughtLevel ? { thoughtLevel } : {}), detail: model + (thoughtLevel ? ' / ' + thoughtLevel : ' / model default level') };
   }
 
-  const source = catalog ? (kind === 'claude' ? 'static' : agent.transport) : undefined;
+  const source = catalog ? (kind === 'claude' ? 'static' : transportFor(kind)) : undefined;
   const catalogAge = catalog?.observedAt ? formatAge(catalog.observedAt, nowMs) : undefined;
   const catalogCheck: AgentReadiness['catalog'] = !catalog?.models.length
     ? { ok: false, state: 'problem', detail: 'no catalog', step: agentmuxCommand('agents refresh ' + kind) }

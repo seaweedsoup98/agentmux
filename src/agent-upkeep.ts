@@ -54,10 +54,7 @@ export interface CatalogRefresh { agent: RegisteredAgent; probe: AgentCatalogPro
 export async function refreshAgentCatalog(path: string, kind: ProviderName, timeoutMs = 60_000, knownVersion?: string): Promise<CatalogRefresh | undefined> {
   const entry = (await loadRegistry(path))?.agents[kind];
   if (!entry) return undefined;
-  const probe = await probeAgentCatalog(kind, {
-    transport: entry.transport, timeoutMs,
-    ...(entry.command ? { command: entry.command } : {}), ...(entry.args ? { args: entry.args } : {}),
-  });
+  const probe = await probeAgentCatalog(kind, { timeoutMs });
   return updateRegistry(path, (registry) => {
     const live = registry.agents[kind];
     if (!live) return undefined;

@@ -7,7 +7,7 @@ import { levelsForModel, type CatalogChoice } from './acp/catalog.js';
 import { KIND_LABELS, probeAgentCatalog } from './agent-catalog.js';
 import { catalogCurrent, refreshAgentCatalog } from './agent-upkeep.js';
 import { storeRegistration, currentRegistryPath } from './agents-cli.js';
-import { DEFAULT_TRANSPORT, loadRegistry } from './agents.js';
+import { loadRegistry } from './agents.js';
 import { classifyFailure } from './compatibility.js';
 import { loginHint, type ProviderHealth } from './doctor.js';
 import { statuslineItem, trayItem, type InstallContext, type InstallItem, type ItemChange } from './install/items.js';
@@ -76,9 +76,8 @@ export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: bo
       continue;
     }
     if (dryRun) { actions.push({ item: label, status: 'planned', detail: 'read its model list (no prompt), choose a default model and level, register' }); continue; }
-    const transport = DEFAULT_TRANSPORT[kind];
     let probe;
-    try { probe = await probeAgentCatalog(kind, { transport }); } catch (error) {
+    try { probe = await probeAgentCatalog(kind); } catch (error) {
       const code = classifyFailure({ provider: kind, exception: message(error), phase: 'preflight' }).code;
       if (code === 'AUTH_REQUIRED' || code === 'AUTH_EXPIRED') { actions.push(loginNeeded(kind)); continue; }
       actions.push({ item: label, status: 'failed', detail: 'could not read its model list: ' + message(error) });
@@ -97,7 +96,7 @@ export async function setupAgents(kinds: ProviderName[], p: Prompter, dryRun: bo
       level = choices[await pick(p, label + ' thought level for ' + model + ':', choices, Math.max(0, preset))].value || undefined;
     }
     try {
-      await storeRegistration(path, kind, transport, probe, model, level);
+      await storeRegistration(path, kind, probe, model, level);
       actions.push({ item: label, status: 'done', detail: 'registered with ' + model + (level ? ' / ' + level : '') });
     } catch (error) {
       actions.push({ item: label, status: 'failed', detail: message(error) });

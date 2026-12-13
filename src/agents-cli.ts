@@ -2,9 +2,9 @@ import { CATALOG_VERSION, catalogCurrent, refreshAgentCatalog, storeCatalog } fr
 import { checkReadiness, formatReadiness } from './readiness.js';
 import { LEVEL_ORDER, knowsModelLevels, levelName, levelsForModel, resolveModelName, resolveThoughtLevel, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import {
-  AgentCatalogError, KIND_LABELS, TRANSPORTS, parseAgentKind, parseTransport, probeAgentCatalog, type AgentCatalogProbe,
+  AgentCatalogError, KIND_LABELS, parseAgentKind, probeAgentCatalog, type AgentCatalogProbe,
 } from './agent-catalog.js';
-import { DEFAULT_TRANSPORT, loadRegistry, registryPath, updateRegistry, type AgentRegistry, type AgentTransportKind, type RegisteredAgent } from './agents.js';
+import { loadRegistry, registryPath, updateRegistry, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { EXIT_FAILED, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE } from './cli/exit-codes.js';
 import { UsageError } from './cli/types.js';
 import { CLAUDE_MODEL_ID } from './model-policy.js';
@@ -55,9 +55,6 @@ export function agentView(agent: RegisteredAgent) {
     kind: agent.kind,
     label: KIND_LABELS[agent.kind],
     enabled: agent.enabled,
-    transport: agent.transport,
-    ...(agent.command ? { command: agent.command } : {}),
-    ...(agent.args ? { args: agent.args } : {}),
     defaults: {
       model: agent.defaults.model ?? null,
       modelName: model?.name ?? agent.defaults.model ?? null,
@@ -78,8 +75,6 @@ export function kindsView(registry: AgentRegistry | undefined) {
     label: KIND_LABELS[kind],
     registered: Boolean(registry?.agents[kind]),
     enabled: registry?.agents[kind]?.enabled ?? false,
-    defaultTransport: DEFAULT_TRANSPORT[kind],
-    transports: [...TRANSPORTS[kind]],
   }));
 }
 
@@ -157,13 +152,9 @@ function staleLevel(catalog: AgentCatalog | undefined, model: string | undefined
   return Boolean(catalog && level && knowsModelLevels(catalog, model) && !levelsForModel(catalog, model).some((l) => l.value === level));
 }
 
-async function probe(kind: ProviderName, transport: RegisteredAgent['transport'], agent?: RegisteredAgent): Promise<AgentCatalogProbe> {
+async function probe(kind: ProviderName): Promise<AgentCatalogProbe> {
   try {
-    return await probeAgentCatalog(kind, {
-      transport,
-      ...(agent?.transport === transport && agent.command ? { command: agent.command } : {}),
-      ...(agent?.transport === transport && agent.args ? { args: agent.args } : {}),
-    });
+    return await probeAgentCatalog(kind);
   } catch (error) {
     if (error instanceof AgentCatalogError) throw new CliError(error.code, error.message);
     throw error;
@@ -171,15 +162,13 @@ async function probe(kind: ProviderName, transport: RegisteredAgent['transport']
 }
 
 /** Write a registration from a probe and an already validated model/level pair. */
-export async function storeRegistration(path: string, kind: ProviderName, transport: RegisteredAgent['transport'],
+export async function storeRegistration(path: string, kind: ProviderName,
   result: AgentCatalogProbe, model: string, thoughtLevel?: string): Promise<RegisteredAgent> {
   const now = new Date().toISOString();
   return updateRegistry(path, (registry) => {
     const previous = registry.agents[kind];
     const next: RegisteredAgent = {
-      id: kind, kind, enabled: true, transport,
-      ...(previous?.transport === transport && previous.command ? { command: previous.command } : {}),
-      ...(previous?.transport === transport && previous.args ? { args: previous.args } : {}),
+      id: kind, kind, enabled: true,
       defaults: { model, ...(thoughtLevel ? { thoughtLevel } : {}) },
       catalog: result.catalog,
       catalogVersion: CATALOG_VERSION,
@@ -204,21 +193,10 @@ function emit(out: CliOutput, value: Record<string, unknown>, human: string): nu
   return EXIT_OK;
 }
 
-export const TRANSPORT_DESCRIPTIONS: Record<AgentTransportKind, string> = {
-  acp: 'persistent session over Agent Client Protocol',
-  'app-server': 'persistent Codex App Server session',
-  cli: 'one headless CLI process per turn',
-};
-
-export function formatTransport(transport: AgentTransportKind): string {
-  return transport + ' (' + TRANSPORT_DESCRIPTIONS[transport] + ')';
-}
-
 function describe(agent: RegisteredAgent): string {
   const view = agentView(agent);
-  return KIND_LABELS[agent.kind].padEnd(13) + (agent.enabled ? 'enabled ' : 'disabled') + '  ' + agent.transport.padEnd(10) +
-    ' model=' + (view.defaults.model ?? '-') + ' effort=' + (view.defaults.thoughtLevel ?? '-') +
-    '  (' + TRANSPORT_DESCRIPTIONS[agent.transport] + ')';
+  return KIND_LABELS[agent.kind].padEnd(13) + (agent.enabled ? 'enabled ' : 'disabled') +
+    '  model=' + (view.defaults.model ?? '-') + ' effort=' + (view.defaults.thoughtLevel ?? '-');
 }
 
 function describeListEntry(agent: RegisteredAgent): string {
@@ -242,31 +220,25 @@ export async function agentsList(out: CliOutput): Promise<number> {
   }, agents.length ? agents.map(describeListEntry).join('\n') : 'No agents registered. Use ' + agentmuxCommand('agents register <kind> --model <name>') + '.');
 }
 
-export async function agentsProbe(args: { kind: string; transport?: string }, out: CliOutput): Promise<number> {
-  const path = currentRegistryPath();
+export async function agentsProbe(args: { kind: string }, out: CliOutput): Promise<number> {
   const kind = parseKind(args.kind);
-  const transport = parseKindTransport(kind, args.transport);
-  const existing = (await loadRegistry(path))?.agents[kind];
-  const result = await probe(kind, transport, existing);
+  const result = await probe(kind);
   return emit(out, {
-    ok: true, kind, label: KIND_LABELS[kind], transport, source: result.source,
+    ok: true, kind, label: KIND_LABELS[kind], source: result.source,
     agentInfo: result.agentInfo ?? null, catalog: catalogView(result.catalog), ...(result.note ? { note: result.note } : {}),
   }, result.catalog.models.map((m) => m.value + (m.name !== m.value ? '  (' + m.name + ')' : '')).join('\n') +
-    (result.catalog.thoughtLevels.length ? '\nthought levels: ' + result.catalog.thoughtLevels.map((l) => l.value).join(', ') : '') +
-    '\ntransport: ' + formatTransport(transport));
+    (result.catalog.thoughtLevels.length ? '\nthought levels: ' + result.catalog.thoughtLevels.map((l) => l.value).join(', ') : ''));
 }
 
 export async function agentsRegister(
-  args: { kind: string; model?: string; effort?: string; transport?: string; probeUsage: boolean },
+  args: { kind: string; model?: string; effort?: string; probeUsage: boolean },
   out: CliOutput,
 ): Promise<number> {
   const path = currentRegistryPath();
   const kind = parseKind(args.kind);
-  const transport = parseKindTransport(kind, args.transport);
   const modelInput = args.model;
   const thoughtInput = args.effort;
-  const existing = (await loadRegistry(path))?.agents[kind];
-  const result = await probe(kind, transport, existing);
+  const result = await probe(kind);
   if (modelInput === undefined) {
     throw needsInput(kind, 'model_unset', 'A default model is required to register ' + KIND_LABELS[kind] + '. Pass --model <name>.', result.catalog);
   }
@@ -276,7 +248,7 @@ export async function agentsRegister(
     ? levelsForModel(result.catalog, selection.model!.value).find((l) => l.value === result.catalog.current.thoughtLevel)
     : undefined;
   const thoughtLevel = selection.thoughtLevel ?? fallbackLevel;
-  const agent = await storeRegistration(path, kind, transport, result, selection.model!.value, thoughtLevel?.value);
+  const agent = await storeRegistration(path, kind, result, selection.model!.value, thoughtLevel?.value);
   // End with what is still missing for this agent (login, usage), not just "registered".
   const readiness = (await checkReadiness({ kinds: [kind], probeUsage: args.probeUsage }).catch(() => []))[0];
   return emit(out, {
@@ -317,7 +289,7 @@ export async function agentsSetDefault(
     // A miss against the cached catalog triggers one live refresh before asking back.
     if (!(error instanceof CliError) || !['catalog_missing', 'model_unknown', 'thought_unknown'].includes(error.code)) throw error;
     try {
-      refreshed = await probe(kind, current.transport, current);
+      refreshed = await probe(kind);
     } catch (probeError) {
       // The cached catalog already answered: a refresh that fails must not hide the choice it offers.
       if (error.code !== 'catalog_missing') throw error;
@@ -498,11 +470,6 @@ function parseKind(value: string | undefined): ProviderName {
   }
 }
 
-function parseKindTransport(kind: ProviderName, value: string | undefined) {
-  try { return parseTransport(kind, value); } catch (error) {
-    throw new CliError('unsupported_transport', error instanceof Error ? error.message : String(error));
-  }
-}
 
 /** Write an error in the stable JSON shape (or as text) and return the exit code. */
 export function reportCliError(error: unknown, out: CliOutput, errorWriter: (text: string) => void): number {

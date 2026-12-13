@@ -62,7 +62,6 @@ namespace AgentMux.Tray
         private readonly TrayContext _tray;
         private readonly List<TrayKindItem> _availableKinds;
         private readonly ComboBox _kind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
-        private readonly ComboBox _transport = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
         private readonly ListBox _models = new ListBox { Height = 170, Dock = DockStyle.Fill, IntegralHeight = false };
         private readonly ComboBox _thought = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
         private readonly Label _status = new Label { AutoSize = true, ForeColor = SystemColors.GrayText, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(3, 7, 3, 3) };
@@ -84,11 +83,9 @@ namespace AgentMux.Tray
 
             var grid = Ui.Grid(2);
             grid.Controls.Add(Ui.Label("Agent"), 0, 0); grid.Controls.Add(_kind, 1, 0);
-            grid.Controls.Add(Ui.Label("Transport"), 0, 1); grid.Controls.Add(_transport, 1, 1);
-            grid.Controls.Add(Ui.Label("Default model"), 0, 2); grid.Controls.Add(_models, 1, 2);
-            grid.Controls.Add(Ui.Label("Thought level"), 0, 3); grid.Controls.Add(_thought, 1, 3);
-            grid.Controls.Add(_status, 1, 4);
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(Ui.Label("Default model"), 0, 1); grid.Controls.Add(_models, 1, 1);
+            grid.Controls.Add(Ui.Label("Thought level"), 0, 2); grid.Controls.Add(_thought, 1, 2);
+            grid.Controls.Add(_status, 1, 3);
             grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -133,20 +130,12 @@ namespace AgentMux.Tray
                 if (Kind == null)
                 {
                     ClearCatalog();
-                    _loading = true;
-                    _transport.Items.Clear();
-                    _loading = false;
                     _status.ForeColor = SystemColors.GrayText;
                     _status.Text = "Choose an agent above to probe its models.";
                     UpdateControlStates();
                     return;
                 }
-                FillTransports();
                 await ProbeAsync();
-            };
-            _transport.SelectedIndexChanged += async (s, e) =>
-            {
-                if (!_loading && Kind != null) await ProbeAsync();
             };
             _models.SelectedIndexChanged += (s, e) =>
             {
@@ -162,13 +151,11 @@ namespace AgentMux.Tray
         }
 
         private string Kind => (_kind.SelectedItem as Choice)?.Value;
-        private string Transport => (_transport.SelectedItem as Choice)?.Value;
 
         protected override void UpdateControlStates()
         {
             var hasKind = Kind != null;
             _kind.Enabled = !IsBusy && _availableKinds.Count > 0;
-            _transport.Enabled = !IsBusy && hasKind && _transport.Items.Count > 0;
             _models.Enabled = !IsBusy && _models.Items.Count > 0;
             _thought.Enabled = !IsBusy && _thoughtLevelsAvailable;
             _probe.Enabled = !IsBusy && hasKind;
@@ -186,20 +173,6 @@ namespace AgentMux.Tray
             _loading = false;
         }
 
-        private void FillTransports()
-        {
-            _loading = true;
-            _transport.Items.Clear();
-            var kind = _availableKinds.FirstOrDefault(k => k.Kind == Kind);
-            var transports = kind != null ? new List<string>(kind.Transports) : new List<string>();
-            var preferred = kind?.DefaultTransport;
-            if (transports.Count == 0) transports.Add(preferred ?? "default");
-            foreach (var t in transports)
-                _transport.Items.Add(new Choice(t, t + (t == preferred ? " (recommended)" : ""), true));
-            Ui.Select(_transport, preferred);
-            _loading = false;
-        }
-
         private async System.Threading.Tasks.Task ProbeAsync()
         {
             var kind = Kind;
@@ -213,7 +186,6 @@ namespace AgentMux.Tray
             {
                 if (_tray.IsExiting || IsDisposed) return;
                 var args = new List<string> { "agents", "probe", kind, "--json" };
-                if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
                 var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(120), args.ToArray());
                 if (_tray.IsExiting || IsDisposed || version != _probeVersion) return;
                 if (!result.Ok)
@@ -268,7 +240,6 @@ namespace AgentMux.Tray
             var kind = Kind;
             if (kind == null || _tray.IsExiting || IsDisposed || !(_models.SelectedItem is Choice model)) return;
             var args = new List<string> { "agents", "register", kind, "--model", model.Value, "--json" };
-            if (Transport != null && Transport != "default") { args.Add("--transport"); args.Add(Transport); }
             if (_thoughtLevelsAvailable && _thought.SelectedItem is Choice level && level.Value != null)
             {
                 args.Add("--thought");

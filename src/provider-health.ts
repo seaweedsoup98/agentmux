@@ -2,7 +2,7 @@ import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
 import { discoverExecutable, profileKey } from './discovery.js';
 import { classifyFailure, makeFailure } from './compatibility.js';
 import { CLAUDE_USAGE_SETUP, normalizeUsage } from './usage.js';
-import type { AgentRegistry, AgentTransportKind, RegisteredAgent } from './agents.js';
+import { transportFor, type AgentRegistry, type AgentTransportKind, type RegisteredAgent } from './agents.js';
 import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
 
 export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
@@ -64,8 +64,10 @@ export class ProviderRegistry {
     }
   }
 
-  async preflight(provider: ProviderName, options: { refresh?: boolean } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
-    const health = await this.inspect(provider, { ...options, details: true });
+  /** `native`: the turn runs over the agent's own server (Codex App Server, AGY ACP), so the
+   * headless CLI flags below do not apply. */
+  async preflight(provider: ProviderName, options: { refresh?: boolean; native?: boolean } = {}): Promise<{ health: ProviderHealth; failure?: ProviderFailure }> {
+    const health = await this.inspect(provider, { ...(options.refresh ? { refresh: true } : {}), details: true });
     if (health.installation === 'missing') return { health, failure: makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe', health.error ?? 'CLI not found') };
     if (health.installation === 'broken') {
       const diagnosed = classifyFailure({ provider, exception: health.error, phase: 'preflight' });
@@ -77,7 +79,7 @@ export class ProviderRegistry {
     // advertised flags instead of silently stripping the sandbox policy.
     const required = provider === 'antigravity' ? ['stdin_prompt','stream_json','sandbox','resume']
       : ['stream_json','sandbox','resume'];
-    const absent = required.filter(flag => health.capabilities?.[flag] === 'not_advertised');
+    const absent = options.native ? [] : required.filter(flag => health.capabilities?.[flag] === 'not_advertised');
     if (absent.length) return { health, failure: makeFailure('VERSION_UNSUPPORTED','preflight','probe','Required CLI capabilities not advertised: ' + absent.join(', ')) };
     return { health };
   }
@@ -124,7 +126,7 @@ function registration(entry: RegisteredAgent | undefined): Partial<RuntimeProvid
   return {
     registered: true,
     enabled: entry.enabled,
-    transport: entry.transport,
+    transport: transportFor(entry.kind),
     defaultEffort: entry.defaults.thoughtLevel,
     models: entry.catalog?.models.map((m) => m.value),
     effortLevels: entry.catalog?.thoughtLevels.map((l) => l.value),

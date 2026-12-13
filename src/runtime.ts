@@ -15,10 +15,9 @@ import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
-import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath, type AgentRegistry, type RegisteredAgent } from './agents.js';
+import { agyAcpArgs, agyModeFor, loadRegistry, registryPath, transportFor, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { catalogFromOtherVersion, ensureCurrentCatalogs } from './agent-upkeep.js';
 import { versionNumber } from './native-version.js';
-import { discoverCommand } from './discovery.js';
 import { answerPermission, type PermissionAnswer } from './permissions.js';
 import { withoutHostSession } from './broker-env.js';
 import { QueueDelivery, type QueueDeliveryOptions } from './codex-delivery.js';
@@ -211,7 +210,7 @@ export class JobRuntime {
             (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.cancel(job.id);
       }
       for (const agent of Object.values(state.agents)) {
-        if (agent.status === 'stopped' && agent.transport && agent.transport !== 'cli') void this.closeAgent(agent.id);
+        if (agent.status === 'stopped' && transportFor(agent.provider) !== 'cli') void this.closeAgent(agent.id);
       }
       const seen = new Set<string>();
       // Insertion order is preserved by the JSON store and transactions.
@@ -271,7 +270,7 @@ export class JobRuntime {
         job.provider = agent.provider;
         job.activity={label:'checking provider',at:job.startedAt};
         job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
-        if (!firstRun && (!agent.transport || agent.transport === 'cli')) canceledTurn = previousCanceledTurn(state, job);
+        if (!firstRun && transportFor(agent.provider) === 'cli') canceledTurn = previousCanceledTurn(state, job);
         appendEvent(state, {
           type: 'job.started',
           createdAt: job.startedAt,
@@ -348,20 +347,9 @@ export class JobRuntime {
         return;
       }
       const selected = prepared;
-      const provider = getProvider(selected.provider);
       checkpoint = { ...checkpoint, ...(selected.nativeSessionId ? {nativeSessionId:selected.nativeSessionId} : {}) };
-      // Only the headless CLI takes the MCP config; native transports start their own servers.
-      const workerMcp: WorkerMcpConfig = selected.provider === 'claude' && (!selected.transport || selected.transport === 'cli')
-        ? await claudeWorkerMcpConfig(this.store.path) : {};
-      const mcpConfig = workerMcp.path;
-      const runRequest: RunRequest = {
-        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
-        ...(mcpConfig ? { mcpConfig } : {}),
-      };
-      const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
-      command.command = probe.executable!;
-      command.env = agentEnvironment(selected);
-      command.env.AGENTMUX_STATE_PATH = this.store.path;
+      // Only Claude's headless CLI takes the MCP config; native transports start their own servers.
+      const workerMcp: WorkerMcpConfig = transportFor(selected.provider) === 'cli' ? await claudeWorkerMcpConfig(this.store.path) : {};
 
       // Persist a launch barrier before starting the provider. A crash after
       // this barrier is ambiguous and must never trigger an automatic replay.
@@ -395,10 +383,21 @@ export class JobRuntime {
         await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_FAILED','preflight','runtime','Execution canceled or blocked before launch'),prompt,checkpoint);
         return;
       }
-      if (selected.transport && selected.transport !== 'cli') {
+      if (transportFor(selected.provider) !== 'cli') {
         await this.executeNative(selected, request, probe.executable!, checkpoint, probe.version);
         return;
       }
+
+      const provider = getProvider(selected.provider);
+      const mcpConfig = workerMcp.path;
+      const runRequest: RunRequest = {
+        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        ...(mcpConfig ? { mcpConfig } : {}),
+      };
+      const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
+      command.command = probe.executable!;
+      command.env = agentEnvironment(selected);
+      command.env.AGENTMUX_STATE_PATH = this.store.path;
 
       const parser = provider.parser();
       const recentProgress = new Map<string, number>();
@@ -512,30 +511,15 @@ export class JobRuntime {
   private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint, nativeVersion?: string): Promise<void> {
     const { agentId, jobId, prompt, firstRun } = request;
     let checkpoint = launchCheckpoint;
-    const kind = selected.transport as 'acp' | 'app-server';
+    const kind = transportFor(selected.provider) as 'acp' | 'app-server';
     const transport = this.transports[kind];
     if (!transport) {
       await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','runtime','Native transport unavailable in this execution owner: '+kind),prompt,{...checkpoint,launchAttempted:false});
       return;
     }
-    const registry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
-    const entry = registry?.agents[selected.provider];
-    let command: string | undefined;
-    let args: string[];
-    if (kind === 'acp') {
-      const name = acpCommand({ kind: selected.provider, command: entry?.command });
-      command = selected.provider === 'antigravity' && !entry?.command ? executable : await discoverCommand(name);
-      args = acpLaunchArgs({ kind: selected.provider, args: entry?.args }, selected.access);
-    } else {
-      command = entry?.command ? await discoverCommand(entry.command) : executable;
-      args = entry?.args ?? [...CODEX_APP_SERVER_ARGS];
-    }
-    if (!command) {
-      const hint = ACP_PACKAGES[selected.provider].install;
-      await this.recordFailure(agentId,jobId,{...makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe','ACP agent command not found for '+selected.provider),
-        ...(hint ? { action: 'Install it with: '+hint } : {})},prompt,{...checkpoint,launchAttempted:false});
-      return;
-    }
+    // The agent's own CLI, found by preflight: `agy acp` (AGY) or `codex app-server` (Codex).
+    const command = executable;
+    const args = kind === 'acp' ? agyAcpArgs(selected.access) : [...CODEX_APP_SERVER_ARGS];
     const env = agentEnvironment(selected);
     env.AGENTMUX_STATE_PATH = this.store.path;
     const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
@@ -566,7 +550,7 @@ export class JobRuntime {
       launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp, versionNumber(nativeVersion) ?? null]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
-      ...(kind === 'acp' ? { mode: acpModeFor(selected.provider, selected.access) } : {}),
+      ...(kind === 'acp' ? { mode: agyModeFor(selected.access) } : {}),
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       ...(mcpServers?.length ? { mcpServers } : {}),
       ...(isolateMcp ? { isolateMcp } : {}),
@@ -655,7 +639,8 @@ export class JobRuntime {
     }
     if (existing && !authOverride) return {failure:blockAsPreflight(existing)};
     const deadline = Date.now() + 30_000;
-    let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth});
+    const native = transportFor(agent.provider) !== 'cli';
+    let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth,native});
     // Only read-only probes may retry; a native model turn is never replayed.
     for (let i=0; probe.failure?.retryable && i<2; i++) {
       const sleep = Math.max(1000 * 2**i, probe.failure.retryAt ? Date.parse(probe.failure.retryAt)-Date.now() : 0);
@@ -663,13 +648,13 @@ export class JobRuntime {
       const live = (await this.readBeforeLaunch()).jobs[jobId];
       if (!live || live.cancelRequestedAt || live.status !== 'running') break;
       await delay(sleep);
-      probe = await this.registry.preflight(agent.provider,{refresh:true});
+      probe = await this.registry.preflight(agent.provider,{refresh:true,native});
     }
     if (probe.failure) return {failure:probe.failure};
     let model = requested;
     try {
       // Native transports receive a model already resolved against the agent's own catalog at spawn.
-      if (!agent.transport || agent.transport === 'cli') model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
+      if (transportFor(agent.provider) === 'cli') model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});
