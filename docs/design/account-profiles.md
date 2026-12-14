@@ -6,7 +6,7 @@ An account belongs to a provider. It is not a transport, a model selection, or a
 | --- | --- | --- | --- |
 | Codex | Unchanged | `CODEX_HOME`, with native file-backed sign-in in that home | Native App Server rate limits |
 | Claude Code | Unchanged | `CLAUDE_CONFIG_DIR` | Headless worker events or a configured native statusline; idle may be unknown |
-| Antigravity | Unchanged | Not enabled until Windows identity and credential isolation are verified | Native `usage --json`, with old CLI compatibility fallback |
+| Antigravity | Shared, manually selected native Windows login | No isolated Antigravity profiles | Native `usage --json`, with old CLI compatibility fallback |
 
 ## Try an isolated profile
 
@@ -22,6 +22,26 @@ The login step runs the provider's own sign-in. No OAuth token is copied or save
 
 Isolated profiles do not share transcripts or copy provider configuration. A different identity in the same directory is blocked; sign back in as the original account or add a separate profile. Normal uninstall leaves native and isolated login directories alone. Purge refuses to delete a home that still contains an `accounts` directory.
 
+## Native Antigravity switching on Windows
+
+The user-facing entry point is AgentMux, with no OAuth or token handling implemented by AgentMux.
+Install the separately distributed agy-switch Windows console executable on PATH, or set
+`AGENTMUX_AGY_SWITCH_PATH` to its absolute path. The tested portable 4.10.20 location under
+`%LOCALAPPDATA%` is also recognized. The binary is not redistributed in AgentMux.
+
+```text
+agentmux accounts enroll agy    # Add Account and personally authorize each Google account
+agentmux accounts saved agy
+agentmux accounts switch agy <saved-account-id>
+```
+
+Close running Antigravity/agy processes before a switch. AgentMux requires the original login to
+match one saved account, explicitly requests the helper's CLI-only switch, checks native login
+status instead of the helper's cached selection, and attempts to restore the original if validation
+fails. Antigravity App may see the new shared account the next time it starts. No WSL, automatic
+rotation, parallel Antigravity profiles, or third-party quota refresh is involved. AgentMux does
+not copy, export, or read OAuth secrets. This preserves ordinary Windows workspace and session paths.
+
 ## Data available for a later tray
 
 `agentmux usage --all --json` reports provider, account ID, label, default selection, auth state, and the usage source and observation time when known. Keep each pool and window separate. A reset window no longer presents its old percentage; a disabled or absent window stays unknown. Claude has no supported idle refresh here. A failed quota query may retain the last observation, marked stale rather than current. Never display a percentage from an account with an identity mismatch.
@@ -29,6 +49,6 @@ Isolated profiles do not share transcripts or copy provider configuration. A dif
 ## Verification still required before general release
 
 - Run two *signed-in* isolated sessions concurrently on each supported OS and provider. Fake-provider tests model concurrent sessions, account switching, and drift; they are not proof of native keyring behavior.
-- On Windows with AGY 1.5.28, redirecting home/app-data paths still returned the same signed-in account via `agy login --status`. The [upstream Windows profile discussion](https://github.com/google-antigravity/antigravity-cli/issues/1261) documents a shared Windows Credential Manager entry. Do not enable isolated sign-in for this route; it can affect the user's existing login.
+- Verify actual Antigravity A → B → A with two saved Google accounts, fresh native login observations and the original conversation visible again. Unit tests simulate the switch and restoration; they do not exercise a live credential write.
 - New account reports bind native-default quota to a locally salted identity key and do not adopt observations from the legacy provider-only cache. The existing single-account interfaces still use their existing cache for compatibility. An older CLI without a confirmed identity may show unknown in account reports.
 - There is no automatic account rotation, credential swapping, cross-account resume, or tray UI change in this branch.

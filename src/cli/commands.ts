@@ -1,3 +1,4 @@
+import { runNativeAgyAccounts } from './agy-accounts.js';
 import { runAccounts, runAccountUsage } from './accounts.js';
 import { readFile } from 'node:fs/promises';
 import {
@@ -339,6 +340,14 @@ export const CLI_TABLE: CommandTable = {
         ),
     },
     { path: ['accounts'], summary: 'Configure account profiles without changing the native default login', defaultSubcommand: 'list' },
+    ...(['saved','enroll','switch'] as const).map((action): CommandSpec => ({
+      path:['accounts',action],
+      summary:{saved:'List saved Windows Antigravity sign-ins',enroll:'Add Google accounts for native Antigravity switching',
+        switch:'Switch the native Windows Antigravity login and verify the account'}[action],
+      positionals:[KIND_POSITIONAL,...(action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}] : [])],
+      options:action==='enroll' ? [] : [JSON_OPTION],
+      run:ctx=>runNativeAgyAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io),
+    })),
     ...(['list', 'add', 'use', 'status', 'doctor', 'login'] as const).map((action): CommandSpec => {
       const descriptions = {
         list: 'List native and isolated account profiles', add: 'Create an isolated account profile',

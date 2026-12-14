@@ -24,7 +24,7 @@ function defaultProfile(provider: ProviderName): AccountProfile {
 
 export function accountProfiles(state: AgentmuxState, provider?: ProviderName) {
   return (provider ? [provider] : PROVIDERS).flatMap(kind => [
-    defaultProfile(kind), ...Object.values(state.accountProfiles?.[kind] ?? {}),
+    defaultProfile(kind), ...(kind==='antigravity' ? [] : Object.values(state.accountProfiles?.[kind] ?? {})),
   ].map(({ id, provider, label, kind }) => ({ id, provider, label, kind, isDefault: (state.defaultAccounts?.[provider] ?? DEFAULT_ACCOUNT) === id })));
 }
 

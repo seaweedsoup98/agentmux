@@ -175,6 +175,9 @@ agentmux status [--json]   What is installed, the broker, hosts to restart; exit
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
+agentmux accounts saved <kind> [--json]   List saved Windows Antigravity sign-ins
+agentmux accounts enroll <kind>   Add saved sign-ins through the agy-switch terminal menu
+agentmux accounts switch <kind> <account> [--json]   Change and verify the native Windows login
 agentmux accounts list [<kind>] [--json]   List account profiles
 agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
 agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers
