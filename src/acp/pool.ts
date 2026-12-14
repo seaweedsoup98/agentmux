@@ -95,7 +95,7 @@ export class AcpSessionPool implements TurnTransport {
     try {
       const init = await conn.request('initialize', initializeParams(), timeoutMs);
       checkProtocol(init);
-      const created = await conn.request('session/new', { cwd: launch.sessionCwd ?? launch.cwd, mcpServers: [] }, timeoutMs);
+      const created = await conn.request('session/new', { cwd: launch.cwd, mcpServers: [] }, timeoutMs);
       if (!created || typeof created.sessionId !== 'string') throw new AcpError('session/new returned no session ID');
       const catalog = parseCatalog(created);
       await probeModelLevels(conn, created.sessionId, catalog, Math.min(timeoutMs / 2, 20_000));
@@ -242,7 +242,7 @@ export class AcpSessionPool implements TurnTransport {
   private async ensureSession(entry: Entry, request: AcpTurnRequest, active: ActiveTurn): Promise<void> {
     if (entry.sessionId && request.nativeSessionId === entry.sessionId) return;
     const caps = entry.init?.agentCapabilities ?? {};
-    const cwd = request.launch.sessionCwd ?? request.launch.cwd;
+    const cwd = request.launch.cwd;
     const timeout = this.options.sessionTimeoutMs;
     let result: any;
     if (request.nativeSessionId) {

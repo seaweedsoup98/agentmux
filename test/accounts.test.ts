@@ -32,7 +32,7 @@ test('account registry: default keeps native home, isolated homes cannot adopt o
     assert.equal(accountProfiles(await store.load(), 'codex').filter(p=>p.isDefault).length,1);
     await assert.rejects(addAccount(store,'codex','../other'),/lowercase/);
     await assert.rejects(addAccount(store,'codex','con'),/lowercase/);
-    await assert.rejects(addAccount(store,'antigravity','new'),/requires a WSL distribution/);
+    await assert.rejects(addAccount(store,'antigravity','new'),/isolation/);
     await mkdir(join(root,'accounts','codex','exists'));
     await assert.rejects(addAccount(store,'codex','exists'),{code:'EEXIST'});
     assert.throws(()=>selectAccount({} as never,'codex','constructor'), /not configured/);

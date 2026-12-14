@@ -1,5 +1,3 @@
-import { AcpSessionPool } from '../acp/pool.js';
-import { wslAgyCommand, wslAgyIdentity } from '../agy-wsl.js';
 import { accountEnvironment, accountScope } from '../accounts.js';
 import { profileKey } from '../discovery.js';
 // Model and thought-level selection against the registered agent catalog (spawn and recover handoff).
@@ -28,18 +26,12 @@ const liveCatalogs = new Map<string, { at: number; probe: Promise<AgentRegistry[
  * prompt is sent), with the default set by `providerDefaults` or else the agent's current model.
  * Claude's CLI resolves names itself. Undefined when the catalog cannot be read: the name then
  * goes to the agent as given. */
-async function liveRegistry(ctx: ManagerContext, kind: ProviderName, env = process.env, profile = profileKey(kind, env), account?: AccountProfile): Promise<AgentRegistry | undefined> {
+async function liveRegistry(ctx: ManagerContext, kind: ProviderName, env = process.env, profile = profileKey(kind, env)): Promise<AgentRegistry | undefined> {
   if (kind === 'claude') return undefined;
   const cacheKey = kind + ':' + profile;
   let cached = liveCatalogs.get(cacheKey);
   if (!cached || Date.now() - cached.at > LIVE_CATALOG_MS) {
-    const probe = (async () => {
-      if (!account?.wsl) return probeAgentCatalog(kind, { timeoutMs: 30_000, env });
-      const identity = await wslAgyIdentity(account.wsl);
-      if (identity.state !== 'ready') throw new Error('Sign in to this Antigravity profile before loading its catalog.');
-      const invoke = await wslAgyCommand(account.wsl,['acp'],account.wsl.home);
-      return AcpSessionPool.probe({...invoke,cwd:process.cwd(),sessionCwd:account.wsl.home,env},18000);
-    })().then((result) => {
+    const probe = probeAgentCatalog(kind, { timeoutMs: 30_000, env }).then((result) => {
       const now = new Date().toISOString();
       return { id: kind, kind, enabled: true, defaults: {}, catalog: result.catalog, registeredAt: now, updatedAt: now };
     });
@@ -66,7 +58,7 @@ export async function selectModel(ctx: ManagerContext, options: SpawnOptions, ac
     const entry = registry?.agents[options.provider];
     if (registry && !entry?.enabled) resolveSelection(registry, options.provider, options);
     const env = await accountEnvironment(ctx.store, account);
-    const live = await liveRegistry(ctx, options.provider, env, accountScope(account, env),account);
+    const live = await liveRegistry(ctx, options.provider, env, accountScope(account, env));
     const observed = live?.agents[options.provider];
     if (observed && live && entry) live.agents[options.provider] = { ...observed, defaults: entry.defaults };
     if (live || (options.provider === 'claude' && registry)) {

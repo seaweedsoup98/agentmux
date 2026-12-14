@@ -18,8 +18,6 @@ export interface AcpLaunch {
   command: string;
   args: string[];
   cwd: string;
-  /** Workspace path in the agent's OS, when different from the subprocess cwd. */
-  sessionCwd?: string;
   env?: NodeJS.ProcessEnv;
 }
 
