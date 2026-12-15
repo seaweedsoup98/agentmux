@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.8.0
+
+- Manage Codex, Claude Code and Antigravity logins from the Windows tray. Switch between turns and confirm removal of an inactive login. The Codex app and AGY Windows logins are protected.
+- View active sessions, account status and agent defaults in the new tray dashboard. Choose a model and effort separately for the AGY Orchestrator planner and executor.
+- Explicit Orchestrator roles use local stream-json and resume by conversation ID. Busy workers in this mode receive follow-ups on the next turn.
+- Collect Codex worker questions and results through AgentMux wait without duplicate queued messages. Improve host wake-up, reconnect and delivery diagnostics.
+- After updating, run `agentmux setup --refresh` and restart your agent hosts to load the new integration.
+
 ## 0.7.1
 
 ### Upgrading from 0.7.0
