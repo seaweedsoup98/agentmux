@@ -1,8 +1,9 @@
 // Messages, inbox, wait, and the read-only views: status, result, list, events.
 import { appendEvent } from '../events.js';
-import { readableMessage, readableMessages } from '../delivery.js';
+import { QueueDelivery, queueThread } from '../codex-delivery.js';
+import { canWakeWithNote, deliveryInFlight, readableMessage, readableMessages } from '../delivery.js';
 import { fullJob } from '../job-body.js';
-import { findHostById, findHostByName, hostProcessPresent, nameKey } from '../host-sessions.js';
+import { findHostById, findHostByName, hasListener, hostProcessPresent, nameKey } from '../host-sessions.js';
 import { describeJob, type JobProgress } from '../progress.js';
 import { ToolError } from '../tool-error.js';
 import { isPendingJob } from '../types.js';
@@ -62,6 +63,8 @@ function storeMessage(
   body: string,
   wake: boolean,
   now: string,
+  immediate: boolean,
+  tryLive: boolean,
 ): { message: AgentMessage; wakeJob?: AgentJob; wakeError?: string } {
   const caller = resolveCaller(ctx, state);
   if (wake && caller && caller.id !== target.id) assertAccessCeiling(caller.access, target.access);
@@ -76,10 +79,21 @@ function storeMessage(
     agentId: target.id, actorAgentId: message.fromAgentId, messageId: message.id,
     detail: { wakeRequested: wake },
   });
-  if (!wake) return { message: structuredClone(message) };
+  if (!wake && !tryLive) return { message: structuredClone(message) };
+  const job = target.activeJobId ? state.jobs[target.activeJobId] : undefined;
+  if (immediate && ctx.execution.steer && job?.status === 'running' && !job.cancelRequestedAt && !target.blockedByJobId) {
+    if (job.waitingFor?.length && (job.waitUntil ?? 0) > Date.now()) return { message: structuredClone(message) };
+    message.steerJobId = job.id;
+    message.delivery = { claimedBy: message.id, claimedAt: now };
+    return { message: structuredClone(message) };
+  }
+  return wake ? enqueueWake(ctx, state, target, message, now) : { message: structuredClone(message) };
+}
+
+function enqueueWake(ctx: ManagerContext, state: AgentmuxState, target: AgentSession, message: AgentMessage, now: string) {
   try {
     const prompt = '[agentmux message ' + message.id + ' from ' +
-      (message.fromAgentId ?? 'external supervisor') + ']\n' + body;
+      (message.fromAgentId ?? 'external supervisor') + ']\n' + message.body;
     const job = queueTurn(ctx, state, target, prompt, now, message.id);
     // The turn carries the message, so it is not waiting in the inbox as well.
     message.wakeJobId = job.id;
@@ -121,9 +135,13 @@ export async function messageSend(
   ctx: ManagerContext,
   toAgentId: string,
   body: string,
-  wake = false,
+  wake?: boolean,
+  immediate = true,
 ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
-  if (wake) await prepareExecution(ctx);
+  if (wake) {
+    const state = await ctx.store.load();
+    if (!findHostById(state, toAgentId) && !findHostByName(state, toAgentId)) await prepareExecution(ctx);
+  }
   const result: {message:AgentMessage;wakeJob?:AgentJob;wakeError?:string} = await ctx.store.transaction((state) => {
     const caller = resolveCaller(ctx, state);
     let host: HostSession | undefined;
@@ -148,20 +166,81 @@ export async function messageSend(
         'Ask the user to reopen that host and register "'+host.name+'" again with session_register, then retry.');
       const sender=resolveActor(ctx,state);
       if(!sender)throw new Error('Send to an external session through an attached MCP connection');
+      const requestWake = wake ?? (!caller && !!host.name);
       const message:AgentMessage={id:newId('msg'),teamId:caller?.teamId,fromAgentId:sender,toAgentId:host.id,
-        body,createdAt:new Date().toISOString(),wakeRequested:wake};
+        body,createdAt:new Date().toISOString(),wakeRequested:requestWake};
+      if (caller) {
+        const jobId = caller.activeJobId ?? caller.latestJobId;
+        if (jobId) message.jobId = jobId;
+        else message.destination = { route: caller.delivery?.route === 'background' ? 'background' : 'wait' };
+      } else if (requestWake && host.threadId && sender !== host.id) {
+        message.destination = { route: 'queue', threadId: host.threadId };
+      } else if (requestWake && hasListener(host)) {
+        message.destination = { route: 'background' };
+      }
       state.messages[message.id]=message;
       appendEvent(state,{type:'message.sent',createdAt:message.createdAt,teamId:message.teamId,
-        agentId:host.id,actorAgentId:sender,messageId:message.id,detail:{wakeRequested:wake}});
-      return {message:structuredClone(message),
-        ...(wake?{wakeError:'Independent native hosts receive via inbox; MCP cannot start a turn in their UI. No model turn was launched.'}:{})};
+        agentId:host.id,actorAgentId:sender,messageId:message.id,detail:{wakeRequested:requestWake}});
+      const copy = structuredClone(message);
+      // The sender can report the route even while the owner is still delivering.
+      // The stored job binding remains authoritative.
+      const thread = queueThread(state, message);
+      if (thread) copy.destination = {route:'queue', threadId:thread};
+      return {message:copy,
+        ...(requestWake && !message.destination && !thread
+          ? {wakeError:'Stored in inbox. No active receiver was confirmed. MCP alone cannot start a turn in this UI.'} : {})};
     }
     if (caller && caller.id === target!.id) {
       throw new ToolError('SELF_SEND', 'A worker cannot message itself; nothing was stored.', 'Continue in your current turn, or message "parent" or a teammate.');
     }
     assertCallerCanAccessAgent(ctx, state, target!);
-    return storeMessage(ctx, state, target!, body, wake, new Date().toISOString());
+    // A child may update its running parent within its access ceiling, but a
+    // report must never schedule a second parent turn without an explicit wake.
+    const supervisor = !caller && ctx.mcpConnection && target!.supervisorSessionId === ctx.hostSessionId;
+    const report = toAgentId === 'parent' && caller?.parentAgentId === target!.id && caller?.access === target!.access;
+    const tryLive = wake === undefined && immediate && (supervisor || report);
+    return storeMessage(ctx, state, target!, body, wake ?? false, new Date().toISOString(), immediate, tryLive);
   });
+  if (result.message.destination?.route === 'queue' && ctx.callerAgentId) {
+    await ctx.execution.signalDelivery?.().catch(() => undefined);
+  } else if (result.message.destination?.route === 'queue') {
+    // Two independent hosts may have no broker or worker job running.
+    const id = result.message.id;
+    await new QueueDelivery(ctx.store, id).deliver(id);
+    const stored = (await ctx.store.load()).messages[id];
+    if (stored) result.message = stored;
+    if (stored?.delivery?.lastError) result.wakeError = 'Delivery has not been confirmed. Check the receiver before resending.';
+  }
+  if (result.message.steerJobId) {
+    const id = result.message.id;
+    const via = await ctx.execution.steer!(id).catch(() => 'unknown' as const);
+    Object.assign(result, await ctx.store.transaction(state => {
+      const message = state.messages[id];
+      if (!message || message.readAt || message.delivery?.claimedBy !== id) return { wakeError: 'Delivery state changed. Check the inbox.' };
+      const now = new Date().toISOString();
+      if (via === 'unavailable') {
+        delete message.delivery;
+        if (!message.wakeRequested) {
+          delete message.steerJobId;
+          return { message: structuredClone(message) };
+        }
+        const target = requireAgent(state, message.toAgentId);
+        if (target.activeJobId && target.activeJobId !== message.steerJobId) {
+          return { message: structuredClone(message), wakeError: 'Active job changed. Left in inbox.' };
+        }
+        delete message.steerJobId;
+        return enqueueWake(ctx, state, target, message, now);
+      }
+      if (via === 'unknown') {
+        message.delivery = { via, gaveUpAt: now };
+        return { message: structuredClone(message), wakeError: 'Delivery unconfirmed. No automatic retry. Inspect the target before resending.' };
+      }
+      message.delivery = { via, deliveredAt: now };
+      message.readAt = now;
+      appendEvent(state, { type: 'message.read', createdAt: now, agentId: message.toAgentId, messageId: id, detail: { via } });
+      return { message: structuredClone(message) };
+    }));
+  }
   if (result.wakeJob) {
     // The message is stored either way; a wake turn that was not started is reported, not thrown.
     const notStarted = await notifyJob(ctx, result.wakeJob).then(() => undefined, (error: unknown) => error instanceof Error ? error.message : String(error));
@@ -218,6 +297,7 @@ export async function acknowledgeMessages(ctx: ManagerContext, messageIds: strin
       if (caller && message.toAgentId !== caller.id) {
         throw new Error('Managed agents can only acknowledge their own inbox');
       }
+      if (deliveryInFlight(message)) throw new Error('Message delivery is in progress');
       if (!message.readAt) {
         message.readAt = now;
         appendEvent(state, {
@@ -367,7 +447,7 @@ export async function wait(
 function unreadNotes(ctx:ManagerContext,state:AgentmuxState):AgentMessage[]{
   let target:string;
   try{target=resolveInboxTarget(ctx,state);}catch{return [];}
-  return selectInbox(state,target,true).filter(m=>m.fromAgentId&&!m.kind);
+  return selectInbox(state,target,true).filter(m=>canWakeWithNote(state,m));
 }
 
 /** Mark those messages read and return them, in the shape inbox does. They are the delivery: the caller gets them
@@ -393,7 +473,7 @@ async function markReceiptsRead(ctx:ManagerContext,jobIds:string[]):Promise<void
     const now=new Date().toISOString();
     for(const id of jobIds){
       const receipt=state.messages['msg_done_'+id];
-      if(receipt&&receipt.toAgentId===me&&!receipt.readAt)receipt.readAt=now;
+      if(receipt&&receipt.toAgentId===me&&!receipt.readAt&&!deliveryInFlight(receipt))receipt.readAt=now;
     }
   });
 }
@@ -402,12 +482,10 @@ export async function runtimeStatus(ctx: ManagerContext) {
   return ctx.execution.status();
 }
 
-/** Store how the results of just-dispatched jobs reach the host (see host-push.ts): on each job, and on its
- * worker when a host dispatched it, because a worker's message to "parent" carries no job id. The execution
- * owner delivers from this, so it holds when the MCP server that dispatched the work is gone. */
+/** Bind delivery to each job. Keep the worker route only for messages without a job. */
 export async function recordDelivery(ctx: ManagerContext, jobIds: string[], delivery: DeliveryRoute): Promise<void> {
-  if (delivery.route === 'queue' && !delivery.threadId) throw new Error('A queue route needs a thread id');
-  const route: DeliveryRoute = { route: delivery.route, ...(delivery.route === 'queue' ? { threadId: delivery.threadId } : {}) };
+  // Older callers can still supply a thread. Never bind new worker replies to a user input queue.
+  const route: DeliveryRoute = { route: delivery.route === 'background' ? 'background' : 'wait' };
   await ctx.store.transaction((state) => {
     for (const id of new Set(jobIds)) {
       const job = Object.hasOwn(state.jobs, id) ? state.jobs[id] : undefined;
@@ -470,7 +548,7 @@ function selectInbox(
   const selected = Object.values(state.messages)
     .filter(
       (message) =>
-        message.toAgentId === agentId && (!unreadOnly || !message.readAt),
+        message.toAgentId === agentId && (!unreadOnly || !message.readAt) && !deliveryInFlight(message),
     )
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   return unreadOnly ? selected : selected.slice(-INBOX_WITH_READ_LIMIT);

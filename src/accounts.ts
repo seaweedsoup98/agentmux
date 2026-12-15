@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { profileKey } from './discovery.js';
+import { selectedAgyEnvironment } from './agy-login.js';
 import { readSubscriptionIdentity } from './usage.js';
 import type { StateStore } from './state.js';
 import { ToolError } from './tool-error.js';
@@ -82,7 +83,7 @@ const CREDENTIAL_ENV: Record<ProviderName, ReadonlySet<string>> = {
 export async function accountEnvironment(
   store: Pick<StateStore, 'path'>, profile: AccountProfile, base: NodeJS.ProcessEnv = process.env,
 ): Promise<NodeJS.ProcessEnv> {
-  if (profile.kind === 'default') return base;
+  if (profile.kind === 'default') return profile.provider === 'antigravity' ? selectedAgyEnvironment(base) : base;
   if (profile.provider === 'antigravity') throw new ToolError('INVALID_INPUT', 'Isolated Antigravity login is not enabled.', 'Check agentmux accounts list or accounts help.');
   const root = profileRoot(store, profile.provider, profile.id);
   const normalized = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;

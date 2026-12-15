@@ -310,6 +310,7 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
       fallbackPolicy: options.fallbackPolicy ?? 'suggest',
       fallbackProviders: options.fallbackProviders,
       effort: selection.effort,
+      orchestrator: selection.orchestrator,
       transport: selection.transport,
       ...(account.kind === 'isolated' ? { accountId: account.id } : {}),
       role: options.role,

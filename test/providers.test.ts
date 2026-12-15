@@ -8,6 +8,21 @@ const request = {
   access: 'workspace-write' as const,
 };
 
+test('explicit AGY roles use local print settings for both start and resume with the original access ceiling', () => {
+  const agy = getProvider('antigravity');
+  const orchestrator = {planner:'Gemini 4 Carbon (Low)',executor:'Gemini 4 Neon (Medium)'};
+  const options = {...request,model:'gemini-pro-orchestrator',orchestrator};
+  for (const command of [agy.start(options),agy.resume(options,'existing')]) {
+    assert.equal(command.args[0],'--settings');
+    assert.deepEqual(JSON.parse(command.args[1]),{model:'Orchestrator (Carbon)',orchestrator});
+    assert.ok(command.args.includes('--sandbox'));
+    assert.ok(!command.args.includes('--model') && !command.args.includes('--effort'));
+    assert.equal(JSON.parse(command.stdin!).message.content,request.prompt);
+  }
+  assert.ok(agy.resume(options,'existing').args.includes('existing'));
+  assert.ok(agy.start({...options,access:'read-only'}).args.includes('agentmux-readonly'));
+});
+
 test('Codex parser extracts thread and final message', () => {
   const output = [
     JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }),

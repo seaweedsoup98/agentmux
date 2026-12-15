@@ -104,6 +104,53 @@ test('native Claude boundary keeps parallel accounts, resumes original profile, 
   }
 });
 
+test('manual Claude login change preserves --resume and leaves a weekly limit with its owner',async () => {
+  const root = await mkdtemp(join(tmpdir(),'agentmux-switch-test-'));
+  const login = join(root,'login');
+  const oldPath = process.env.PATH;
+  const store = new StateStore(join(root,'state.json'));
+  let manager: AgentManager | undefined;
+  try {
+    await writeFakeCommand(root,'claude',[
+      '#!/usr/bin/env node',
+      "const fs=require('node:fs'), args=process.argv.slice(2);",
+      "if(process.env.CLAUDE_CONFIG_DIR) process.exit(2);",
+      "const user=fs.readFileSync("+JSON.stringify(login)+",'utf8');",
+      "if(args.includes('--version')) console.log('2.1.346 (Claude Code)');",
+      "else if(args.includes('--help')) console.log('Usage: --print --output-format --permission-mode --resume');",
+      "else if(args[0]==='auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',email:user+'@example.invalid',orgId:'org'}));",
+      "else {",
+      " const prompt=fs.readFileSync(0,'utf8');",
+      " const session_id=args.includes('--resume')?args[args.indexOf('--resume')+1]:'thread-'+user;",
+      " const is_error=prompt==='limited';",
+      " console.log(JSON.stringify({type:'result',session_id,is_error,result:is_error?'You hit your weekly limit':user}));",
+      "}",
+    ].join('\n'));
+    process.env.PATH=root+delimiter+dirname(process.execPath);
+    await writeFile(login,'a');
+    const run = manager = await AgentManager.create(store);
+    const wait = async (id:string) => (await run.wait([id],20000)).jobs[0];
+    const start = await run.spawn({provider:'claude',cwd:root,access:'read-only',workspace:'shared',prompt:'first'});
+    assert.equal((await wait(start.job.id)).nativeSessionId,'thread-a');
+    await writeFile(login,'b');
+    const limited=await wait((await run.send(start.agent.id,'limited')).id);
+    assert.equal(limited.failure?.code,'QUOTA_EXHAUSTED');
+    await writeFile(login,'c');
+    const next=await wait((await run.recover({jobId:limited.id,mode:'resume',effectsChecked:true,prompt:'continue'})).job.id);
+    assert.equal(next.status,'succeeded',next.error);
+    assert.equal(next.response,'c');
+    assert.equal(next.nativeSessionId,'thread-a');
+    await writeFile(login,'b');
+    const again=await wait((await run.send(start.agent.id,'no replay')).id);
+    assert.equal(again.failure?.code,'QUOTA_EXHAUSTED');
+    assert.equal(again.failure?.phase,'preflight');
+  } finally {
+    await manager?.shutdown();
+    process.env.PATH=oldPath;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+
 test('AGY JSON keeps independent pools and windows; expired or disabled quotas are not current', () => {
   const at = '2026-01-01T00:00:00Z';
   const quota = parseAgyUsageJson({command:{name:'usage',data:{groups:[

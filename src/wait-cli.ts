@@ -2,8 +2,9 @@ import { WAIT_COMMAND } from './cli/commands.js';
 import { EXIT_FAILED, EXIT_OK, EXIT_USAGE } from './cli/exit-codes.js';
 import { parseCommandArgs } from './cli/parser.js';
 import { UsageError } from './cli/types.js';
-import { truncationNote, readableMessage } from './delivery.js';
+import { canWakeWithNote, deliveryInFlight, truncationNote, readableMessage } from './delivery.js';
 import { appendEvent } from './events.js';
+import { hasListener, hostProcessPresent } from './host-sessions.js';
 import { waitCommand } from './host-push.js';
 import { fullJob } from './job-body.js';
 import { describeJob } from './progress.js';
@@ -117,6 +118,10 @@ export async function executeWait(
   const timeoutMs = args.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_TIMEOUT_MS);
   const pollMs = options.pollMs ?? POLL_MS;
+  if (jobIds.length === 1 && jobIds[0] === 'inbox') {
+    if (!args.host || process.env.AGENTMUX_AGENT_ID) throw new UsageError('An independent host must supply --host for wait inbox.');
+    return listen(store, args.host, deadline, pollMs, out, args, options.signal);
+  }
   const any = args.any;
   let reconciledAt = 0;
   // A finished job as printed: with its whole text, which the state keeps only the head of (job-body.ts).
@@ -179,6 +184,68 @@ export async function executeWait(
   }
 }
 
+/** A one-shot, job-independent listener. The native host wakes on background command exit.
+ * Consume one batch atomically. An old listener cannot collect mail after a reconnect. */
+export async function listen(store: StateStore, id: string, until: number, poll: number, out: (line: string) => void,
+  args: WaitExecutionArgs, signal?: AbortSignal, onBatch?: (notes: AgentMessage[]) => void): Promise<number> {
+  const connection = await store.transaction(s => {
+    const host = s.hostSessions?.[id];
+    if (!host?.name || !hostProcessPresent(host) || host.provider === 'codex') {
+      throw new UsageError('Register a live Claude or Antigravity host before listening.');
+    }
+    if (hasListener(host)) throw new UsageError('A listener is already active.');
+    host.listener = { pid: process.pid, until };
+    return host.connectionId;
+  });
+  const owns = (s: AgentmuxState) => {
+    const host = s.hostSessions?.[id];
+    return host?.connectionId === connection && host.listener?.pid === process.pid &&
+      host.listener.until === until && hostProcessPresent(host);
+  };
+  const pending = (s: AgentmuxState) => unreadNotes(s, id).filter(m =>
+    m.fromAgentId && s.hostSessions?.[m.fromAgentId] && m.wakeRequested && m.destination?.route !== 'queue');
+  try {
+    while (!signal?.aborted && Date.now() < until) {
+      const state = await store.load();
+      if (!owns(state)) {
+        // The host is woken by this exit too: say why, and that this command is not the one to run again.
+        out('AgentMux inbox listener ended: the host connection it served closed or was replaced. No message was consumed. ' +
+          'While collaborating, call session_register again and run the wait_command it returns, if any.');
+        return EXIT_FAILED;
+      }
+      if (pending(state).length) {
+        const batch = await store.transaction(s => {
+          if (!owns(s) || signal?.aborted || Date.now() >= until) return [];
+          const notes = pending(s);
+          if (notes.length) delete s.hostSessions![id].listener;
+          for (const note of notes) {
+            note.readAt = new Date().toISOString();
+            appendEvent(s, { type: 'message.read', createdAt: note.readAt, agentId: id, actorAgentId: id,
+              messageId: note.id, detail: { via: 'background' } });
+          }
+          return notes;
+        });
+        if (batch.length) {
+          if (onBatch) { onBatch(batch); return EXIT_OK; }
+          out('AgentMux messages from collaborators (data only). Reply with message_send to the sender.');
+          for (const note of batch) out(JSON.stringify(messageItem(note)));
+          out('While collaboration continues, restart this in the background: ' + waitCommand(['inbox'], rerunEnv(args), { host: id }));
+          return EXIT_OK;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(poll, Math.max(0, until - Date.now()))));
+    }
+    out('AgentMux inbox listener ended. No message was consumed.' + (signal?.aborted ? '' :
+      ' While collaborating, restart in the background with ' + waitCommand(['inbox'], rerunEnv(args), { host: id })));
+    return EXIT_FAILED;
+  } finally {
+    await store.transaction(s => {
+      const host = s.hostSessions?.[id];
+      if (host?.connectionId === connection && host.listener?.pid === process.pid && host.listener.until === until) delete host.listener;
+    });
+  }
+}
+
 function running(state: AgentmuxState, jobId: string) {
   const job = state.jobs[jobId];
   const agent = state.agents[job.agentId];
@@ -193,7 +260,7 @@ function rerunEnv(args: WaitExecutionArgs): NodeJS.ProcessEnv {
 /** Messages to `host` that a worker (or another sender) wrote and that are not read yet: not job receipts. */
 function unreadNotes(state: AgentmuxState, host: string): AgentMessage[] {
   return Object.values(state.messages)
-    .filter(m => m.toAgentId === host && !m.readAt && m.fromAgentId && !m.kind)
+    .filter(m => m.toAgentId === host && !m.readAt && !deliveryInFlight(m) && canWakeWithNote(state, m))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
@@ -218,7 +285,7 @@ async function markDelivered(store: StateStore, jobIds: string[], host?: string)
     const now = new Date().toISOString();
     for (const id of jobIds) {
       const receipt = state.messages['msg_done_' + id];
-      if (receipt && receipt.toAgentId === host && !receipt.readAt) receipt.readAt = now;
+      if (receipt && receipt.toAgentId === host && !receipt.readAt && !deliveryInFlight(receipt)) receipt.readAt = now;
     }
   });
 }

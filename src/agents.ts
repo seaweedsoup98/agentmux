@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import type { AgentCatalog } from './acp/catalog.js';
+import type { OrchestratorConfig } from './orchestrator.js';
 import { PROVIDERS, type AccessMode, type ProviderName } from './types.js';
 
 /** User-managed agent registry (~/.agentmux/agents.json), edited by the tray or
@@ -10,7 +11,7 @@ import { PROVIDERS, type AccessMode, type ProviderName } from './types.js';
 
 export type AgentTransportKind = 'acp' | 'app-server' | 'cli';
 
-/** The one transport each agent runs over, registered or not; users never choose one. Codex: its
+/** Default transports. AGY 1.5.31 only honors explicit Orchestrator roles in print mode. Codex: its
  * App Server (persistent, thread/resume, turn/interrupt, model/list). AGY: its built-in ACP server
  * (persistent, session/resume and session/load, per-model efforts). Claude Code: its headless CLI
  * (--resume each turn, quota events, strict MCP config); its ACP adapter needs another install.
@@ -18,13 +19,15 @@ export type AgentTransportKind = 'acp' | 'app-server' | 'cli';
  * codex exec -> App Server). */
 export const AGENT_TRANSPORT: Record<ProviderName, AgentTransportKind> = { antigravity: 'acp', codex: 'app-server', claude: 'cli' };
 
-export function transportFor(kind: ProviderName): AgentTransportKind { return AGENT_TRANSPORT[kind]; }
+export function transportFor(kind: ProviderName, roles?: OrchestratorConfig): AgentTransportKind {
+  return kind === 'antigravity' && roles ? 'cli' : AGENT_TRANSPORT[kind];
+}
 
 export interface RegisteredAgent {
   id: ProviderName;
   kind: ProviderName;
   enabled: boolean;
-  defaults: { model?: string; thoughtLevel?: string };
+  defaults: { model?: string; thoughtLevel?: string; orchestrator?: OrchestratorConfig };
   catalog?: AgentCatalog;
   agentInfo?: { name?: string; version?: string };
   /** Catalog format the stored catalog was probed with (agent-upkeep CATALOG_VERSION); absent = 1. */
@@ -113,9 +116,9 @@ function dropLegacyTransport(agent: RegisteredAgent): void {
 
 /** AGY's ACP arguments for an access ceiling (before the per-session mode is applied). */
 export function agyAcpArgs(access: AccessMode): string[] {
-  if (access === 'read-only') return ['acp', '--sandbox', '--agent', 'agentmux-readonly'];
-  if (access === 'full') return ['acp', '--dangerously-skip-permissions'];
-  return ['acp', '--sandbox'];
+  const args = ['acp', access === 'full' ? '--dangerously-skip-permissions' : '--sandbox'];
+  if (access === 'read-only') args.push('--agent', 'agentmux-readonly');
+  return args;
 }
 
 /** The ACP mode an AGY worker runs in for each access level, by exact name (docs/design/worker-policy.md).

@@ -382,3 +382,93 @@ test('a failed AgentMux server leaves a warning, and cancel ends the wait for on
     } finally { await cleanup(fx, pool); }
   }
 });
+
+test('resume sends the prompt only to the exact thread it asked for', async () => {
+  const fx = await fixture();
+  const pool = new CodexAppServerPool();
+  try {
+    for (const [id, pattern] of [['wrong-id', /resumed thread thr-other instead of wrong-id; no prompt was sent/], ['no-id', /returned no thread ID for no-id; no prompt was sent/]] as const) {
+      const result = await pool.runTurn(turn(fx, { prompt: 'x', nativeSessionId: id, agentId: 'agent-' + id }));
+      assert.equal(result.errorKind, 'session');
+      assert.match(result.error!, pattern);
+    }
+    assert.equal((await readLog(fx)).some((m) => m.method === 'turn/start' || m.method === 'thread/start'), false, 'no prompt and no new thread');
+  } finally { await cleanup(fx, pool); }
+});
+
+test('a signed-in Codex account runs only a model and effort its own catalog lists; nothing is substituted', async () => {
+  const fx = await fixture();
+  const pool = new CodexAppServerPool();
+  const account = (models: { slug: string; efforts?: string[] }[]) => ({ codexModelProvider: 'openai_chatgpt_plan', codexAccountModels: { account: 'plan-b', models } });
+  try {
+    const ok = await pool.runTurn(turn(fx, { prompt: 'one', model: 'gpt-a', thoughtLevel: 'medium', ...account([{ slug: 'gpt-a', efforts: ['medium'] }]) }));
+    assert.equal(ok.response, 'echo:one', ok.error);
+    const start = (await readLog(fx)).find((m) => m.method === 'thread/start');
+    assert.equal(start.params.modelProvider, 'openai_chatgpt_plan');
+
+    const noModel = await pool.runTurn(turn(fx, { prompt: 'two', agentId: 'other', nativeSessionId: ok.nativeSessionId, model: 'gpt-a', ...account([{ slug: 'gpt-b' }]) }));
+    assert.equal(noModel.errorKind, 'model');
+    assert.match(noModel.error!, /does not offer model gpt-a \(offers: gpt-b\)\. The model was not changed/);
+
+    const noEffort = await pool.runTurn(turn(fx, { prompt: 'three', agentId: 'third', nativeSessionId: ok.nativeSessionId, model: 'gpt-a', thoughtLevel: 'high', ...account([{ slug: 'gpt-a', efforts: ['low', 'medium'] }]) }));
+    assert.equal(noEffort.errorKind, 'model');
+    assert.match(noEffort.error!, /does not offer reasoning effort high for gpt-a/);
+    const turns = (await readLog(fx)).filter((m) => m.method === 'turn/start');
+    assert.equal(turns.length, 1, 'only the first turn sent a prompt');
+  } finally { await cleanup(fx, pool); }
+});
+
+test('a thread whose model provider is missing or wrong in either direction gets no prompt, even when retried on the same pool', async () => {
+  const fx = await fixture();
+  const plan = 'openai_chatgpt_plan';
+  // `-c model_provider=` is the provider the process opens threads with when none is requested;
+  // `fake_reply_provider` makes the fake report a provider regardless of the request.
+  const launched = (cli: string[], overrides: Partial<AcpTurnRequest> & { prompt: string; agentId: string }): AcpTurnRequest => {
+    const request = turn(fx, overrides);
+    return { ...request, launch: { ...request.launch, args: [...request.launch.args, ...cli] }, launchKey: 'k:' + cli.join(' ') };
+  };
+  const pools: CodexAppServerPool[] = [];
+  const cases: { name: string; cli: string[]; provider?: string; pattern: RegExp }[] = [
+    { name: 'managed-on-default', cli: ['-c', 'fake_reply_provider="openai"'], provider: plan, pattern: /with model provider openai instead of openai_chatgpt_plan.*No prompt was sent/ },
+    { name: 'managed-missing', cli: ['-c', 'fake_reply_provider=""'], provider: plan, pattern: /did not report the model provider.*No prompt was sent/ },
+    { name: 'default-missing', cli: ['-c', 'fake_reply_provider=""'], pattern: /did not report the model provider.*No prompt was sent/ },
+    // The Codex app login silently opening a thread on AgentMux's plan provider.
+    { name: 'default-on-plan', cli: ['-c', 'model_provider="' + plan + '"'], pattern: /with model provider openai_chatgpt_plan instead of the Codex app login's provider.*No prompt was sent/ },
+  ];
+  try {
+    for (const c of cases) {
+      const pool = new CodexAppServerPool();
+      pools.push(pool);
+      const base = { agentId: 'agent-' + c.name, ...(c.provider ? { codexModelProvider: c.provider } : {}) };
+      const first = await pool.runTurn(launched(c.cli, { prompt: 'start', ...base }));
+      assert.equal(first.errorKind, 'session', c.name + ': ' + first.error);
+      assert.match(first.error!, c.pattern, c.name);
+      assert.equal(first.nativeSessionId, undefined, c.name + ': a rejected thread is never reported as the session');
+      // Retry the thread the fake opened, twice, on the same pool and process: it is checked every time.
+      const pid = (await readLog(fx)).filter((m) => m.method === 'thread/start').at(-1).pid;
+      for (let i = 0; i < 2; i++) {
+        const retry = await pool.runTurn(launched(c.cli, { prompt: 'retry', nativeSessionId: 'thr-' + pid + '-1', ...base }));
+        assert.equal(retry.errorKind, 'session', c.name + ' retry: ' + retry.error);
+        assert.match(retry.error!, c.pattern, c.name + ' retry');
+      }
+    }
+    const log = await readLog(fx);
+    assert.equal(log.filter((m) => m.method === 'turn/start').length, 0, 'no prompt was ever sent');
+    assert.equal(log.filter((m) => m.method === 'thread/resume').length, cases.length * 2, 'every retry re-opened and re-checked the thread');
+
+    // A provider the user configured for the Codex app login keeps working across turns, and a
+    // plan thread reported with the plan provider runs.
+    const own = new CodexAppServerPool();
+    pools.push(own);
+    const proxy = ['-c', 'model_provider="my_proxy"', '-c', 'model_providers.my_proxy.name="x"'];
+    const custom = await own.runTurn(launched(proxy, { prompt: 'custom', agentId: 'agent-custom' }));
+    assert.equal(custom.response, 'echo:custom', custom.error);
+    const again = await own.runTurn(launched(proxy, { prompt: 'again', agentId: 'agent-custom', nativeSessionId: custom.nativeSessionId }));
+    assert.equal(again.response, 'echo:again', again.error);
+    const planned = await own.runTurn(launched([], { prompt: 'plan', agentId: 'agent-plan', codexModelProvider: plan }));
+    assert.equal(planned.response, 'echo:plan', planned.error);
+  } finally {
+    for (const pool of pools) await pool.closeAll();
+    await cleanup(fx);
+  }
+});

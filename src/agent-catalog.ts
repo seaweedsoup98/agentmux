@@ -5,6 +5,7 @@ import { AcpSessionPool } from './acp/pool.js';
 import { levelName, levelRank, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
 import { readNativeVersion } from './native-version.js';
 import { discoverExecutable } from './discovery.js';
+import { selectedAgyEnvironment } from './agy-login.js';
 import { readCodexModels } from './usage.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
@@ -103,11 +104,12 @@ async function probeCatalog(kind: ProviderName, options: ProbeAgentOptions): Pro
   const timeoutMs = options.timeoutMs ?? 60_000;
 
   if (kind === 'antigravity') {
-    const executable = await requireExecutable(kind, options.env);
+    const env = await selectedAgyEnvironment(options.env);
+    const executable = await requireExecutable(kind, env);
     return withProbeDir(async (cwd) => {
       let probe;
       try {
-        probe = await AcpSessionPool.probe({ command: executable, args: ['acp', '--sandbox'], cwd, ...(options.env ? { env: options.env } : {}) }, timeoutMs);
+        probe = await AcpSessionPool.probe({ command: executable, args: ['acp', '--sandbox'], cwd, env }, timeoutMs);
       } catch (error) {
         throw new AgentCatalogError('probe_failed', 'ACP probe of ' + executable + ' failed: ' + message(error));
       }

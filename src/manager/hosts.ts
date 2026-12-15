@@ -10,7 +10,7 @@ import {
 } from './context.js';
 import { list } from './mail.js';
 
-export async function registerSession(ctx:ManagerContext,options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{
+export async function registerSession(ctx:ManagerContext,options:{name:string;provider:ProviderName;sessionId?:string;threadId?:string}):Promise<PublicHostSession>{
   if(ctx.callerAgentId)throw new Error('Managed workers already have an identity and cannot register as an independent host');
   ctx.attachMcp();
   if(ctx.registering)throw new Error('A session registration is already in progress');

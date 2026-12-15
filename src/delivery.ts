@@ -3,6 +3,22 @@ import { redactDiagnostic } from './compatibility.js';
 import { appendEvent } from './events.js';
 import { fullJob } from './job-body.js';
 
+/** A sender has exclusive ownership until its CLI/RPC finishes or the lease expires. */
+export const CLAIM_STALE_MS = 60_000;
+export function deliveryInFlight(m: AgentMessage, now = Date.now()): boolean {
+  const d = m.delivery;
+  return !!(d?.claimedBy && d.claimedAt && now - Date.parse(d.claimedAt) < CLAIM_STALE_MS);
+}
+
+/** Explicit inbox access remains available after reconnect. Never wake a different thread
+ * with a note addressed to the previous one, or replay an unconfirmed delivery. */
+export function canWakeWithNote(state: AgentmuxState, m: AgentMessage): boolean {
+  if (!m.fromAgentId || m.kind || m.delivery?.via === 'unknown') return false;
+  const host = state.hostSessions?.[m.toAgentId];
+  if (!host || !state.hostSessions?.[m.fromAgentId]) return true;
+  return !!m.wakeRequested && (m.destination?.route !== 'queue' || m.destination.threadId === host.threadId);
+}
+
 /** How much of a job's output a receipt carries when it is read. */
 export const RECEIPT_OUTPUT_CHARS=2000;
 

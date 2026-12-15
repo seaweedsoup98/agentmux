@@ -96,6 +96,21 @@ export class BrokerExecutionController implements ExecutionController {
     await this.call({ type: 'run', request }, true);
   }
 
+  async signalDelivery(): Promise<void> {
+    // Best effort. The message stays durable even on older brokers.
+    await this.call({ type: 'mail-ready' }, false);
+  }
+
+  async steer(messageId: string): Promise<import('./types.js').SteerResult> {
+    try {
+      // No reconnect/replay: the first broker may already have injected the message.
+      return (await this.call({ type: 'steer', messageId }, false)).steering ?? 'unknown';
+    } catch (error) {
+      if (notRunning(error) || (error instanceof BrokerRejected && /^Unsupported broker request/.test(error.message))) return 'unavailable';
+      return 'unknown';
+    }
+  }
+
   /** Nothing to cancel when no broker runs: a job without a live owner is reconciled from the state. */
   async cancel(jobId: string, waitMs?: number): Promise<void> {
     await this.call({ type: 'cancel', jobId, ...(waitMs ? { waitMs } : {}) }, false).catch(nothingToStop);

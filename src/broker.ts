@@ -133,6 +133,16 @@ async function handle(socket: net.Socket, line: string): Promise<void> {
       });
       return;
     }
+    if (request.type === 'mail-ready') {
+      void runtime.deliverQueued();
+      reply(socket, { id: request.id, ok: true, owner });
+      return;
+    }
+    if (request.type === 'steer') {
+      const steering = await runtime.steer(request.messageId);
+      reply(socket, { id: request.id, ok: true, owner, steering });
+      return;
+    }
     if (request.type === 'cancel') {
       const canceled = runtime.cancel(request.jobId);
       const ended = waitMs(request.waitMs) ? await runtime.waitForRun(request.jobId, waitMs(request.waitMs)) : undefined;

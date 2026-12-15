@@ -54,6 +54,15 @@ async function harness(t: TestContext, poolOptions: ConstructorParameters<typeof
   };
 }
 
+test('a different ACP session returned on resume receives no prompt', async t => {
+  const h = await harness(t, {}, {FAKE_ACP_WRONG_RESUME:'1',FAKE_ACP_CAPS:'{"sessionCapabilities":{"resume":{}}}'});
+  const result = await h.pool.runTurn(h.turn({nativeSessionId:'original'}));
+  assert.equal(result.errorKind,'session');
+  assert.match(result.error ?? '', /different session ID/);
+  assert.equal((await h.calls('session/prompt')).length,0);
+  assert.equal((await h.calls('session/new')).length,0);
+});
+
 function pidOf(response: string | undefined): number {
   const match = /pid=(\d+)/.exec(response ?? '');
   assert.ok(match, 'response has no pid: ' + response);
@@ -658,4 +667,311 @@ test('MCP servers given for a turn are passed to new and resumed sessions', TEST
   await h.pool.runTurn(h.turn({ prompt: 'two', mcpServers, nativeSessionId: first.nativeSessionId }));
   const [resumed] = await h.calls('session/resume');
   assert.deepEqual(resumed.params.mcpServers, mcpServers);
+});
+
+// ---------------------------------------------------------------------------
+// Additional prompts (steer)
+
+function waitForMessage(token: string): { onUpdate: (u: NormalizedUpdate) => void; seen: Promise<void>; updates: NormalizedUpdate[] } {
+  const updates: NormalizedUpdate[] = [];
+  let resolve!: () => void;
+  const seen = new Promise<void>((r) => { resolve = r; });
+  return {
+    updates,
+    seen,
+    onUpdate: (u) => {
+      updates.push(u);
+      if (u.kind === 'message' && u.text.includes(token)) resolve();
+    },
+  };
+}
+
+test('steer refuses non-AGY agents and inactive or mismatched AGY turns', TEST_TIMEOUT, async (t) => {
+  const nonAgy = await harness(t);
+  const firstWait = waitForMessage('[p0]');
+  const nonAgyReq = nonAgy.turn({ prompt: 'SAY:[p0] SLOW', onUpdate: firstWait.onUpdate });
+  const nonAgyDone = nonAgy.pool.runTurn(nonAgyReq);
+  await firstWait.seen;
+  assert.equal(await nonAgy.pool.steer(nonAgyReq.jobId, 'ignored'), 'unavailable');
+  assert.equal(nonAgy.pool.cancel(nonAgyReq.jobId), true);
+  const nonAgyRes = await nonAgyDone;
+  assert.equal(nonAgyRes.canceled, true);
+  assert.deepEqual(nonAgyRes.configWarnings, []);
+  assert.equal((await nonAgy.calls('session/prompt')).length, 1);
+
+  const agy = await harness(t, undefined, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  let earlySteer: string | undefined;
+  const agyWait = waitForMessage('[p0]');
+  const agyReq = agy.turn({
+    prompt: 'SAY:[p0] DELAY:120',
+    onUpdate: agyWait.onUpdate,
+    onSession: async () => { earlySteer = await agy.pool.steer(agyReq.jobId, 'too-early'); },
+  });
+  const agyDone = agy.pool.runTurn(agyReq);
+  await agyWait.seen;
+  assert.equal(earlySteer, 'unavailable');
+  assert.equal(await agy.pool.steer('other-job', 'wrong-job'), 'unavailable');
+  const agyRes = await agyDone;
+  assert.equal(agyRes.error, undefined, agyRes.error);
+  assert.equal(agyRes.response, '[p0]');
+  assert.deepEqual(agyRes.configWarnings, []);
+  assert.equal(await agy.pool.steer(agyReq.jobId, 'too-late'), 'unavailable');
+  assert.equal((await agy.calls('session/prompt')).length, 1);
+});
+
+test('AGY additional prompt preserves the initial answer, stays active until delayed follow-up ends, and warns of mid-turn limits', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  const { updates, seen, onUpdate } = waitForMessage('[first-answer]');
+  const req = h.turn({ prompt: 'SAY:[first-answer] SLOW', onUpdate });
+  const pending = h.pool.runTurn(req);
+  await seen;
+
+  const steerRes = await h.pool.steer(req.jobId, 'FINISH_PRIMARY DELAY:220 AFTER:[second-answer]');
+  assert.equal(steerRes, 'stream');
+  assert.equal(h.pool.activeCount(), 1, 'turn stays active until the delayed follow-up finishes');
+
+  const result = await pending;
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.response, '[first-answer][second-answer]');
+  assert.equal(updates.filter((u) => u.kind === 'message').map((u) => (u as { text: string }).text).join(''), '[first-answer][second-answer]');
+  assert.equal(result.configWarnings.length, 1);
+  assert.match(result.configWarnings[0], /no mid-turn steer RPC/);
+  assert.match(result.configWarnings[0], /initial response was preserved/);
+
+  const next = await h.pool.runTurn(h.turn({ prompt: 'SAY:[clean-next]', nativeSessionId: result.nativeSessionId }));
+  assert.equal(next.error, undefined, next.error);
+  assert.equal(next.response, '[clean-next]');
+  assert.deepEqual(next.configWarnings, []);
+  assert.equal((await h.calls('initialize')).length, 1);
+});
+
+test('AGY additional prompts preserve FIFO wire order, allow chained steers after primary ends, and drain out-of-order settlements', TEST_TIMEOUT, async (t) => {
+  const h = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  let resolveP0!: () => void;
+  let resolveP1!: () => void;
+  const p0Seen = new Promise<void>((r) => { resolveP0 = r; });
+  const p1Seen = new Promise<void>((r) => { resolveP1 = r; });
+  const req = h.turn({
+    prompt: 'SAY:[p0] SLOW',
+    onUpdate: (u) => {
+      if (u.kind !== 'message') return;
+      if (u.text.includes('[p0]')) resolveP0();
+      if (u.text.includes('[p1]')) resolveP1();
+    },
+  });
+  const pending = h.pool.runTurn(req);
+  await p0Seen;
+
+  const s1Promise = h.pool.steer(req.jobId, 'FINISH_PRIMARY DELAY:120 AFTER:[p1]');
+  const s2Promise = h.pool.steer(req.jobId, 'DELAY:260 AFTER:[p2]');
+  await p1Seen;
+  const s3Promise = h.pool.steer(req.jobId, 'DELAY:80 AFTER:[p3]');
+  assert.deepEqual(await Promise.all([s1Promise, s2Promise, s3Promise]), ['stream', 'stream', 'stream']);
+
+  const result = await pending;
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.configWarnings.length, 1);
+  assert.ok(result.response?.startsWith('[p0]'), 'initial response stays at the front: ' + result.response);
+  for (const token of ['[p1]', '[p2]', '[p3]']) assert.ok(result.response?.includes(token), 'missing ' + token);
+  assert.deepEqual(
+    (await h.calls('session/prompt')).map((c) => c.params.prompt[0].text),
+    ['SAY:[p0] SLOW', 'FINISH_PRIMARY DELAY:120 AFTER:[p1]', 'DELAY:260 AFTER:[p2]', 'DELAY:80 AFTER:[p3]'],
+  );
+
+  // Out-of-order settlement: slow s1 completes after fast s2; turn waits for slow s1.
+  const oooWait = waitForMessage('[p0]');
+  const req2 = h.turn({ prompt: 'SAY:[p0] SLOW', nativeSessionId: result.nativeSessionId, onUpdate: oooWait.onUpdate });
+  const pending2 = h.pool.runTurn(req2);
+  await oooWait.seen;
+  const slow1 = h.pool.steer(req2.jobId, 'FINISH_PRIMARY DELAY:260 AFTER:[slow-1]');
+  const fast2 = h.pool.steer(req2.jobId, 'DELAY:40 AFTER:[fast-2]');
+  assert.deepEqual(await Promise.all([slow1, fast2]), ['stream', 'stream']);
+  const res2 = await pending2;
+  assert.equal(res2.error, undefined, res2.error);
+  assert.equal(res2.stopReason, 'end_turn');
+  assert.equal(res2.response, '[p0][fast-2][slow-1]');
+
+  const res3 = await h.pool.runTurn(h.turn({ prompt: 'SAY:[after-drain]', nativeSessionId: result.nativeSessionId }));
+  assert.equal(res3.error, undefined, res3.error);
+  assert.equal(res3.response, '[after-drain]');
+});
+
+test('AGY additional prompt rejections handle immediate errors, late errors with peer drain, refusal stopReason, and primary errors', TEST_TIMEOUT, async (t) => {
+  // A request rejected before execution can safely fall back to a new job.
+  const immediate = await harness(t, { cancelGraceMs: 400, steerAckMs: 250 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  const immWait = waitForMessage('[primary-ok]');
+  const immReq = immediate.turn({ prompt: 'SAY:[primary-ok] DELAY:200 AFTER:[primary-done]', onUpdate: immWait.onUpdate });
+  const immPending = immediate.pool.runTurn(immReq);
+  await immWait.seen;
+  assert.equal(await immediate.pool.steer(immReq.jobId, 'INVALID_PARAMS'), 'unavailable');
+  const immRes = await immPending;
+  assert.equal(immRes.error, undefined, immRes.error);
+  assert.equal(immRes.stopReason, 'end_turn');
+  assert.equal(immRes.response, '[primary-ok][primary-done]');
+  assert.deepEqual(immRes.configWarnings, []);
+
+  const partial = waitForMessage('[running]');
+  const req = immediate.turn({ prompt: 'SAY:[running] DELAY:200', onUpdate: partial.onUpdate });
+  const done = immediate.pool.runTurn(req);
+  await partial.seen;
+  assert.equal(await immediate.pool.steer(req.jobId, 'SAY:[partial] PROMPT_ERROR'), 'unknown');
+  const failed = await done;
+  assert.match(failed.response ?? '', /\[partial\]/);
+  assert.match(failed.error ?? '', /Prompt failed/);
+
+  // Late JSON-RPC error after steerAckMs fails the turn while draining peer follow-ups and keeping the session clean.
+  const h = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  const lateWait = waitForMessage('[first]');
+  const lateReq = h.turn({ prompt: 'SAY:[first] SLOW', onUpdate: lateWait.onUpdate });
+  const latePending = h.pool.runTurn(lateReq);
+  await lateWait.seen;
+  const lateErr = h.pool.steer(lateReq.jobId, 'FINISH_PRIMARY DELAY:160 PROMPT_ERROR');
+  const latePeer = h.pool.steer(lateReq.jobId, 'DELAY:280 AFTER:[peer-tail]');
+  assert.deepEqual(await Promise.all([lateErr, latePeer]), ['stream', 'stream']);
+  const lateRes = await latePending;
+  assert.equal(lateRes.errorKind, 'protocol');
+  assert.match(lateRes.error ?? '', /Prompt failed on purpose/);
+  assert.equal(lateRes.response, '[first][peer-tail]');
+  assert.equal(lateRes.configWarnings.length, 1);
+
+  const cleanAfterLate = await h.pool.runTurn(h.turn({ prompt: 'SAY:[next-clean]', nativeSessionId: lateRes.nativeSessionId }));
+  assert.equal(cleanAfterLate.error, undefined, cleanAfterLate.error);
+  assert.equal(cleanAfterLate.response, '[next-clean]');
+
+  // Follow-up refusal preserves the first answer and returns typed agent refusal.
+  const refWait = waitForMessage('[first]');
+  const refReq = h.turn({ prompt: 'SAY:[first] SLOW', nativeSessionId: lateRes.nativeSessionId, onUpdate: refWait.onUpdate });
+  const refPending = h.pool.runTurn(refReq);
+  await refWait.seen;
+  assert.equal(await h.pool.steer(refReq.jobId, 'FINISH_PRIMARY DELAY:120 REFUSE'), 'stream');
+  const refRes = await refPending;
+  assert.equal(refRes.errorKind, 'agent');
+  assert.equal(refRes.stopReason, 'refusal');
+  assert.equal(refRes.error, 'Agent stopped: refusal');
+  assert.equal(refRes.response, '[first]I will not do that.');
+  assert.equal(refRes.configWarnings.length, 1);
+
+  // Primary failure still drains in-flight follow-up before freeing the session.
+  const primWait = waitForMessage('[p-err]');
+  const primReq = h.turn({ prompt: 'SAY:[p-err] DELAY:140 PROMPT_ERROR', nativeSessionId: lateRes.nativeSessionId, onUpdate: primWait.onUpdate });
+  const primPending = h.pool.runTurn(primReq);
+  await primWait.seen;
+  assert.equal(await h.pool.steer(primReq.jobId, 'DELAY:260 AFTER:[follow-up]'), 'stream');
+  const primRes = await primPending;
+  assert.equal(primRes.errorKind, 'protocol');
+  assert.match(primRes.error ?? '', /Prompt failed on purpose/);
+  assert.equal(primRes.response, '[p-err][follow-up]');
+  assert.equal(primRes.configWarnings.length, 1);
+
+  const cleanAfterPrim = await h.pool.runTurn(h.turn({ prompt: 'SAY:[post-primary-err]', nativeSessionId: lateRes.nativeSessionId }));
+  assert.equal(cleanAfterPrim.error, undefined, cleanAfterPrim.error);
+  assert.equal(cleanAfterPrim.response, '[post-primary-err]');
+  assert.equal((await h.calls('initialize')).length, 1);
+});
+
+test('AGY additional prompts support cancel, cancel during ack, ignored-cancel kill, and timeout', TEST_TIMEOUT, async (t) => {
+  // Cancel after primary ended while follow-up is active.
+  const h = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  let resolveFirst!: () => void;
+  let resolveSecond!: () => void;
+  const firstSeen = new Promise<void>((r) => { resolveFirst = r; });
+  const secondSeen = new Promise<void>((r) => { resolveSecond = r; });
+  const req = h.turn({
+    prompt: 'SAY:[first] SLOW',
+    onUpdate: (u) => {
+      if (u.kind !== 'message') return;
+      if (u.text.includes('[first]')) resolveFirst();
+      if (u.text.includes('[second]')) resolveSecond();
+    },
+  });
+  const pending = h.pool.runTurn(req);
+  await firstSeen;
+  assert.equal(await h.pool.steer(req.jobId, 'FINISH_PRIMARY SAY:[second] SLOW'), 'stream');
+  await secondSeen;
+  assert.equal(h.pool.cancel(req.jobId), true);
+  assert.equal(await h.pool.steer(req.jobId, 'ignored-after-cancel'), 'unavailable');
+  const canceled = await pending;
+  assert.equal(canceled.canceled, true);
+  assert.equal(canceled.stopReason, 'cancelled');
+  assert.equal(canceled.error, undefined);
+  assert.equal(canceled.response, '[first][second]');
+  assert.equal(canceled.configWarnings.length, 1);
+  assert.equal((await h.calls('session/prompt')).length, 2);
+
+  const reused = await h.pool.runTurn(h.turn({ prompt: 'SAY:[reused]', nativeSessionId: canceled.nativeSessionId }));
+  assert.equal(reused.error, undefined, reused.error);
+  assert.equal(reused.response, '[reused]');
+  assert.equal((await h.calls('initialize')).length, 1);
+
+  // Cancel during steerAckMs window resolves steer as unknown, never stream.
+  const ack = await harness(t, { cancelGraceMs: 400, steerAckMs: 300 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  let resolveAckFirst!: () => void;
+  let resolveAckMid!: () => void;
+  const ackFirst = new Promise<void>((r) => { resolveAckFirst = r; });
+  const ackMid = new Promise<void>((r) => { resolveAckMid = r; });
+  const ackReq = ack.turn({
+    prompt: 'SAY:[first] SLOW',
+    onUpdate: (u) => {
+      if (u.kind !== 'message') return;
+      if (u.text.includes('[first]')) resolveAckFirst();
+      if (u.text.includes('[mid]')) resolveAckMid();
+    },
+  });
+  const ackPending = ack.pool.runTurn(ackReq);
+  await ackFirst;
+  const steerInWindow = ack.pool.steer(ackReq.jobId, 'SAY:[mid] SLOW');
+  await ackMid;
+  assert.equal(ack.pool.cancel(ackReq.jobId), true);
+  assert.equal(await steerInWindow, 'unknown');
+  const ackRes = await ackPending;
+  assert.equal(ackRes.canceled, true);
+  assert.equal(ackRes.stopReason, 'cancelled');
+  assert.equal(ackRes.error, undefined);
+  assert.equal(ackRes.response, '[first][mid]');
+
+  // Cancel when follow-up ignores cancel kills the agent after cancelGraceMs and respawns next turn.
+  const ign = await harness(t, { cancelGraceMs: 300, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server', FAKE_ACP_IGNORE_CANCEL: '1' });
+  let resolveIgnFirst!: () => void;
+  let resolveIgnHang!: () => void;
+  const ignFirst = new Promise<void>((r) => { resolveIgnFirst = r; });
+  const ignHang = new Promise<void>((r) => { resolveIgnHang = r; });
+  const ignReq = ign.turn({
+    prompt: 'SAY:[first] SLOW',
+    onUpdate: (u) => {
+      if (u.kind !== 'message') return;
+      if (u.text.includes('[first]')) resolveIgnFirst();
+      if (u.text.includes('working...')) resolveIgnHang();
+    },
+  });
+  const ignPending = ign.pool.runTurn(ignReq);
+  await ignFirst;
+  assert.equal(await ign.pool.steer(ignReq.jobId, 'FINISH_PRIMARY HANG'), 'stream');
+  await ignHang;
+  assert.equal(ign.pool.cancel(ignReq.jobId), true);
+  const ignRes = await ignPending;
+  assert.equal(ignRes.canceled, true);
+  assert.equal(ignRes.errorKind, 'exited');
+  assert.match(ignRes.error ?? '', /^ACP turn canceled; the agent ignored session\/cancel and was terminated$/);
+  assert.equal(ignRes.response, '[first]working...');
+  const respawned = await ign.pool.runTurn(ign.turn({ prompt: 'SAY:[respawned]' }));
+  assert.equal(respawned.error, undefined, respawned.error);
+  assert.equal(respawned.response, '[respawned]');
+  assert.equal((await ign.calls('initialize')).length, 2);
+
+  // Timeout while follow-up is running cancels the turn cleanly.
+  const to = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
+  const toWait = waitForMessage('[first]');
+  const toReq = to.turn({ prompt: 'SAY:[first] SLOW', timeoutMs: 350, onUpdate: toWait.onUpdate });
+  const toPending = to.pool.runTurn(toReq);
+  await toWait.seen;
+  assert.equal(await to.pool.steer(toReq.jobId, 'FINISH_PRIMARY SAY:[waiting] SLOW'), 'stream');
+  const toRes = await toPending;
+  assert.equal(toRes.timedOut, true);
+  assert.equal(toRes.canceled, true);
+  assert.equal(toRes.stopReason, 'cancelled');
+  assert.equal(toRes.error, 'ACP turn timed out');
+  assert.equal(toRes.response, '[first][waiting]');
+  assert.equal(toRes.configWarnings.length, 1);
 });

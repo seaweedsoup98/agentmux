@@ -110,7 +110,7 @@ AGY한테 테스트 스위트를 프로파일링해서 느린 곳을 알려 달�
 
 그 밖의 MCP client와 `codex exec`는 작업 id를 곧바로 받고 `wait`로 결과를 받습니다. Claude Code에서 백그라운드 wait를 한 번에 승인하려면 허용 규칙 `Bash(agentmux wait:*)`를 추가하세요. PATH의 `agentmux`가 MCP 서버와 같은 설치이면 명령이 `agentmux wait`로 시작합니다. 기본값으로 worker는 다른 worker를 만들 수 없으며, 필요하면 `agentmux agents worker-spawn on`으로 켤 수 있습니다.
 
-**모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Setup이 각 provider를 기본 모델과 그 모델이 지원하는 thought level로 등록합니다. Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. 기본값은 나중에 CLI나 Windows tray에서 바꿀 수 있습니다.
+**모델.** "opus", "codex 6 luna high", "gemini 4 neon"처럼 대충 말해도 됩니다. Setup이 각 provider를 기본 모델과 그 모델이 지원하는 thought level로 등록합니다. Codex와 Antigravity는 native protocol(app-server, ACP)로 실행되어 turn 사이에 process가 유지됩니다. AGY Orchestrator에서 Planner와 Executor를 직접 지정하면 로컬 print 모드로 실행하고 매 턴 같은 대화를 이어갑니다. 트레이의 Agents에서 모델과 역할별 Effort를 설정하고 Accounts에서 계정을 관리할 수 있습니다.
 
 ```bash
 agentmux agents set-default codex --model "6 luna" --thought medium
@@ -154,7 +154,7 @@ agentmux agents set-default codex --model "6 luna" --thought medium
 
 ## Windows tray
 
-`agentmux tray install`은 상태, 경고, provider별 남은 quota와 등록 상태가 들어 있는 우클릭 메뉴를 추가합니다. 작업을 맡기거나 무언가를 승인하지는 않습니다. [docs/operations.md](docs/operations.md#windows-tray)(영문)를 참고하세요.
+`agentmux tray install`로 설치한 아이콘을 왼쪽 클릭하면 남은 사용량, 경고, 실행 중인 작업이 보입니다. 에이전트를 선택하면 등록하거나 기본 모델과 Effort를 변경할 수 있습니다. 새로고침과 자동 시작 설정은 오른쪽 클릭 메뉴에 있습니다. [운영 가이드](docs/operations.md#windows-tray)(영문)를 참고하세요.
 
 새 AgentMux가 나오면 메뉴에 **Update to x.y.z**가 나타납니다. 확인하면 콘솔 창에서 `agentmux update --yes`가 실행되고, 그 setup이 tray를 다시 시작합니다.
 

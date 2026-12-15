@@ -50,8 +50,14 @@ async function liveRegistry(ctx: ManagerContext, kind: ProviderName, env = proce
 
 /** Models resolve against the agent's catalog (asking back when needed): the registered one, or
  * without agents.json the live one. Every agent runs over its one transport (agents.ts). */
-export async function selectModel(ctx: ManagerContext, options: SpawnOptions, account?: AccountProfile): Promise<{ model?: string; effort?: string; transport: AgentSession['transport'] }> {
+export async function selectModel(ctx: ManagerContext, options: SpawnOptions, account?: AccountProfile): Promise<{ model?: string; effort?: string; orchestrator?: AgentSession['orchestrator']; transport: AgentSession['transport'] }> {
   const transport = transportFor(options.provider);
+  function selection(registry: AgentRegistry, model?: string, effort?: string) {
+    const defaults = registry.agents.antigravity?.defaults;
+    const roles = options.provider === 'antigravity' && model?.startsWith('gemini-pro-orchestrator') &&
+      model === defaults?.model && defaults.orchestrator;
+    return {model, effort, transport:transportFor(options.provider, roles || undefined), ...(roles ? {orchestrator: roles} : {})};
+  }
   const path = registryPath(ctx.store.path);
   if (account?.kind === 'isolated') {
     const registry = await loadRegistry(path);
@@ -63,7 +69,7 @@ export async function selectModel(ctx: ManagerContext, options: SpawnOptions, ac
     if (observed && live && entry) live.agents[options.provider] = { ...observed, defaults: entry.defaults };
     if (live || (options.provider === 'claude' && registry)) {
       const selected = resolveSelection((live ?? registry)!, options.provider, options);
-      return { model: selected.model, effort: selected.thoughtLevel, transport };
+      return selection((live ?? registry)!, selected.model, selected.thoughtLevel);
     }
     return { model: options.model ?? entry?.defaults.model, effort: options.effort ?? entry?.defaults.thoughtLevel, transport };
   }
@@ -72,7 +78,7 @@ export async function selectModel(ctx: ManagerContext, options: SpawnOptions, ac
   const registry = await loadRegistry(path);
   const pick = (from: AgentRegistry) => {
     const selected = resolveSelection(from, options.provider, options);
-    return { model: selected.model, effort: selected.thoughtLevel, transport };
+    return selection(from, selected.model, selected.thoughtLevel);
   };
   if (!registry) {
     const live = await liveRegistry(ctx, options.provider);

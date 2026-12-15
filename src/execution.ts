@@ -29,6 +29,9 @@ export class LocalExecutionController implements ExecutionController {
     await this.runtime.submit(request);
   }
 
+  steer(messageId: string) { return this.runtime.steer(messageId); }
+  async signalDelivery(): Promise<void> { void this.runtime.deliverQueued(); }
+
   async cancel(jobId: string, waitMs?: number): Promise<void> {
     this.runtime.cancel(jobId);
     if (waitMs) await this.runtime.waitForRun(jobId, waitMs);

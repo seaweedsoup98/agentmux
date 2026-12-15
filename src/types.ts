@@ -59,8 +59,12 @@ export interface DeliveryRoute {
   threadId?: string;
 }
 
+/** Only "unavailable" permits automatic fallback. A lost acknowledgement can mean acceptance. */
+export type SteerResult = 'steer' | 'stream' | 'unavailable' | 'unknown';
+
 /** The state of delivering one message to a Codex thread (route 'queue'), kept on the message. */
 export interface MessageDelivery {
+  via?: 'steer' | 'queue' | 'stream' | 'unknown';
   /** The execution owner (instanceId) that is sending the message, and since when: a claim older than a minute may be taken over. */
   claimedBy?: string;
   claimedAt?: string;
@@ -104,6 +108,8 @@ export interface AgentSession {
   nativeSessionId?: string;
   cwd: string;
   model?: string;
+  /** Snapshot the per-role AGY selections for this worker, including resumed turns. */
+  orchestrator?: { planner: string; executor: string };
   effort?: string;
   role?: string;
   access: AccessMode;
@@ -208,6 +214,10 @@ export interface AgentMessage {
   wakeRequested?: boolean;
   wokenAt?: string;
   wakeJobId?: string;
+  /** Active job at send time, for an immediate message to a managed worker. */
+  steerJobId?: string;
+  /** Destination selected when posted by a worker without an active job or between named hosts. */
+  destination?: DeliveryRoute;
   kind?: 'job_result';
   jobId?: string;
   jobStatus?: JobStatus;
@@ -221,6 +231,9 @@ export interface HostSession {
   name?:string;
   provider?:ProviderName;
   connectionId:string;
+  /** A registered Codex host may bind the thread supplied by the MCP client. */
+  threadId?:string;
+  listener?: { pid: number; until: number };
   ownerPid:number;
   /** AgentMux version of the MCP process that holds this mailbox; a host not restarted after an upgrade shows an older one. */
   agentmuxVersion?:string;
@@ -288,6 +301,7 @@ export interface AgentmuxState {
 }
 
 export interface RunRequest {
+  orchestrator?: AgentSession['orchestrator'];
   prompt: string;
   cwd: string;
   model?: string;
@@ -331,6 +345,9 @@ export interface ExecutionController {
   /** Connect to (or start) the execution owner. Called before a job is recorded, so a failure records nothing. */
   prepare?(): Promise<ExecutionOwner>;
   submit(request: ExecutionRequest): Promise<void>;
+  steer?(messageId: string): Promise<SteerResult>;
+  /** Nudge the running owner to check for new host mail before its periodic retry. */
+  signalDelivery?(): Promise<void>;
   /** Ask the owner to end a running job's turn. With waitMs, resolve once that run has ended, or after waitMs. */
   cancel(jobId: string, waitMs?: number): Promise<void>;
   /** Close the agent processes kept for these stopped workers. With waitMs, resolve once they have exited, or after waitMs. */

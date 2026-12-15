@@ -182,6 +182,7 @@ export async function recover(ctx: ManagerContext, options: RecoverOptions): Pro
       agent.executionProfile=undefined;
       agent.model=handoff?.model;
       agent.effort=handoff?.effort;
+      agent.orchestrator=handoff?.orchestrator;
       agent.transport=handoff?.transport;
     }
     const job=newJob(ctx,state,agent.id,now,prompt,firstRun);

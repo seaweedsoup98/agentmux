@@ -103,7 +103,7 @@ async function readCodexMetadata(
 }
 
 export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<{
-  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string;
+  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string; organization?: string;
 }> {
   if (provider === 'codex') {
     const {result} = await readCodexMetadata(executable, 'identity', 8_000, homedir(), env);
@@ -121,7 +121,8 @@ export async function readSubscriptionIdentity(provider: ProviderName, executabl
     if (a?.loggedIn === false) return {state:'required'};
     if (r.exitCode !== 0 || a?.loggedIn !== true || !/claude\.ai|oauth|subscription/i.test(String(a.authMethod ?? '')) ||
         typeof a.email !== 'string' || !a.email.trim()) return {state:'unknown'};
-    return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined};
+    return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined,
+      organization:typeof a.orgId === 'string' ? a.orgId : undefined};
   }
   if (provider === 'antigravity') {
     const r = await runCommand(executable, ['login','--status'], {env,timeoutMs:4000,maxOutput:4096});

@@ -64,7 +64,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
   const type=(typeof p.sandbox==='string'?p.sandbox:p.sandbox?.type)||'read-only';
   const access=type==='dangerFullAccess'?'danger-full-access':type==='workspaceWrite'?'workspace-write':type;
   threads.set(native,{threadId:native,cwd:p.cwd,model:p.model,effort:p.config?.model_reasoning_effort,access,resumed,runs:0});
-  reply({thread:{id:native,turns:[],status:{type:'idle'}},model:p.model??'fixture',cwd:p.cwd,sandbox:{type:'readOnly'},reasoningEffort:'medium'});
+  reply({thread:{id:native,turns:[],status:{type:'idle'}},model:p.model??'fixture',modelProvider:p.modelProvider||'openai',cwd:p.cwd,sandbox:{type:'readOnly'},reasoningEffort:'medium'});
   if(p.config?.['mcp_servers.agentmux.default_tools_approval_mode'])send({method:'mcpServer/startupStatus/updated',params:{threadId:native,name:'agentmux',status:'ready'}});
   return;
  }

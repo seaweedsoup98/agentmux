@@ -1,4 +1,6 @@
 import { isDiagnosticEvent } from './compatibility.js';
+import { channel } from 'node:diagnostics_channel';
+
 import type {
   AccessMode,
   AgentEventDetailValue,
@@ -11,6 +13,7 @@ import type {
   RunRequest,
 } from './types.js';
 
+const turnTrace = channel('agentmux.turn');
 const MAX_DIAGNOSTIC_LINES = 32;
 const MAX_DIAGNOSTIC_LINE_CHARS = 64 * 1024;
 
@@ -322,6 +325,10 @@ const claude: ProviderAdapter = {
           }
         }
         if (value.type === 'result') {
+          if (turnTrace.hasSubscribers && !value.parent_tool_use_id) {
+            turnTrace.publish({ method: 'claude/result', sessionId: value.session_id,
+              resultId: value.uuid, turns: value.num_turns });
+          }
           typedTerminal = value;
         } else if (
           value.type === undefined &&
@@ -401,6 +408,23 @@ function antigravityPermissionArgs(access: AccessMode): string[] {
   return ['--mode=accept-edits', '--sandbox'];
 }
 
+function agyModelArgs(args: string[], request: RunRequest): void {
+  if (request.orchestrator) {
+    // ACP accepts --settings but ignores these roles. Print mode uses the outer display name.
+    const labels: Record<string,string> = {
+      'gemini-pro-orchestrator': 'Carbon', 'gemini-pro-orchestrator-neon': 'Neon',
+      'gemini-pro-orchestrator-argon': 'Argon',
+    };
+    const family = labels[request.model ?? ''];
+    if (!family) throw new Error('Missing AGY Orchestrator model');
+    const {planner, executor} = request.orchestrator;
+    args.unshift('--settings', JSON.stringify({model:'Orchestrator (' + family + ')', orchestrator:{planner,executor}}));
+    return;
+  }
+  if (request.model) args.push('--model', request.model);
+  if (request.effort) args.push('--effort', request.effort);
+}
+
 const antigravity: ProviderAdapter = {
   name: 'antigravity',
   start(request): CommandSpec {
@@ -411,8 +435,7 @@ const antigravity: ProviderAdapter = {
       'stream-json',
       ...antigravityPermissionArgs(request.access),
     ];
-    if (request.model) args.push('--model', request.model);
-    if (request.effort) args.push('--effort', request.effort);
+    agyModelArgs(args, request);
     return {
       command: 'agy', args, cwd: request.cwd,
       stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',
@@ -428,8 +451,7 @@ const antigravity: ProviderAdapter = {
       nativeSessionId,
       ...antigravityPermissionArgs(request.access),
     ];
-    if (request.model) args.push('--model', request.model);
-    if (request.effort) args.push('--effort', request.effort);
+    agyModelArgs(args, request);
     return {
       command: 'agy', args, cwd: request.cwd,
       stdin: JSON.stringify({ event: 'user', message: { content: request.prompt } }) + '\n',

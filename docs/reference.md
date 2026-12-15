@@ -24,19 +24,20 @@ Replies are compact JSON: a finished job is its response (or error and recovery 
 
 ## How results arrive
 
-A host dispatches work, keeps working or ends its turn, and continues the same conversation when the result arrives. `spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
+For a new, independent read-only AGY CLI session, run `agentmux agy-host reviewer` in the project folder. It requires the installed `agentmux-readonly` profile. Type one prompt per line. Another host can send to `reviewer` with `message_send`. The CLI owns one inbox listener and rearms it after each batch. It passes the batch to the same AGY process as a new input. During a busy turn AGY may finish its first answer before replying to that input. EOF closes the session. This command does not attach to an existing UI.
+
+`spawn`, `spawn_many` and `send` return at once, and their `continuation` says how the result will arrive:
 
 | Host | `continuation` | How the result arrives |
 |---|---|---|
 | Claude Code, Antigravity | `background` | The host runs the reply's `wait_command` (`agentmux wait <jobs>`) as a background shell command. When it exits, the host starts a new turn with the results, also when it was idle. `spawn_many(wake="each")` wakes the host as each job ends instead of once. |
-| Codex | `queue` | The route is stored with the job when the call returns, and the process that runs the job (the broker) runs `codex queue --thread <id>` for the thread that dispatched it, so the result still arrives after the MCP server that dispatched the job has restarted. An idle thread starts a turn with the receipt within seconds, a busy one after its current turn. A failed `codex queue` is retried after 5 s, 30 s, 2 min and 10 min and the failure is recorded on the message (`delivery.attempts`, `lastError`, `nextAttemptAt`); after 5 attempts AgentMux stops, records `delivery.gaveUpAt` and an event, and leaves the message unread for `inbox` and `wait`. A worker's message to its host (`message_send` to `"parent"`) is queued to the same thread. `AGENTMUX_CODEX_QUEUE=0` turns it off. |
-| Managed workers, `codex exec`, other MCP clients | `wait` | The reply comes at once; the host calls `wait` until the job finishes, because a worker's turn must not end before its children report and a `codex exec` run ends before a queued message could arrive. |
+| Codex, managed workers, other MCP clients | `wait` | Pass the unfinished job IDs to `wait`. Read questions in `messages` and results in `jobs`. Continue until all jobs finish. |
 
-No hook, daemon or settings change is needed for `background` and `queue`.
+Codex receives delegated work through `wait` only. Thread metadata, CLI availability and `AGENTMUX_CODEX_QUEUE` do not change this. Direct messages between independently registered hosts can still target a Codex thread. Jobs already dispatched by older versions retain their stored routes.
 
-Each MCP-initiated job has an initiating caller mailbox. The runtime atomically creates one terminal result message for that caller on success, failure, blocked, canceled or unknown execution. The message is stored as its head line (`<provider> job <id> <status>`, plus a warnings line); the job's result or error is filled in, up to 2000 characters and with a note only when it was cut, when the receipt is read: by `inbox`, by the Codex queue and by the messages `wait` returns, so the state file does not hold the output twice. It is not a new task and never wakes an agent. When `wait`, the Codex queue or the host's own background `agentmux wait --host <id>` already returned the result to that caller, the receipt is marked read, so the result is not delivered twice; a `wait` that times out marks the jobs that had ended. `agentmux wait` without `--host`, as a person types it, prints results and marks nothing. If the host finishes its turn before the worker, the receipt stays unread for the next `inbox` call.
+The runtime stores a terminal receipt for the initiating mailbox. Returning a finished job through `wait` or the host background command marks its receipt read. The job retains the full output.
 
-A worker can also ask its host something with `message_send` to `"parent"`. On a `queue` host the message is queued to the thread like a result. On the others it ends the host's wait: the `wait` tool returns it early as `messages` next to the jobs, and `agentmux wait --host <id>` exits 0 with the message and the command to run again for the jobs still running. Either marks the message read. The host answers with `message_send` to that worker.
+A worker can ask its host something with `message_send` to `"parent"`. A waiting host receives it when `wait` returns early or `agentmux wait --host <id>` exits with a command to resume waiting. A child reporting to a running managed parent with the same access can also steer it when it is outside `wait`. A report alone never creates a new parent job. Answer a busy worker with `message_send` and `wake=true`.
 
 The `wait` tool blocks up to 45 seconds per call by default (below the 60-second tool timeout of common MCP clients); call it again until the job finishes. `agentmux wait` that times out exits 1 and prints the command to run again. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
 
@@ -52,9 +53,18 @@ There is no separate AgentMux user-facing monitor or session UI.
 agentmux agents register antigravity --model "gemini 4 neon" --effort high
 agentmux agents register codex --model "6 luna" --effort medium
 agentmux agents set-default codex --model "5.6 luna"
+agentmux agents set-default agy --model gemini-pro-orchestrator --orchestrator '{"planner":"Gemini 4 Carbon (Low)","executor":"Gemini 4 Neon (Medium)"}'
 agentmux agents disable claude
 agentmux agents list
 ```
+
+In the Windows tray, choose **Agents → AGY → Orchestrator** to set each role's model and effort. For Windows PowerShell 5.1 use the npm command shim with stop-parsing to preserve JSON quotes.
+
+```powershell
+agentmux.cmd --% agents set-default agy --model gemini-pro-orchestrator --orchestrator "{\"planner\":\"Gemini 4 Carbon (Low)\",\"executor\":\"Gemini 4 Neon (Medium)\"}"
+```
+
+Explicit role pairs use AGY's local stream-json mode and resume by conversation ID. AGY 1.5.31 accepts the same settings under ACP but ignores the individual roles. Messages sent to a busy Orchestrator with explicit roles wait for the next turn. Other AGY workers continue to use ACP.
 
 Every `agents` subcommand is in the [CLI](#cli) list.
 
@@ -146,7 +156,9 @@ message_send(
 )
 ```
 
-Messages are persisted before delivery. `wake=false` leaves the message unread in the peer's inbox; `inbox` returns unread messages and marks them read. For a managed worker only, `wake=true` queues the next turn even when busy, and the turn carries the message. A `wake=true` message whose wake turn never started returns to the inbox. Independent external hosts use inbox delivery without a new turn.
+AgentMux saves messages before delivery. Use `wake=true` for a managed worker. An idle worker resumes its session. A running worker can take input through Codex `turn/steer`, Claude Code’s JSON input stream or another AGY `session/prompt` on the same session. `immediate=false` schedules a follow-up instead. A definite lack of support falls back to a follow-up. `wake=false` leaves peer mail in the inbox. Reports to the supervising host follow the job route.
+
+`message_send` returns `delivery`. `steer` means Codex accepted the input for that turn. `stream` means the transport received input, which the model may handle after its current reply. `queued` is a new worker job and `queue` is a persisted Codex message. `pending` and `listening` indicate a delivery path, with no model acknowledgement. `inbox` means stored mail. Check the recipient before resending `unknown` mail because the acknowledgement may have been lost.
 
 ### Independently opened native hosts
 
@@ -157,15 +169,17 @@ Open two independent native host processes with the same AgentMux state, for exa
 - Codex: "Send reviewer a message asking it to check my formulation."
 - AGY: "Send the counterexample to optimizer."
 
-The harness uses `session_register(name, provider)`, `list`, `message_send(to_agent_id, message)` (ID or unique session name) and `inbox(wait_ms)`. Registration binds an address to the current MCP connection, not a provider's native conversation ID. A shared MCP connection serving multiple native chats cannot distinguish those chats. Use separate native host processes and verify distinct mailbox IDs. After a host exits, a new host of the same agent kind that registers the same name reattaches its mailbox (an explicit `session_id` does the same); `list` shows whether each named host is `alive`, and `message_send` to one that is not returns `HOST_DEAD`. The process-presence hint is not proof of an active model.
+Register each independent session with `session_register(name, provider)` and use `list` to find its name or ID. Each MCP connection has one mailbox. A separate host can reattach the name after the original host exits. Use separate MCP connections for separate chats. A live Codex connection cannot bind one mailbox to two threads. `alive` reports process presence. `receiver` reports `codex`, `listening`, `inbox` or `offline`.
 
-An independent host can wait in its MCP inbox for up to 60 seconds per call; a user-authorized bounded receive loop can repeat that wait. Messages remain unread until `inbox` returns them. An idle host receives its mailbox messages on its next MCP request, and mail that was waiting when its host exited is kept for the host that reattaches the name. New mail to a named host that has exited is refused with `HOST_DEAD`, since nobody would read it. Standard MCP cannot promise an unsolicited new model turn in every native UI. `wake=true` is available only for managed workers; for independently launched hosts it stores the message and reports that no wake was launched. No native-session takeover, simulated keyboard input, provider-specific private API, background model polling or automatic reply loop is used.
+Between independent hosts, `message_send` requests delivery by default. `wake=false` opts out. Codex uses the thread ID supplied by the interactive MCP client when available. AgentMux never opens a second copy of the conversation. Claude Code and AGY receive a `wait_command` at registration. Run it as a background task in the receiving host and restart it after each notification while collaborating. It waits up to two hours for a batch, even without jobs. The native host decides when to handle background task completion. Without a listener or supported Codex route, use `inbox` or `inbox(wait_ms=60000)`. Mail to a disconnected named host fails with `HOST_DEAD`.
 
 ### Event journal
 
 Lifecycle transitions (spawns, jobs, messages, workspace integration, provider progress) are appended to an ordered event journal, `events.jsonl` next to the state file, one JSON object per line in `seq` order. At 4 MiB it is renamed to `events.1.jsonl`, replacing the previous one. It records metadata only, not message bodies or provider output, and no AgentMux tool reads it: it is for diagnosis.
 
 ## CLI
+
+On Windows, use `accounts enroll`, `accounts saved`, and `accounts switch` for manual changes between turns of a native default worker. After a switch, send the next turn to the existing worker. The [account switching guide](design/account-profiles.md) covers login storage, the Claude Code helper, idle checks, and live verification. The separate `accounts use` command only changes which profile new workers use.
 
 ```text
 agentmux                 Start the MCP stdio server
@@ -175,9 +189,10 @@ agentmux status [--json]   What is installed, the broker, hosts to restart; exit
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
-agentmux accounts saved <kind> [--json]   List saved Windows Antigravity sign-ins
-agentmux accounts enroll <kind>   Add saved sign-ins through the agy-switch terminal menu
-agentmux accounts switch <kind> <account> [--json]   Change and verify the native Windows login
+agentmux accounts saved <agy|claude|codex> [--json]   Show saved sign-ins and mark the verified selection
+agentmux accounts enroll <agy|claude|codex> [<account>] [--email <address>]   Register a login. Only Claude accepts --email; only Codex takes an account ID (new, or existing to sign in again)
+agentmux accounts switch <agy|claude|codex> <account> [--json]   Select a saved login by ID or unambiguous email
+agentmux accounts remove <agy|claude|codex> <id> <email> [--json]   Remove an inactive login (AGY file sign-out, cswap backup deletion, or local Codex registration deletion)
 agentmux accounts list [<kind>] [--json]   List account profiles
 agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
 agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers
@@ -187,8 +202,8 @@ agentmux accounts login <kind> <account>   Use the provider's native login inter
 agentmux usage [--all] [--json]   Show account quota; --all refreshes supported accounts
 agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
 agentmux agents probe <kind>   Read the live model catalog (no prompt is sent)
-agentmux agents register <kind> --model <name> [--effort <level>]   Register an agent
-agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort]   Change its defaults
+agentmux agents register <kind> --model <name> [--effort <level>] [--orchestrator <json>]   Register an agent
+agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort] [--orchestrator <json>]   Change its defaults
 agentmux agents enable|disable|remove|refresh <kind>   Enable, disable, remove, or re-read its catalog
 agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked
 agentmux agents update <kind> | --check [--refresh] [kind]   Run the agent CLI's own update (codex/claude/agy update), or show newer versions
@@ -199,7 +214,8 @@ agentmux plugins show    Native plugin paths and commands (also plain `agentmux 
 agentmux plugins install [--hosts <list>] [--dry-run] [--replace-mcp]   Optional native plugins
 agentmux plugins status   Native plugin or direct MCP, per host
 agentmux broker stop     Stop an idle broker of any version; list a busy one's jobs
-agentmux wait <job...> [--any] [--timeout <duration>] [--state F] [--host <id>]   Block until the jobs finish, then print their results
+agentmux agy-host <name>                                  Open a read-only AGY session with automatic host mail
+agentmux wait <job...|inbox> [--any] [--timeout <duration>] [--state F] [--host <id>]   Wait for jobs or receive one batch of host mail with --host
 agentmux cancel <job or worker> [--json]   Stop a running turn; the worker stays
 agentmux usage capture-claude [--quiet]   Claude statusline feed (stdin JSON)
 agentmux usage claude-statusline status|install|remove   Show, set or remove the AgentMux statusline in Claude Code
@@ -227,7 +243,7 @@ The broker inherits the environment of the host process that starts it, so it us
 | `AGENTMUX_HOME` | Directory for state, worktrees, settings and `logs/broker.log` (default `~/.agentmux`) | Shell, MCP `env`, Codex `env_vars` |
 | `AGENTMUX_STATE_PATH` | Explicit state file path (`events.jsonl`, `usage.json`, `agents.json` and `jobs/` sit in its folder) | Shell, MCP `env`, Codex `env_vars` |
 | `AGENTMUX_EXECUTION=local` | Run jobs in the MCP process instead of the detached broker. Without it there is no fallback: a broker that cannot be used refuses the job | Shell, MCP `env`, Codex `env_vars` |
-| `AGENTMUX_CODEX_QUEUE=0` | Turn off queued result delivery to Codex threads | Shell, MCP `env`, Codex `env_vars` |
+| `AGENTMUX_CODEX_QUEUE=0` | Disable thread delivery for independent Codex host registration | Shell, MCP `env`, Codex `env_vars` |
 | `AGENTMUX_MAX_PENDING_JOBS` | Pending-job limit across the state (default 32) | Shell, MCP `env`, Codex `env_vars` |
 | `AGENTMUX_BROKER_IDLE_MS` | How long an idle broker waits before it stops (default 15 minutes); read when the broker starts | Shell, MCP `env`, Codex `env_vars` |
 | `AGENTMUX_CODEX_PATH`, `AGENTMUX_CLAUDE_PATH`, `AGENTMUX_AGY_PATH` | Absolute provider executable overrides | Shell, MCP `env`, Codex `env_vars` |

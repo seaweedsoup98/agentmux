@@ -53,6 +53,8 @@ export function compareVersions(a: string | undefined, b: string | undefined): n
 export type BrokerRequest =
   | { id: string; token: string; type: 'hello' }
   | { id: string; token: string; type: 'run'; request: ExecutionRequest }
+  | { id: string; token: string; type: 'steer'; messageId: string }
+  | { id: string; token: string; type: 'mail-ready' }
   /** waitMs (AgentMux 0.7): answer once the job's run has ended, or after waitMs. Older brokers answer at once. */
   | { id: string; token: string; type: 'cancel'; jobId: string; waitMs?: number }
   /** AgentMux 0.7: close the agent processes kept for stopped workers; older brokers reject it and close them on their own. */
@@ -63,6 +65,7 @@ export type BrokerRequest =
   | { id: string; token: string; type: 'stop-idle' };
 
 export interface BrokerResponse {
+  steering?: import('./types.js').SteerResult;
   id: string;
   ok: boolean;
   owner?: ExecutionOwner;

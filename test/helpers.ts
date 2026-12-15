@@ -49,14 +49,15 @@ export async function writeFakeCommand(
   await chmod(executable, 0o755);
 }
 
-/** Native stdio peer used at the provider executable boundary, not via registry overrides. */
-export async function writeProtocolCommand(bin: string, name: 'codex' | 'agy', peer: string, args: string[] = []): Promise<void> {
+/** Native stdio peer used at the provider executable boundary, not via registry overrides.
+ * `passArgs`: the peer also receives the arguments that followed the subcommand (Codex `-c` overrides). */
+export async function writeProtocolCommand(bin: string, name: 'codex' | 'agy', peer: string, args: string[] = [], passArgs = false): Promise<void> {
   const cmd = name === 'codex' ? 'app-server' : 'acp';
   await writeFakeCommand(bin, name, [
     '#!/usr/bin/env node',
     "if (process.argv[2] === " + JSON.stringify(cmd) + ") {",
     '  const path = ' + JSON.stringify(peer) + ';',
-    '  process.argv.splice(2, process.argv.length, ...' + JSON.stringify(args) + ');',
+    '  process.argv.splice(2, process.argv.length, ...' + JSON.stringify(args) + (passArgs ? ', ...process.argv.slice(3)' : '') + ');',
     "  void import(require('node:url').pathToFileURL(path).href);",
     "} else if (process.argv.includes('--version')) console.log('fixture 1.0.0');",
     "else if (process.argv.includes('--help')) console.log('Usage: agent --json --sandbox --model --resume --effort acp app-server');",

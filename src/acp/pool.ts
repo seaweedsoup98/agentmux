@@ -7,8 +7,25 @@ export type { AcpTurnRequest, AcpTurnResult, NormalizedUpdate, PermissionDecisio
  * One agent process per managed AgentMux session; it is reused across turns and
  * closed after an idle period, then resumed or reloaded on the next turn. */
 
+interface AdditionalPromptOutcome {
+  result?: any;
+  error?: Error;
+  ignored?: boolean;
+}
+
+interface AdditionalPrompt {
+  settled: Promise<AdditionalPromptOutcome>;
+}
+
+const ACP_ADDITIONAL_PROMPT_LIMIT_WARNING =
+  'ACP has no mid-turn steer RPC; additional session/prompt ran on the same session and may execute after the initial reply, so the initial response was preserved.';
+
 interface ActiveTurn {
   jobId: string;
+  prompting: boolean;
+  canceled: boolean;
+  timedOut: boolean;
+  additionalPrompts: AdditionalPrompt[];
   text: string;
   loading: boolean;
   onUpdate?: (update: NormalizedUpdate) => void;
@@ -33,6 +50,8 @@ export interface AcpPoolOptions {
   idleMs?: number;
   /** After session/cancel, kill the agent if the turn has not ended within this time (default 5 s). */
   cancelGraceMs?: number;
+  /** Wait this long for an immediate accept/reject on an ACP follow-up prompt (default 100 ms). */
+  steerAckMs?: number;
   initTimeoutMs?: number;
   sessionTimeoutMs?: number;
   configTimeoutMs?: number;
@@ -41,6 +60,7 @@ export interface AcpPoolOptions {
 const DEFAULTS: Required<AcpPoolOptions> = {
   idleMs: 10 * 60_000,
   cancelGraceMs: 5_000,
+  steerAckMs: 100,
   initTimeoutMs: 60_000,
   sessionTimeoutMs: 120_000,
   configTimeoutMs: 30_000,
@@ -55,6 +75,53 @@ export class AcpSessionPool implements TurnTransport {
 
   constructor(options: number | AcpPoolOptions = {}) {
     this.options = { ...DEFAULTS, ...(typeof options === 'number' ? { idleMs: options } : options) };
+  }
+
+  async steer(jobId: string, text: string): Promise<import('../types.js').SteerResult> {
+    const entry = this.entries.get(this.byJob.get(jobId) ?? '');
+    const active = entry?.active;
+    // ACP v1 has no mid-turn steer RPC: a second session/prompt is AGY-only and AGY may
+    // finish its first answer before handling the follow-up rather than interrupting in flight.
+    // All streamed output stays intact without truncating the initial answer.
+    if (!entry?.sessionId || !entry.conn.alive || !active?.prompting || active.jobId !== jobId ||
+        active.canceled || active.timedOut ||
+        !/antigravity/i.test(entry.init?.agentInfo?.name ?? '')) return 'unavailable';
+    // AGY may finish the original RPC immediately and route the rest of the same
+    // turn to the new RPC. Keep collecting updates until all accepted prompts have settled.
+    const reply = entry.conn.request('session/prompt', {
+      sessionId: entry.sessionId, prompt: [{ type: 'text', text }],
+    });
+    let acked = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ack = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => { acked = true; resolve('timeout'); }, Math.max(0, this.options.steerAckMs));
+      timer.unref();
+    });
+    const settled: Promise<AdditionalPromptOutcome> = reply.then(
+      (result) => ({ result }),
+      (error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        // Internal errors can follow partial execution. Only a request rejected before
+        // dispatch is safe to submit again as a new wake job.
+        const ignored = !acked && !active.canceled && !active.timedOut && err instanceof AcpError &&
+          (err.code === -32600 || err.code === -32601 || err.code === -32602);
+        return { error: err, ignored };
+      },
+    );
+    active.additionalPrompts.push({ settled });
+    // A prompt response is a terminal result, so do not block the sender for the whole turn.
+    try {
+      const outcome = await Promise.race([settled, ack]);
+      if (outcome === 'timeout') {
+        return !entry.conn.alive || active.canceled || active.timedOut ? 'unknown' : 'stream';
+      }
+      if (outcome.error) return outcome.ignored ? 'unavailable' : 'unknown';
+      const stopReason = typeof outcome.result?.stopReason === 'string' ? outcome.result.stopReason : undefined;
+      if (!stopReason || stopReason === 'cancelled') return 'unknown';
+      return 'stream';
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   activeCount(): number {
@@ -133,8 +200,6 @@ export class AcpSessionPool implements TurnTransport {
     if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = undefined; }
     if (entry.active) return { error: 'Agent session already has an active turn', errorKind: 'protocol', stderr: '', configWarnings: warnings };
 
-    let canceled = startup.canceled;
-    let timedOut = false;
     let killed = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const requestCancel = () => {
@@ -145,19 +210,26 @@ export class AcpSessionPool implements TurnTransport {
       }
     };
     const active: ActiveTurn = {
-      jobId: request.jobId, text: '', loading: false,
-      onUpdate: request.onUpdate, onPermission: request.onPermission,
-      cancel: () => { canceled = true; requestCancel(); },
+      jobId: request.jobId,
+      prompting: false,
+      canceled: startup.canceled,
+      timedOut: false,
+      additionalPrompts: [],
+      text: '',
+      loading: false,
+      onUpdate: request.onUpdate,
+      onPermission: request.onPermission,
+      cancel: () => { active.prompting = false; active.canceled = true; requestCancel(); },
     };
     entry.active = active;
     this.byJob.set(request.jobId, request.agentId);
     const timer = Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
-      ? setTimeout(() => { timedOut = true; requestCancel(); }, request.timeoutMs)
+      ? setTimeout(() => { active.prompting = false; active.timedOut = true; requestCancel(); }, request.timeoutMs)
       : undefined;
     timer?.unref();
     const stopIfCanceled = () => {
-      if (timedOut) throw new AcpError('Turn timed out before the prompt was sent');
-      if (canceled) throw new CanceledError('Canceled before the prompt was sent');
+      if (active.timedOut) throw new AcpError('Turn timed out before the prompt was sent');
+      if (active.canceled) throw new CanceledError('Canceled before the prompt was sent');
     };
 
     try {
@@ -167,17 +239,54 @@ export class AcpSessionPool implements TurnTransport {
       await request.onSession?.(entry.sessionId!, entry.catalog!);
       await this.applyConfig(entry, request, warnings);
       stopIfCanceled();
-      const result = await entry.conn.request('session/prompt', {
-        sessionId: entry.sessionId,
-        prompt: [{ type: 'text', text: request.prompt }],
-      });
+      active.prompting = true;
+      let result: any;
+      let turnError: unknown;
+      let hasTurnError = false;
+      try {
+        result = await entry.conn.request('session/prompt', {
+          sessionId: entry.sessionId,
+          prompt: [{ type: 'text', text: request.prompt }],
+        });
+      } catch (error) {
+        turnError = error;
+        hasTurnError = true;
+        active.prompting = false;
+      }
+      if (!hasTurnError && result?.stopReason !== 'end_turn') active.prompting = false;
+
+      // Drain all follow-up prompts in FIFO order (including any added while an earlier
+      // follow-up runs, and even after a primary or earlier follow-up error) before clearing
+      // entry.active or timers so no in-flight chunks leak into the next turn.
+      let acceptedAdditional = 0;
+      for (let i = 0; i < active.additionalPrompts.length; i++) {
+        const next = await active.additionalPrompts[i].settled;
+        if (next.ignored) continue;
+        acceptedAdditional++;
+        if (next.error) {
+          active.prompting = false;
+          if (!hasTurnError) {
+            turnError = next.error;
+            hasTurnError = true;
+          }
+          continue;
+        }
+        if (!hasTurnError && result?.stopReason === 'end_turn') {
+          result = next.result;
+          if (result?.stopReason !== 'end_turn') active.prompting = false;
+        }
+      }
+      active.prompting = false;
+      if (acceptedAdditional > 0) warnings.push(ACP_ADDITIONAL_PROMPT_LIMIT_WARNING);
+      if (hasTurnError) throw turnError;
+
       const stopReason = typeof result?.stopReason === 'string' ? result.stopReason : undefined;
       const out: AcpTurnResult = {
         nativeSessionId: entry.sessionId, response: active.text || undefined, stopReason,
-        canceled: canceled || stopReason === 'cancelled', timedOut, stderr: entry.conn.stderr,
+        canceled: active.canceled || stopReason === 'cancelled', timedOut: active.timedOut, stderr: entry.conn.stderr,
         catalog: entry.catalog, configWarnings: warnings,
       };
-      if (timedOut) out.error = 'ACP turn timed out';
+      if (active.timedOut) out.error = 'ACP turn timed out';
       else if (stopReason && stopReason !== 'end_turn' && stopReason !== 'cancelled') {
         out.error = 'Agent stopped: ' + stopReason;
         out.errorKind = 'agent';
@@ -189,11 +298,11 @@ export class AcpSessionPool implements TurnTransport {
       const res = failure(error, kind, entry.conn.stderr, warnings);
       res.nativeSessionId = entry.sessionId;
       res.response = active.text || undefined;
-      res.canceled = canceled;
-      res.timedOut = timedOut;
+      res.canceled = active.canceled;
+      res.timedOut = active.timedOut;
       res.catalog = entry.catalog;
-      if (timedOut) res.error = 'ACP turn timed out' + (killed ? '; the agent ignored session/cancel and was terminated' : '');
-      else if (canceled && killed) res.error = 'ACP turn canceled; the agent ignored session/cancel and was terminated';
+      if (active.timedOut) res.error = 'ACP turn timed out' + (killed ? '; the agent ignored session/cancel and was terminated' : '');
+      else if (active.canceled && killed) res.error = 'ACP turn canceled; the agent ignored session/cancel and was terminated';
       else if (error instanceof CanceledError) delete res.errorKind;
       return res;
     } finally {
@@ -264,6 +373,10 @@ export class AcpSessionPool implements TurnTransport {
         // A crash while resuming is an exit, not a lost session: the next turn can still resume it.
         if (!entry.conn.alive) throw error;
         throw new TaggedError('Could not resume native session ' + request.nativeSessionId + ': ' + message(error), 'session');
+      }
+      if (result?.sessionId !== undefined && result.sessionId !== request.nativeSessionId) {
+        entry.sessionId = undefined;
+        throw new TaggedError('Agent returned a different session ID during resume', 'session');
       }
       entry.sessionId = request.nativeSessionId;
     } else {

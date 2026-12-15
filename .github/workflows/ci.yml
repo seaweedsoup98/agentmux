@@ -41,6 +41,7 @@ jobs:
       - run: npm install
       - run: npm run build
       - run: npm run build:tray
+      - run: node scripts/verify-tray.mjs
       - name: Tray smoke test (menu loads from tray-snapshot)
         shell: pwsh
         run: |

@@ -1,4 +1,4 @@
-import { runNativeAgyAccounts } from './agy-accounts.js';
+import { runNativeAccounts } from './native-accounts.js';
 import { runAccounts, runAccountUsage } from './accounts.js';
 import { readFile } from 'node:fs/promises';
 import {
@@ -78,6 +78,13 @@ const MODEL_OPTION: OptionSpec = {
   description: 'Model ID or informal name',
 };
 
+const ORCHESTRATOR_OPTION: OptionSpec = {
+  name: 'orchestrator',
+  type: 'string',
+  arg: '<json>',
+  description: 'Antigravity orchestrator models: {"planner":"<name> (<effort>)","executor":"<name> (<effort>)"}',
+};
+
 const EFFORT_OPTION: OptionSpec = {
   name: 'effort',
   type: 'string',
@@ -120,7 +127,7 @@ export const WAIT_COMMAND: CommandSpec = {
   description:
     'Used by hosts as a background shell command so they are woken when worker jobs finish. Only a host marks the results it receives read: pass --host with the host session id; without it the results are printed and nothing is marked.',
   positionals: [
-    { name: 'job_id', description: 'Job ID(s) to wait for', required: true, variadic: true },
+    { name: 'job_id', description: 'Job ID(s) or inbox with --host for a registered Claude or AGY host', required: true, variadic: true },
   ],
   options: [
     { name: 'any', type: 'boolean', description: 'Return as soon as any job finishes' },
@@ -170,6 +177,13 @@ export const CLI_TABLE: CommandTable = {
     'agentmux doctor --usage',
   ],
   commands: [
+    {
+      path: ['agy-host'],
+      summary: 'Open a named read-only AGY session with automatic inbox input',
+      description: 'Type one prompt per line. Incoming host messages use the same session and may run after the current reply. EOF closes the session.',
+      positionals: [{ name: 'name', description: 'Independent host name', required: true }],
+      run: async ctx => (await import('./agy-host.js')).runAgyHost(ctx.positionals[0], ctx.io),
+    },
     {
       path: ['setup'],
       summary: 'Configure hosts, skills, and registered agents',
@@ -339,14 +353,18 @@ export const CLI_TABLE: CommandTable = {
           ctx.io,
         ),
     },
-    { path: ['accounts'], summary: 'Configure account profiles without changing the native default login', defaultSubcommand: 'list' },
-    ...(['saved','enroll','switch'] as const).map((action): CommandSpec => ({
+    { path: ['accounts'], summary: 'Manage saved logins and worker profiles', defaultSubcommand: 'list' },
+    ...(['saved','enroll','switch','remove'] as const).map((action): CommandSpec => ({
       path:['accounts',action],
-      summary:{saved:'List saved Windows Antigravity sign-ins',enroll:'Add Google accounts for native Antigravity switching',
-        switch:'Switch the native Windows Antigravity login and verify the account'}[action],
-      positionals:[KIND_POSITIONAL,...(action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}] : [])],
-      options:action==='enroll' ? [] : [JSON_OPTION],
-      run:ctx=>runNativeAgyAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io),
+      summary:{saved:'List saved Windows logins and mark the verified selection (agy, claude, codex)',
+        enroll:'Register a login for the shared session history (agy, claude, codex)',
+        remove:'Remove an inactive saved login by ID and matching email',
+        switch:'Select and verify a login for subsequent turns (agy, claude, codex)'}[action],
+      positionals:[KIND_POSITIONAL,...(action==='remove' ? [{name:'account',description:'Saved account ID'}, {name:'email',description:'Confirm the saved email'}]
+        : action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}]
+        : action==='enroll' ? [{name:'account',required:false,description:'Codex only: ID for a new account, or an existing one to sign in again'}] : [])],
+      options:action==='enroll' ? [{name:'email',type:'string',description:'Only accept this new Claude Code email'}] : [JSON_OPTION],
+      run:ctx=>runNativeAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io,ctx.options.email as string | undefined),
     })),
     ...(['list', 'add', 'use', 'status', 'doctor', 'login'] as const).map((action): CommandSpec => {
       const descriptions = {
@@ -385,7 +403,7 @@ export const CLI_TABLE: CommandTable = {
       path: ['agents', 'register'],
       summary: 'Register a worker agent with a default model and effort',
       positionals: [KIND_POSITIONAL],
-      options: [MODEL_OPTION, EFFORT_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
+      options: [MODEL_OPTION, EFFORT_OPTION, ORCHESTRATOR_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
       examples: [
         'agentmux agents register codex --model gpt-5.5-codex --effort high',
         'agentmux agents register claude --model claude-opus-4-7',
@@ -397,6 +415,7 @@ export const CLI_TABLE: CommandTable = {
               kind: ctx.positionals[0],
               model: ctx.options.model as string | undefined,
               effort: ctx.options.effort as string | undefined,
+              orchestrator: ctx.options.orchestrator as string | undefined,
               probeUsage: ctx.options.usage !== false,
             },
             out,
@@ -413,6 +432,7 @@ export const CLI_TABLE: CommandTable = {
       options: [
         MODEL_OPTION,
         EFFORT_OPTION,
+        ORCHESTRATOR_OPTION,
         {
           name: 'clear-effort',
           type: 'boolean',
@@ -430,6 +450,7 @@ export const CLI_TABLE: CommandTable = {
               modelPositional: ctx.positionals[1],
               effort: ctx.options.effort as string | undefined,
               clearEffort: ctx.options['clear-effort'] === true,
+              orchestrator: ctx.options.orchestrator as string | undefined,
             },
             out,
           ),

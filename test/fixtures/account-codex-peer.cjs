@@ -19,7 +19,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
      const id=scope+'-thread';
      if(p.threadId && p.threadId!==id)return send({id:m.id,error:{code:-32602,message:'wrong account'}});
      if (p.model && p.model!==scope+'-model')return send({id:m.id,error:{code:-32602,message:'wrong account model'}});
-     reply({thread:{id,status:{type:'idle'},turns:[]},model:scope+'-model',cwd:p.cwd,sandbox:{type:'readOnly'},reasoningEffort:'medium'});
+     reply({thread:{id,status:{type:'idle'},turns:[]},model:scope+'-model',modelProvider:p.modelProvider||'openai',cwd:p.cwd,sandbox:{type:'readOnly'},reasoningEffort:'medium'});
      if(p.config?.['mcp_servers.agentmux.default_tools_approval_mode'])emit('mcpServer/startupStatus/updated',{threadId:id,name:'agentmux',status:'ready'});
      return;
    }

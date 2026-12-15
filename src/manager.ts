@@ -85,7 +85,8 @@ export class AgentManager {
     await reconcileExecutionState(store,inProcessOwner(controller),callerAgentId);
     const workerSpawn = callerAgentId ? await workerSpawnEnabled(store.path).catch(() => false) : false;
 
-    return new AgentManager(store, controller, callerAgentId, workerSpawn);
+    // An explicit empty caller disables an inherited worker identity for host sessions.
+    return new AgentManager(store, controller, callerAgentId || undefined, workerSpawn);
   }
 
   /** Activate host mailbox semantics only for actual MCP connections.
@@ -113,7 +114,7 @@ export class AgentManager {
     await reconcileStaleWork(this.store,inProcessOwner(this.execution)).catch(()=>undefined);
   }
 
-  registerSession(options:{name:string;provider:ProviderName;sessionId?:string}):Promise<PublicHostSession>{
+  registerSession(options:{name:string;provider:ProviderName;sessionId?:string;threadId?:string}):Promise<PublicHostSession>{
     return hosts.registerSession(this.ctx,options);
   }
 
@@ -183,8 +184,9 @@ export class AgentManager {
     toAgentId: string,
     body: string,
     wake?: boolean,
+    immediate?: boolean,
   ): Promise<{ message: AgentMessage; wakeJob?: AgentJob; wakeError?: string }> {
-    return mail.messageSend(this.ctx, toAgentId, body, wake);
+    return mail.messageSend(this.ctx, toAgentId, body, wake, immediate);
   }
 
   inbox(options?: InboxOptions): Promise<AgentMessage[]> {
