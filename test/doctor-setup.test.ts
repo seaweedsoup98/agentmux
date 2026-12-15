@@ -343,7 +343,9 @@ process.exit(2);
       .trim()
       .split(/\r?\n/)
       .filter(Boolean)
-      .map((line) => JSON.parse(line) as string[]);
+      .map((line) => JSON.parse(line) as string[])
+      // Setup also reads Claude's quota: a print-mode usage query that runs no turn.
+      .filter((args) => args[0] !== '-p');
     assert.equal(commands.some((args) => args[0] === 'mcp'), false, JSON.stringify(commands));
     assert.deepEqual(commands.at(-1), ['plugin', 'enable', 'agentmux@agentmux', '--scope', 'user']);
     assert.equal(existsSync(join(home, '.claude.json')), false);

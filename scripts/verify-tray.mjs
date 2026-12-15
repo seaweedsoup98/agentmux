@@ -47,6 +47,11 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
     const count = snapshot.agents.find(a=>a.kind===kind)?.defaults.orchestrator ? 3 : 2;
     assert.ok(report.includes('agent '+kind+(registered?' Save models='+count:' Register models=0')));
   }
+  // Each saved login shows what is left of its plan windows; an old reading says when it was seen.
+  assert.ok(report.includes('account default usage=Usage unknown'), report);
+  assert.ok(report.includes('account chatgpt-1 usage=5h 16% left · Week 3% left\n') || report.includes('account chatgpt-1 usage=5h 16% left · Week 3% left\r\n'), report);
+  assert.match(report, /account chatgpt-2 usage=5h reset · Week 60% left · seen \S/);
+  assert.ok(report.includes('account claude tags=Claude Code login (default) | AgentMux login claude-1 | AgentMux login claude-2'), report);
   for (const view of ['dashboard','agents','accounts']) {
     assert.ok(report.includes('window '+view+' ok'));
     assert.ok((await stat(log+'.'+view+'.png')).size>1000);
@@ -78,8 +83,11 @@ try {
   });
 
   const resetsAt = new Date(Date.now()+3*3600e3).toISOString();
-  const claude = (setup, usage = {}, extra = {}) => ({ok:true,agents,alerts:[],...extra,providers:[providers[0],{
-    ...providers[1],usage:{windows:[{label:'5h',usedPercent:null,resetsAt}],...usage,...(setup?{setup:{status:setup}}:{})}},providers[2]]});
+  // The snapshot offers the install (setup.action) only for a missing status line and a Claude Code
+  // whose own usage query is not known to work; `offer` false is the query working.
+  const offered = {label:'Set up usage',kind:'agentmux',args:['usage','claude-statusline','install']};
+  const claude = (setup, usage = {}, extra = {}, offer = setup === 'missing') => ({ok:true,agents,alerts:[],...extra,providers:[providers[0],{
+    ...providers[1],usage:{windows:[{label:'5h',usedPercent:null,resetsAt}],...usage,...(setup?{setup:{status:setup,action:offer?offered:null}}:{})}},providers[2]]});
   const line = (rows, action, text) => 'claude usage rows='+rows+' action='+action+' text='+text;
   const missing = line(1,'Connect','Usage % is not connected');
   const waiting = line(1,'none',"Connected · waiting for Claude Code's next reply");
@@ -92,6 +100,10 @@ try {
   await check('Claude setup unknown', claude('unknown'), {expect:[line(1,'none','Usage % unavailable')]});
   await check('Claude setup from an older AgentMux', claude(null,{setup:'Run install',note:'Why'}), {expect:[line(1,'Details','Usage % unavailable')]});
   await check('Claude percentages need no hint', claude('missing',{windows:[{label:'5h',usedPercent:40,resetsAt}]}), {expect:[line(1,'none','none')]});
+  await check('Claude Code reads its own usage: no status line offered', claude('missing',{note:'Claude Code usage query timed out'},{},false),
+    {expect:[line(1,'Details','Usage % unavailable')]});
+  await check('stale percentages without an offer', claude('missing',{freshness:'stale',windows:[{label:'5h',usedPercent:40,resetsAt}]},{},false),
+    {expect:[line(1,'none','none')]});
 
   await check('connect cancelled runs nothing', claude('missing',{},{smokeConnect:'cancel'}), {expect:[missing,'connect result=cancelled']});
   await check('connect confirmed, then rechecked', claude('missing',{},{smokeConnect:'confirm'}),

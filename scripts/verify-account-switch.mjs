@@ -9,6 +9,8 @@ import { initializeE2EWorkspace } from '../dist/e2e-workspace.js';
 import { discoverExecutable } from '../dist/discovery.js';
 import { readSubscriptionIdentity } from '../dist/usage.js';
 import { withLoginOps, resolveLogin, switchLogin } from '../dist/cli/native-accounts.js';
+import { claudeAccountDeps, switchClaude } from '../dist/cli/claude-accounts.js';
+import { claudeLoginEnvironment } from '../dist/claude-login.js';
 import { selectedAgyEnvironment } from '../dist/agy-login.js';
 
 const [provider, ...args] = process.argv.slice(2);
@@ -110,6 +112,40 @@ try {
     const original = await login();
     await turn(original);
     await turn(original);
+  } else if (provider === 'claude') {
+    // AgentMux's own Claude logins: the selection is this test's (beside its state file), and the
+    // conversation is the one in ~/.claude/projects, continued under each login in turn.
+    stage = 'preflight';
+    const deps = { ...claudeAccountDeps(executable), store };
+    const envOf = id => id === 'default' ? Promise.resolve(process.env) : claudeLoginEnvironment(id, process.env);
+    const identityOf = async id => (await readSubscriptionIdentity('claude', executable, await envOf(id))).identity;
+    let current = 'default';
+    login = () => identityOf(current);
+    const ids = ['default', ...selectors];
+    const identities = await Promise.all(ids.map(identityOf));
+    if (identities.some(i => !i) || new Set(identities).size !== ids.length) throw Error();
+    await turn(identities[0]);
+    report.switches = [];
+    try {
+      for (const target of [...selectors, 'default']) {
+        stage = 'switch';
+        if (!(await switchClaude(deps, target)).changed) throw Error();
+        current = target;
+        const step = { loginVerified: true, resumed: false };
+        report.switches.push(step);
+        if (target === loginOnly) {
+          step.skipped = true;
+          report.incomplete = true;
+          process.exitCode = 2;
+          continue;
+        }
+        await turn(identities[ids.indexOf(target)]);
+        step.resumed = true;
+      }
+    } finally {
+      if (current !== 'default') await switchClaude(deps, 'default');
+      report.restored = true;
+    }
   } else await withLoginOps(provider, async ops => {
     stage = 'preflight';
     login = ops.identity;
@@ -117,7 +153,7 @@ try {
     const rows = await ops.list();
     const targets = selectors.map(id => resolveLogin(rows, id));
     const start = rows.find(row => row.identity === original);
-    if (!start || targets.length !== (provider === 'claude' ? 2 : 1) ||
+    if (!start || targets.length !== 1 ||
         new Set([original, ...targets.map(t => t.identity)]).size !== targets.length + 1) throw Error();
     stage = 'provider idle check';
     await ops.assertIdle();

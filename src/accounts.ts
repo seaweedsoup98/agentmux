@@ -91,9 +91,14 @@ export async function accountEnvironment(
   if (normalized(await realpath(root).catch(() => '')) !== normalized(root)) {
     throw new ToolError('INVALID_INPUT', 'The isolated profile directory is missing or points elsewhere: ' + profile.id, 'Check agentmux accounts list or accounts help.');
   }
-  const env = Object.fromEntries(Object.entries(base).filter(([key]) => !CREDENTIAL_ENV[profile.provider].has(key.toUpperCase())));
+  const env = credentialFreeEnvironment(profile.provider, base);
   env[profile.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR'] = root;
   return env;
+}
+
+/** The environment without anything that would choose the provider's login or endpoint. */
+export function credentialFreeEnvironment(provider: ProviderName, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(base).filter(([key]) => !CREDENTIAL_ENV[provider].has(key.toUpperCase())));
 }
 
 export function accountScope(profile: AccountProfile, env: NodeJS.ProcessEnv): string {
@@ -120,12 +125,21 @@ export async function verifyAccountIdentity(store: StateStore, profile: AccountP
   });
 }
 
-export async function nativeDefaultUsageScope(store: StateStore, profile: AccountProfile, executable: string, env: NodeJS.ProcessEnv) {
-  const login = await readSubscriptionIdentity(profile.provider, executable, env);
+/** `loginEnv`: where the login is read, when it is not the profile's own folder (an AgentMux
+ * Claude login). Its usage is still kept by account, so one account has one scope. */
+export async function nativeDefaultUsageScope(store: StateStore, profile: AccountProfile, executable: string, env: NodeJS.ProcessEnv, loginEnv = env) {
+  const login = await readSubscriptionIdentity(profile.provider, executable, loginEnv);
   if (!login.identity) return { state: login.state, plan: login.plan };
   const salt = (await store.load()).accountUsageSalt ?? await store.transaction(state => state.accountUsageSalt ??= randomUUID());
+  return { state: 'verified' as const, plan: login.plan, identity: login.identity, loginExpiresAt: login.loginExpiresAt,
+    scope: nativeLoginScope(salt, profile, env, login.identity, login.organization) };
+}
+
+/** Where the usage of one native login is kept: a salted fingerprint, so no account identifier is
+ * stored. A saved login that is not signed in now keeps the scope it had while it was. */
+export function nativeLoginScope(salt: string, profile: AccountProfile, env: NodeJS.ProcessEnv, identity: string, organization?: string): string {
   // One Claude email can belong to several organizations, each with its own limits.
-  const account = [login.identity, ...(profile.provider === 'claude' ? [login.organization?.toLowerCase() ?? null] : [])];
+  const account = [identity, ...(profile.provider === 'claude' ? [organization?.toLowerCase() ?? null] : [])];
   const fingerprint = createHash('sha256').update(JSON.stringify([salt, profile.provider, ...account])).digest('hex');
-  return { state: 'verified' as const, plan: login.plan, scope: accountScope(profile, env) + ':native:' + fingerprint };
+  return accountScope(profile, env) + ':native:' + fingerprint;
 }

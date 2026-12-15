@@ -1,7 +1,7 @@
-/** Claude has no quota API. Claude Code passes its plan rate limits (Pro/Max) to the statusline
- * command on stdin, so a statusline that runs `agentmux usage capture-claude` keeps AgentMux's
- * Claude quota current. AgentMux sets one up only when asked and only when none exists; an
- * existing statusline is left alone (the user adds one pipe to it). */
+/** For a Claude Code too old for its usage query (readClaudeUsage). Claude Code passes its plan rate
+ * limits (Pro/Max) to the statusline command on stdin, so a statusline that runs `agentmux usage
+ * capture-claude` keeps AgentMux's Claude quota current. AgentMux sets one up only when asked and
+ * only when none exists; an existing statusline is left alone (the user adds one pipe to it). */
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';

@@ -40,7 +40,7 @@ Setup registers AgentMux through each host's native configuration path:
 
 The direct MCP path also installs the personal orchestration skills and the AGY read-only agent.
 
-Setup then registers each installed agent as a worker. It reads the model list without a prompt; interactively you pick a default model and one of that model's thought levels, otherwise the agent's current model is used. An agent that is already registered is kept, and a catalog written by an older AgentMux is probed again. Setup offers the Claude quota feed (`agentmux usage claude-statusline install`) and the Windows tray, and ends with a readiness summary per agent: registered, default model and level valid together, signed in, and whether quota is tracked or the one step that would track it. `agentmux agents check` prints the same summary later.
+Setup then registers each installed agent as a worker. It reads the model list without a prompt; interactively you pick a default model and one of that model's thought levels, otherwise the agent's current model is used. An agent that is already registered is kept, and a catalog written by an older AgentMux is probed again. Setup reads Claude quota from Claude Code itself; only a Claude Code too old to report it gets the offer of the statusline feed (`agentmux usage claude-statusline install`). Setup also offers the Windows tray, and ends with a readiness summary per agent: registered, default model and level valid together, signed in, and whether quota is tracked or the one step that would track it. `agentmux agents check` prints the same summary later.
 
 Changes to your own configuration, the Claude Code statusline and starting the tray with Windows, are made only when you answer yes or pass the flag:
 

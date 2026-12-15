@@ -1,6 +1,7 @@
 /** Is each agent ready to use? Registration, a default model and level that go together, login,
  * and whether its quota is tracked (or the one step that would track it). No model is called. */
 import { knowsModelLevels, levelsForModel } from './acp/catalog.js';
+import { DEFAULT_ACCOUNT, nativeDefaultUsageScope, selectAccount } from './accounts.js';
 import { KIND_LABELS } from './agent-catalog.js';
 import { catalogCurrent } from './agent-upkeep.js';
 import { loadRegistry, registryPath, transportFor, type AgentRegistry } from './agents.js';
@@ -10,7 +11,7 @@ import { CLAUDE_MODEL_ID } from './model-policy.js';
 import { listProviders } from './providers.js';
 import { rememberUsage, usageKey } from './provider-health.js';
 import { StateStore } from './state.js';
-import { claudeUsageSetup, formatUsageWindowLabel, normalizeUsage, readAgyUsage, readCodexUsage, usageStatus, type UsageProbe } from './usage.js';
+import { claudeUsageSetup, formatUsageWindowLabel, normalizeUsage, readAgyUsage, readClaudeUsage, readCodexUsage, usageStatus, type UsageProbe } from './usage.js';
 import { PROVIDERS, type ProviderName, type UsageSnapshot } from './types.js';
 import { agentmuxCommand } from './install/launch.js';
 
@@ -75,7 +76,7 @@ export interface ReadinessOptions {
   statePath?: string;
   homeDir?: string;
   kinds?: ProviderName[];
-  /** Ask Codex and AGY for their quota (read-only RPC / CLI-handled /usage). */
+  /** Ask the agents for their quota (Codex: read-only RPC, Claude: its usage query, AGY: CLI-handled /usage). */
   probeUsage?: boolean;
   /** For tests. */
   providers?: ProviderHealth[];
@@ -94,7 +95,12 @@ export async function checkReadiness(options: ReadinessOptions = {}): Promise<Ag
     const health = providers.find((p) => p.provider === kind);
     const stored = normalizeUsage(quota[usageKey(kind)]);
     const usage = await usageCheck(kind, health, stored, options);
-    if (usage.snapshot) await store.updateUsage((u) => rememberUsage(u, usage.snapshot!)).catch(() => undefined);
+    if (usage.snapshot) {
+      // A Claude limit belongs to the login it was read for.
+      const account = kind === 'claude' && health?.executable
+        ? (await nativeDefaultUsageScope(store, selectAccount(await store.load(), 'claude', DEFAULT_ACCOUNT), health.executable, process.env).catch(() => undefined))?.scope : undefined;
+      await store.updateUsage((u) => rememberUsage(u, usage.snapshot!, undefined, account)).catch(() => undefined);
+    }
     return assemble(kind, registry, health, usage.result, nowMs);
   }));
 }
@@ -333,7 +339,19 @@ async function usageCheck(
     if (health.authMethod === 'api') {
       return { result: { state: 'unsupported', checkState: 'na', detail: 'API-key billing has no plan windows to track' } };
     }
+    // As for Codex and AGY, a probe asks again; what is stored answers when it cannot.
+    if (options.probeUsage && health.executable && health.auth !== 'required') {
+      const probe = await readClaudeUsage(health.executable, 8_000).catch((): UsageProbe => ({}));
+      if (probe.snapshot) return { result: tracked(probe.snapshot), snapshot: probe.snapshot };
+      if (probe.query === 'unavailable') return { result: { state: 'unsupported', checkState: 'na', detail: probe.note ?? 'no plan windows to track' } };
+      // A query that failed this time says nothing about the statusline.
+      if (probe.query !== 'unsupported') {
+        if (stored && usageStatus(stored) === 'windows') return { result: tracked(stored) };
+        return { result: { state: 'unknown', checkState: 'unknown', detail: probe.note ?? 'quota probe failed', step: agentmuxCommand('doctor --usage') } };
+      }
+    }
     if (stored && usageStatus(stored) === 'windows') return { result: tracked(stored) };
+    // Without Claude Code's own query, the statusline is what can feed AgentMux.
     const statusline = await claudeStatuslineState(options.homeDir).catch(() => undefined);
     if (statusline?.capturing) {
       return {

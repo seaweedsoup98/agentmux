@@ -183,10 +183,10 @@ agentmux status [--json]   What is installed, the broker, hosts to restart; exit
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
-agentmux accounts saved <agy|claude|codex> [--json]   Show saved sign-ins and mark the verified selection
-agentmux accounts enroll <agy|claude|codex> [<account>] [--email <address>]   Register a login. Only Claude accepts --email; only Codex takes an account ID (new, or existing to sign in again)
+agentmux accounts saved <agy|claude|codex> [--json]   Show saved sign-ins and mark the verified selection; Claude and AGY logins with their current usage
+agentmux accounts enroll <agy|claude|codex> [<account>] [--email <address>]   Register a login. Claude and Codex take an account ID (new, or existing to sign in again); Claude's --email fills in the sign-in page
 agentmux accounts switch <agy|claude|codex> <account> [--json]   Select a saved login by ID or unambiguous email
-agentmux accounts remove <agy|claude|codex> <id> <email> [--json]   Remove an inactive login (AGY file sign-out, cswap backup deletion, or local Codex registration deletion)
+agentmux accounts remove <agy|claude|codex> <id> [<email>] [--json]   Remove a login that is not selected (AGY file sign-out, Claude login sign-out and folder deletion, or local Codex registration deletion)
 agentmux accounts list [<kind>] [--json]   List account profiles
 agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
 agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers

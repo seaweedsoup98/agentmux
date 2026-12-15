@@ -5,7 +5,6 @@ import { delimiter, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { runUsageCaptureClaudeHandler } from '../src/cli/handlers.js';
-import { switchLogin, withLoginOps, type SavedLogin } from '../src/cli/native-accounts.js';
 import { observeProviderLine } from '../src/compatibility.js';
 import { discoverExecutable } from '../src/discovery.js';
 import { AgentManager } from '../src/manager.js';
@@ -182,36 +181,6 @@ test('one Claude email in two organizations is two quota scopes', () => fakeLogi
   assert.deepEqual([usage[usageKey('claude')], usage[usageKey('claude', y)], usage[usageKey('claude', x)]].map((s) => s.windows[0].usedPercent), [undefined, undefined, 40]);
   assert.doesNotMatch(JSON.stringify(usage) + JSON.stringify(await store.load()), /example\.invalid|org-[xy]/i);
 }));
-
-test('a Claude switch hides the previous account at once and keeps its cache', { skip: process.platform !== 'win32' && 'switching needs Windows' },
-  () => fakeLogin(async ({ store, login }) => {
-    const rows: SavedLogin[] = ['org-x', 'org-y'].map((org, i) => ({ id: String(i + 1), email: 'same@example.invalid', identity: JSON.stringify(['same@example.invalid', org]) }));
-    const shown = async () => (await new ProviderRegistry().all(await store.load(), await store.usage())).find((p) => p.provider === 'claude')!.usage;
-    const fill = () => store.updateUsage((u) => rememberUsage(u, statusline({ five_hour: [40, RESET] }), undefined, A));
-    await login(rows[0].email, 'org-x');
-    await fill();
-    assert.equal((await shown())?.windows[0].usedPercent, 40);
-    // The real login reader and cleanup; only the slot list, process scan and cswap are replaced.
-    await withLoginOps('claude', async (real) => {
-      const ops = { ...real, list: async () => rows, assertIdle: async () => {},
-        switchTo: async (id: string) => { await login(rows[0].email, id === '1' ? 'org-x' : 'org-y'); return true; } };
-      assert.deepEqual(await switchLogin('1', ops), { changed: false, id: '1' });
-      assert.equal((await shown())?.windows[0].usedPercent, 40, 'no change clears nothing');
-      await assert.rejects(switchLogin('2', { ...ops, switchTo: async () => false }), /Verified the original login/);
-      assert.equal((await shown())?.windows[0].usedPercent, 40, 'a switch that did nothing clears nothing');
-
-      assert.deepEqual(await switchLogin('2', ops), { changed: true, id: '2' });
-      assert.equal(await shown(), undefined);
-      assert.equal(windowOf(await store.usage(), A)?.usedPercent, 40);
-
-      // A failed cleanup is reported, and a wrong login is still rolled back.
-      const broken = { ...ops, loginChanged: async () => { throw new Error('locked'); } };
-      await assert.rejects(switchLogin('1', broken), /Login switched, but/);
-      let calls = 0;
-      await assert.rejects(switchLogin('2', { ...broken, switchTo: async (id: string) => { await ops.switchTo(id); return ++calls > 1; } }), /Verified the original login/);
-      assert.equal(await real.identity(), rows[0].identity);
-    });
-  }));
 
 test('provider health does not show the percentage of a period that is over', async () => {
   const quota = { [usageKey('claude')]: statusline({ five_hour: [90, secs(-MIN)], seven_day: [30, WEEK] }, ago(5 * MIN)) };

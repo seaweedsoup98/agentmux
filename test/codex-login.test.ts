@@ -8,7 +8,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { authorizeInBrowser, oauthEndpoints, OAuthError } from '../src/codex-oauth.js';
 import { CodexLoginError, CodexLoginStore, chooseCodexLogin, codexLoginDir, prepareCodexLogin, selectedCodexLogin } from '../src/codex-login.js';
-import { codexRows, enrollCodex, runCodexAccounts, switchCodex, type CodexAccountDeps } from '../src/cli/codex-accounts.js';
+import { codexAccountDeps, codexRows, enrollCodex, runCodexAccounts, switchCodex, type CodexAccountDeps } from '../src/cli/codex-accounts.js';
+import { profileKey } from '../src/discovery.js';
+import { usageKey } from '../src/provider-health.js';
+import { StateStore } from '../src/state.js';
+import { loginUsageView } from '../src/cli/native-accounts.js';
 import { dpapiProtector } from '../src/dpapi.js';
 import { startMockSiwc, testProtector, type MockSiwc } from './siwc-mock.js';
 
@@ -34,6 +38,49 @@ async function setup(protector: any = testProtector()) {
     async cleanup() { await mock.close(); await rm(dir, { recursive: true, force: true }); },
   };
 }
+
+test('the saved list shows what is left of the Codex app login; a signed-in account has no usage to show', async () => {
+  const t = await setup();
+  try {
+    t.mock.approveAs = { sub: 'user-b', email: 'b@example.invalid', workspace: 'plus' };
+    await enrollCodex(t.deps, io().io, undefined);
+    const at = new Date().toISOString(), resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    t.deps.appUsage = async () => loginUsageView('codex', { provider: 'codex', source: 'codex-app-server', observedAt: at,
+      windows: [{ window: 'primary', durationMinutes: 300, usedPercent: 84, resetsAt }, { window: 'secondary', durationMinutes: 10080, usedPercent: 97, resetsAt }] });
+    const { out, io: cli } = io();
+    await runCodexAccounts('saved', ['codex'], true, cli, t.deps);
+    const rows = JSON.parse(out.join(''));
+    assert.deepEqual(rows.map((r: any) => [r.id, r.usage?.windows.map((w: any) => [w.label, w.usedPercent])]),
+      [['default', [['5h', 84], ['Week', 97]]], ['chatgpt-1', undefined]]);
+    const text = io();
+    await runCodexAccounts('saved', ['codex'], false, text.io, t.deps);
+    assert.doesNotMatch(text.out.join(''), /84|usage/i, 'the text list is unchanged');
+  } finally { await t.cleanup(); }
+});
+
+test('the Codex app login\'s usage is only what was read with that login, not under another CODEX_HOME', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agentmux-codex-app-usage-'));
+  const previous = { ...process.env };
+  try {
+    process.env.AGENTMUX_STATE_PATH = join(root, 'state.json');
+    for (const name of ['CODEX_HOME', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY']) delete process.env[name];
+    const app = profileKey('codex');
+    process.env.CODEX_HOME = join(root, 'other-home');
+    const other = profileKey('codex');
+    assert.notEqual(app, other);
+    const snapshot = (usedPercent: number) => ({ provider: 'codex' as const, source: 'codex-app-server', observedAt: new Date().toISOString(),
+      windows: [{ window: 'primary', durationMinutes: 300, usedPercent }] });
+    await new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage((u) => { u[usageKey('codex', other)] = snapshot(70); });
+    const deps = codexAccountDeps('codex');
+    assert.equal(await deps.appUsage!(), undefined, 'read under another home');
+    await new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage((u) => { u[usageKey('codex', app)] = snapshot(20); });
+    assert.deepEqual((await deps.appUsage!())!.windows.map((w) => [w.label, w.usedPercent]), [['5h', 20]]);
+  } finally {
+    for (const name of Object.keys(process.env)) if (!(name in previous)) delete process.env[name];
+    Object.assign(process.env, previous);
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
 
 test('enroll registers a new client with PKCE, validates the ID token and stores only an encrypted record', async () => {
   const t = await setup();

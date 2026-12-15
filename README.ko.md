@@ -239,7 +239,7 @@ Windows tray에서 **Agents**를 열고 provider를 고른 뒤 **Accounts…**�
 | Provider | 추가한 로그인의 저장 위치 | 대화 이어가기와 제약 |
 | --- | --- | --- |
 | Codex | Windows DPAPI(CurrentUser)로 암호화해 `~/.agentmux/codex-logins`에 저장 | ChatGPT Plus 또는 Pro 필요. 전환 전에 AgentMux의 Codex 작업이 끝날 때까지 기다리세요. 추가한 계정끼리는 같은 thread를 이어 가지만, Codex 앱 로그인(`default`)과 추가한 계정 사이에서는 이어 갈 수 없음 |
-| Claude Code | cswap 백업 | cswap 1.3.0 필요. 전환 전에 Claude Code 터미널을 종료. 대화 기록은 공유되며, 터미널의 Claude 로그인도 함께 바뀜 |
+| Claude Code | `~/.agentmux/claude-logins`의 계정별 폴더에 Claude Code 자체 로그인으로 저장 | 계정마다 처음 한 번 브라우저로 로그인. 언제든 전환할 수 있고, AgentMux의 Claude worker는 다음 turn부터 새 로그인으로 같은 대화를 이어 감. 목록에 모든 계정의 현재 사용량과 로그인 만료일이 보임. Claude Code 로그인(`default`)과 터미널의 claude는 그대로 |
 | AGY | `~/.gemini/antigravity-cli`의 AGY 자체 파일 | Windows 로그인과 추가 Google 계정 하나까지. 전환 전에 AGY CLI와 Antigravity 앱을 종료. 대화 기록은 공유되며, AgentMux 밖의 AGY는 원래 로그인을 유지 |
 
 CLI로도 할 수 있습니다. `agy`, `claude`, `codex`를 쓸 수 있으며, ID는 `saved`에서 확인합니다.

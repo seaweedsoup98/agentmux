@@ -110,12 +110,21 @@ function failuresView(state: AgentmuxState, now: number) {
  * is set, so it never competes with the user's own. Reading this changes nothing. */
 export interface TrayUsageSetup { status: ClaudeStatuslineStatus; text: string; action: AlertAction | null }
 
-function claudeSetupView(status: ClaudeStatuslineStatus, installed: boolean): TrayUsageSetup {
+/** Whether a statusline is what would bring Claude's percentages: this refresh found Claude Code too old
+ * for its own usage query or, without an answer now, no percentage or query result is stored. Never
+ * for a login without plan limits. */
+function claudeNeedsStatusline(p: RuntimeProviderHealth): boolean {
+  if (p.authMethod === 'api' || p.usageQuery === 'unavailable') return false;
+  if (p.usageQuery) return p.usageQuery === 'unsupported';
+  return p.usage?.source !== 'claude-usage' && !p.usage?.windows.some((w) => w.usedPercent !== undefined);
+}
+
+function claudeSetupView(status: ClaudeStatuslineStatus, p: RuntimeProviderHealth): TrayUsageSetup {
   const text = status === 'installed' ? 'Your Claude Code statusline feeds AgentMux. Percentages appear after Claude Code gets a reply on a plan that reports them (Pro or Max).'
     : status === 'unknown' ? 'Claude Code\'s settings.json cannot be read, so AgentMux cannot tell whether a statusline is set. Nothing was changed.'
     : claudeUsageSetup({ hasCustomStatusline: status === 'conflict' });
   // From npx the install is refused (npxSkipReason), so it is not offered.
-  const offer = status === 'missing' && installed && currentLaunch().kind !== 'npx';
+  const offer = status === 'missing' && p.installed && claudeNeedsStatusline(p) && currentLaunch().kind !== 'npx';
   return { status, text, action: offer ? { label: 'Set up usage', kind: 'agentmux', args: ['usage', 'claude-statusline', 'install'] } : null };
 }
 
@@ -126,6 +135,7 @@ function claudeUsageNote(p: RuntimeProviderHealth, status: ClaudeStatuslineStatu
   const seen = !windows.length ? 'No Claude usage has been observed yet.'
     : windows.every((w) => w.status === 'reset') ? 'The last Claude usage observed was for a period that has ended.'
     : 'Claude reported its plan limits without a percentage.';
+  if (!claudeNeedsStatusline(p)) return seen;
   const next = {
     missing: 'Set up the Claude Code statusline to get percentages.',
     installed: 'The statusline is set up; percentages arrive with Claude Code\'s next reply, if your plan reports them.',
@@ -157,7 +167,7 @@ function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | unde
       })),
       report: p.usage?.report ?? null,
       note: p.usageNote ?? (p.provider === 'claude' ? claudeUsageNote(p, statusline) : null),
-      setup: p.provider === 'claude' ? claudeSetupView(statusline, p.installed) : null,
+      setup: p.provider === 'claude' ? claudeSetupView(statusline, p) : null,
     },
     // Whether a newer version of the agent's CLI is published (src/agent-updates.ts).
     update: update ?? null,

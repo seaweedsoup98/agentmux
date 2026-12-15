@@ -192,8 +192,8 @@ In the tray, open **Agents**, select a provider and click **Accounts…**. **Add
 ```powershell
 agentmux accounts saved claude
 agentmux accounts enroll claude
-agentmux accounts switch claude 2
-agentmux accounts remove claude 3 "inactive@example.com"
+agentmux accounts switch claude claude-1
+agentmux accounts remove claude claude-2 "inactive@example.com"
 agentmux usage --all
 ```
 
@@ -204,10 +204,10 @@ Removal needs the exact ID and email, and the login must not be the selected one
 | Provider | Logins | Switching and history |
 | --- | --- | --- |
 | Codex | The Codex app login (`default`, never changed or removed) plus extra ChatGPT Plus or Pro sign-ins | No AgentMux Codex turn may be running. Threads continue across the extra logins, but not between `default` and an extra login |
-| Claude Code | Saved by [cswap 1.3.0](https://github.com/realiti4/claude-swap/tree/v1.3.0), which must be on PATH | Close Claude Code terminal clients first. The shared terminal login changes; sessions continue |
+| Claude Code | The Claude Code login (`default`, never changed or removed) plus extra logins, each signed in once with Claude Code's own browser sign-in | Switch at any time: AgentMux's Claude workers use the new login from their next turn and continue their conversations. The list shows every login's current usage and sign-in expiry. The terminal `claude` keeps its own login |
 | AGY | The Windows sign-in (never removed) plus one file sign-in | Close the AGY CLI and the Antigravity apps first. Only AgentMux uses the selection; conversations continue |
 
-Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). cswap keeps the Claude logins, and AGY keeps its own file login.
+Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). Each extra Claude login is Claude Code's own, in its folder under `~/.agentmux/claude-logins`, and AGY keeps its own file login.
 
 **Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs.
 

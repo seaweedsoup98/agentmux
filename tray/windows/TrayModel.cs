@@ -20,7 +20,9 @@ namespace AgentMux.Tray
             J.List(snapshot, "providers").FirstOrDefault(p => J.Str(p, "provider") == kind);
 
         /// <summary>Why Claude's plan percentages are missing or old, and what the user can do about it.
-        /// Null when the card needs no such line. Only 'missing' offers Connect: a status line of the user's own is never replaced.</summary>
+        /// Null when the card needs no such line. Connect is offered only where the snapshot offers the install
+        /// (a 'missing' status line, and Claude Code's own usage query not known to work): a status line of the
+        /// user's own is never replaced.</summary>
         public static UsageHint ClaudeUsage(object provider)
         {
             var usage = J.Obj(provider, "usage");
@@ -29,8 +31,10 @@ namespace AgentMux.Tray
             if (percent && !stale) return null;
             var setup = J.Str(usage, "setup", "status");
             var note = J.Str(usage, "note");
-            if (percent) return setup == "missing"
+            bool offer = setup == "missing" && J.Obj(usage, "setup", "action") != null;
+            if (percent) return offer
                 ? new UsageHint { Text = "Updated " + J.Ago(J.Str(usage, "observedAt")), Action = UsageHint.Connect } : null;
+            if (setup == "missing" && !offer) setup = null;
             switch (setup)
             {
                 case "missing": return new UsageHint { Text = "Usage % is not connected", Action = UsageHint.Connect };

@@ -15,6 +15,9 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   usageNote?: string;
   /** What the user can do to get quota data, when none is observed. */
   usageSetup?: string;
+  /** How the agent's own usage query answered on this refresh (Claude): it works, this CLI version
+   * has none, or the login has no plan limits. Absent when it was not asked or did not answer. */
+  usageQuery?: 'supported' | 'unsupported' | 'unavailable';
   defaultModel?: string;
   registered?: boolean;
   enabled?: boolean;

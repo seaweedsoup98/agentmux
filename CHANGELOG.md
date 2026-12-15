@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Claude plan usage now shows percentages. A usage refresh (the tray, `agentmux doctor --usage`, `providers(usage=true)`) asks Claude Code itself, as `/usage` does: no model turn, no saved session, and no MCP server or hook starts. Claude workers also report each window's percentage. The statusline setup is offered only for a Claude Code too old to report usage.
+- Processes started by the Claude desktop app, which sets `ANTHROPIC_BASE_URL` to the official address, now share Claude's quota, cooldowns and resumable sessions with the rest of AgentMux.
+- Claude logins no longer use cswap. Each extra login is AgentMux's own Claude Code sign-in in a folder under `~/.agentmux/claude-logins`, done once in the browser and kept signed in by Claude Code. It shares conversations, skills, plugins and settings with the Claude Code login. A switch applies to AgentMux's Claude workers from their next turn, nothing has to close first, and their sessions continue. The Claude Code login and the terminal `claude` stay as they are. Logins saved with cswap are not carried over: add them again with **Add account** or `agentmux accounts enroll claude`.
+- The tray's account window shows what is left of each login's plan windows. Claude and Antigravity logins are all read at once as the list opens; one that cannot be read shows what was last seen, marked "reset" once that period has ended. Claude logins also show when their sign-in expires, with a warning and **Sign in again** 7 days ahead. Codex shows it for the Codex app login; an account signed in through AgentMux has no usage query.
+
 ## 0.8.0
 
 - Manage Codex, Claude Code and Antigravity logins from the Windows tray. Switch between turns and confirm removal of an inactive login. The Codex app and AGY Windows logins are protected.
