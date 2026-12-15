@@ -22,7 +22,7 @@ const probe = kind === 'codex' ? await CodexAppServerPool.probe(codexAppServerLa
 console.log('catalog models:', probe.catalog.models.map((m) => m.value).join(', '));
 await updateRegistry(registryPath(statePath), (r) => {
   const now = new Date().toISOString();
-  r.agents[kind] = { id: kind, kind, enabled: true, transport: kind === 'codex' ? 'app-server' : 'acp', defaults: {}, catalog: probe.catalog, agentInfo: probe.agentInfo, registeredAt: now, updatedAt: now };
+  r.agents[kind] = { id: kind, kind, enabled: true, defaults: {}, catalog: probe.catalog, agentInfo: probe.agentInfo, registeredAt: now, updatedAt: now };
 });
 const manager = await AgentManager.create(new StateStore(statePath));
 manager.attachMcp();

@@ -106,11 +106,11 @@ Handing off returns at once and the result comes back to the host by itself, so 
 |  | Codex | Claude Code | Antigravity |
 | --- | --- | --- | --- |
 | Native session it keeps | `thread_id` | `session_id` | `conversation_id` |
-| As your host, results arrive as | a queued message in the same thread | a background `agentmux wait` command | a background `agentmux wait` command |
+| As your host, results arrive as | worker questions and results through `wait(job_ids)` | a background `agentmux wait` command | a background `agentmux wait` command |
 
 Other MCP clients and `codex exec` get the job at once and call `wait` for the result. To approve the background wait once in Claude Code, add the allow rule `Bash(agentmux wait:*)`: the command starts with `agentmux wait` when the `agentmux` on your PATH is the same install as the MCP server. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
 
-**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each provider with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change a default later from the CLI or the Windows tray:
+**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each provider with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. With explicit Orchestrator roles, AGY runs in local print mode and resumes the conversation each turn. Change defaults from the CLI or the Windows tray.
 
 ```bash
 agentmux agents set-default codex --model "6 luna" --effort medium
@@ -154,7 +154,7 @@ Writable workers that run in parallel are isolated in Git worktrees; the host re
 
 ## Windows tray
 
-`agentmux tray install` adds a right-click menu with status, warnings, remaining quota and registration per provider. It never dispatches work or approves anything. See [docs/operations.md](docs/operations.md#windows-tray).
+`agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and active sessions. Select an agent to register it or change its defaults. Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
 
 When a newer AgentMux is published, the menu shows **Update to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
 
@@ -162,7 +162,7 @@ When a newer AgentMux is published, the menu shows **Update to x.y.z**: after yo
 
 - **A host doesn't show the AgentMux tools.** Fully quit it (the process, not only the window) and reopen it, then run `agentmux status`: it lists what is installed and the hosts still to restart. `agentmux doctor` also checks the provider CLIs and broker state.
 - **An older broker is still running after an upgrade.** Run `agentmux setup` again: it stops an idle broker of an older AgentMux, never a busy one.
-- **Codex results don't arrive.** A Codex host receives results as a queued message, which needs the `codex queue` command. AgentMux was tested with codex-cli 0.155.
+- **Codex worker results.** Call `wait(job_ids)` with unfinished jobs. Answer questions returned in `messages`, then continue waiting. Worker replies stay out of the Codex input queue.
 - **A worker is stuck.** `agentmux cancel <id>` stops its current turn; the worker stays, so you can send it a follow-up.
 - **Setup says "login needed".** Setup still configures that provider, but its workers need you to sign in with the provider's own CLI.
 

@@ -33,12 +33,13 @@ const quiet = async (run: () => Promise<void>) => {
   try { await run(); } finally { process.stderr.write = stderr; }
 };
 
-test('a Codex host\'s dispatch stores the queue route and thread on the jobs; nothing is polled or queued from the MCP server', async () => {
+test('Codex dispatch waits even when an independent host can receive thread messages', async () => {
   const { calls, manager } = recorder();
   const env = { PATH: process.env.PATH, AGENTMUX_CODEX_PATH: process.execPath } as NodeJS.ProcessEnv;
   const push = new HostPush(fakeServer(), manager, env, TUI);
-  assert.equal(await push.dispatched(['j_1', 'j_2'], { threadId: THREAD }), 'queue');
-  assert.deepEqual(calls, [{ ids: ['j_1', 'j_2'], route: { route: 'queue', threadId: THREAD } }]);
+  assert.equal(await push.registrationThread({threadId: THREAD}), THREAD);
+  assert.equal(await push.dispatched(['j_1', 'j_2'], { threadId: THREAD }), 'wait');
+  assert.deepEqual(calls, [{ ids: ['j_1', 'j_2'], route: { route: 'wait' } }]);
   assert.equal(typeof (push as unknown as { poll?: unknown }).poll, 'undefined', 'the MCP server holds no delivery loop');
   assert.equal(typeof (push as unknown as { stop?: unknown }).stop, 'undefined');
 });
@@ -98,8 +99,8 @@ test('codex exec waits: a non-interactive run ends before a queued message could
   assert.equal(await new HostPush(fakeServer(), run.manager, env, exec).dispatched(['j_1'], { threadId: THREAD }), 'wait');
   assert.deepEqual(run.calls, [{ ids: ['j_1'], route: { route: 'wait' } }], 'nothing is queued to its thread');
   const unreadable = recorder();
-  assert.equal(await new HostPush(fakeServer(), unreadable.manager, env, async () => { throw new Error('denied'); }).dispatched(['j_1'], { threadId: THREAD }), 'queue', 'an unreadable parent keeps the queue');
-  assert.deepEqual(unreadable.calls, [{ ids: ['j_1'], route: { route: 'queue', threadId: THREAD } }]);
+  assert.equal(await new HostPush(fakeServer(), unreadable.manager, env, async () => { throw new Error('denied'); }).dispatched(['j_1'], { threadId: THREAD }), 'wait', 'process discovery cannot enable worker pushes');
+  assert.deepEqual(unreadable.calls, [{ ids: ['j_1'], route: { route: 'wait' } }]);
 });
 
 test('the ancestor lookup finds Windows PowerShell without PATH', { skip: process.platform !== 'win32' && 'Windows only' }, () => {

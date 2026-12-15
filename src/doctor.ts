@@ -144,9 +144,10 @@ export async function checkProvider(
   provider: ProviderName,
   command: string,
   details = false,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<ProviderHealth> {
   const checkedAt = new Date().toISOString();
-  const resolved = await discoverExecutable(provider);
+  const resolved = await discoverExecutable(provider, env);
   if (!resolved.executable) return {
     provider, command, available: false, installed: false,
     installation: resolved.invalidOverride ? 'broken' : 'missing',
@@ -165,7 +166,7 @@ export async function checkProvider(
     ? [redactDiagnostic(resolved.staleOverride.envVar + ' points to a missing file (' + resolved.staleOverride.path + '); using ' + executable + ' from PATH. Remove or update the variable.', 500)]
     : undefined;
   const version = await runCommand(executable, ['--version'], {
-    timeoutMs: VERSION_TIMEOUT_MS,
+    env, timeoutMs: VERSION_TIMEOUT_MS,
     maxOutput: 64 * 1024,
   });
 
@@ -210,8 +211,8 @@ export async function checkProvider(
 
   const versionText = firstLine(version.stdout || version.stderr);
   const [auth, capabilities] = await Promise.all([
-    checkAuth(provider, executable),
-    details ? advertisedCapabilities(provider, executable) : Promise.resolve(undefined),
+    checkAuth(provider, executable, env),
+    details ? advertisedCapabilities(provider, executable, env) : Promise.resolve(undefined),
   ]);
   const state: ProviderState =
     auth.state === 'ready'
@@ -244,6 +245,7 @@ export async function checkProvider(
 async function checkAuth(
   provider: ProviderName,
   command: string,
+  env: NodeJS.ProcessEnv,
 ): Promise<{ state: AuthState; error?: string; method?: ProviderHealth['authMethod'] }> {
   if (provider === 'antigravity') {
     // Antigravity has no documented zero-cost shell auth-status command.
@@ -258,7 +260,7 @@ async function checkAuth(
       : ['auth', 'status'];
 
   const result = await runCommand(command, args, {
-    timeoutMs: VERSION_TIMEOUT_MS,
+    env, timeoutMs: VERSION_TIMEOUT_MS,
     maxOutput: 64 * 1024,
   });
   const output = (result.stdout + '\n' + result.stderr).trim();
@@ -327,13 +329,14 @@ async function detectHostConfig(
   };
 }
 
-async function advertisedCapabilities(provider: ProviderName, executable: string): Promise<NonNullable<ProviderHealth['capabilities']>> {
+async function advertisedCapabilities(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<NonNullable<ProviderHealth['capabilities']>> {
   const args = provider === 'codex' ? ['exec','--help'] : ['--help'];
-  const result = await runCommand(executable, args, { timeoutMs: 4000, maxOutput: 64 * 1024 });
+  const result = await runCommand(executable, args, { env, timeoutMs: 4000, maxOutput: 64 * 1024 });
   const output = result.stdout + '\n' + result.stderr;
   const recognized = result.exitCode === 0 && !result.timedOut && /^[ \t]*(?:usage(?: of [^\r\n]+)?|options|flags):/im.test(output);
   const flags = provider === 'codex' ? { headless: '--json', stream_json: '--json', sandbox: '--sandbox', resume: 'resume' }
-    : provider === 'claude' ? { headless: '--print', stream_json: '--output-format', sandbox: '--permission-mode', resume: '--resume' }
+    : provider === 'claude' ? { headless: '--print', stream_json: '--output-format', sandbox: '--permission-mode', resume: '--resume',
+      ...(output.includes('--input-format') && output.includes('stream-json') ? { stream_input: '--input-format' } : {}) }
     : { headless: '--print', stdin_prompt: '--input-format', stream_json: '--output-format', sandbox: '--sandbox', resume: '--conversation' };
   return Object.fromEntries(Object.entries(flags).map(([name, token]) => [
     name, !recognized ? 'unknown' : output.includes(token) ? 'advertised' : 'not_advertised',

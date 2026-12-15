@@ -22,7 +22,7 @@ async function waitForJob(
   throw new Error('Timed out waiting for job ' + jobId);
 }
 
-test('manager runs spawn and resume through a provider CLI process', async () => {
+test('manager runs spawn and resume over the Codex App Server protocol', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agentmux-test-'));
   const bin = join(root, 'bin');
   const cwd = join(root, 'repo');
@@ -51,8 +51,8 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + (previousPath ?? '');
 
+  const manager = await AgentManager.create(new StateStore(join(root, 'state.json')));
   try {
-    const manager = await AgentManager.create(new StateStore(join(root, 'state.json')));
     const { agent, job } = await manager.spawn({
       provider: 'codex',
       prompt: 'first prompt',
@@ -72,7 +72,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
       progress.map((event) => event.type),
       ['provider.tool_started', 'provider.tool_completed'],
     );
-    assert.equal(progress[0]?.detail?.label, 'command_execution');
+    assert.equal(progress[0]?.detail?.label, 'execute');
 
     const followUp = await manager.send(agent.id, 'second prompt');
     const second = await waitForJob(manager, followUp.id);
@@ -128,6 +128,7 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: {} }));
     assert.equal(partial[1]?.ok, false);
     if (partial[0]?.ok) await waitForJob(manager, partial[0].job.id);
   } finally {
+    await manager.shutdown();
     process.env.PATH = previousPath;
   }
 });

@@ -1,3 +1,6 @@
+import { nativeDefaultUsageScope, selectAccount } from '../accounts.js';
+import { discoverExecutable } from '../discovery.js';
+import { claudeObservationScope } from './accounts.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existingBroker, stopBroker } from '../broker-client.js';
@@ -350,7 +353,19 @@ export async function runUsageCaptureClaudeHandler(args: { quiet: boolean }, io:
   }
   const parsed = JSON.parse(input);
   const snapshot = parseClaudeStatusline(parsed);
-  if (snapshot) await new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage((u) => rememberUsage(u, snapshot));
+  if (snapshot) {
+    const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
+    const scope = await claudeObservationScope(store);
+    if (scope !== null) {
+      const executable = scope === undefined ? (await discoverExecutable('claude')).executable : undefined;
+      const scoped = executable ? await nativeDefaultUsageScope(store,
+        selectAccount(await store.load(),'claude','default'),executable,process.env).catch(() => undefined) : undefined;
+      await store.updateUsage(u => {
+        rememberUsage(u,snapshot,scope);
+        if (scoped?.scope) rememberUsage(u,snapshot,scoped.scope);
+      });
+    }
+  }
   // As a statusline command it must print the line Claude Code shows; --quiet when piped from another script.
   if (!args.quiet) io.stdout(statuslineText(parsed) + '\n');
   return EXIT_OK;

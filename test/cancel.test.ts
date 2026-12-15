@@ -17,7 +17,7 @@ import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
 import { ToolError, type ToolErrorCode } from '../src/tool-error.js';
 import { isPendingJob } from '../src/types.js';
-import { writeFakeCommand } from './helpers.js';
+import { writeFakeCommand, writeProtocolCommand } from './helpers.js';
 
 const ACP_AGENT = fileURLToPath(new URL('./fixtures/acp-runtime-agent.mjs', import.meta.url));
 const APP_SERVER = fileURLToPath(new URL('./fixtures/fake-codex-app-server.cjs', import.meta.url));
@@ -63,7 +63,7 @@ async function fixture(run: (x: Fixture) => Promise<void>, agents: Partial<Recor
     await updateRegistry(registryPath(statePath), (registry) => {
       const now = new Date().toISOString();
       for (const [kind, entry] of Object.entries(agents)) {
-        registry.agents[kind as 'codex'] = { id: kind, kind, enabled: true, transport: 'acp', defaults: {}, catalogVersion: CATALOG_VERSION,
+        registry.agents[kind as 'codex'] = { id: kind, kind, enabled: true, defaults: {}, catalogVersion: CATALOG_VERSION,
           registeredAt: now, updatedAt: now, ...entry } as RegisteredAgent;
       }
       registry.roleDefaults = { reviewer: { thoughtLevel: 'high' } };
@@ -300,7 +300,7 @@ test('ACP: cancel sends session/cancel and the next send continues the same sess
     { id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }] },
   ] });
   await fixture(async (x) => {
-    await writeFakeCommand(x.bin, 'agy', '#!/usr/bin/env node\n// conversation_id\nprocess.exit(0);\n');
+    await writeProtocolCommand(x.bin, 'agy', ACP_AGENT);
     x.manager.attachMcp();
     // An explicit effort beats the role's default (high); a handoff must keep it, and the role.
     const { agent, job } = await x.manager.spawn({ provider: 'antigravity', prompt: 'SLOW', cwd: x.cwd, access: 'read-only', role: 'reviewer', effort: 'low' });
@@ -335,7 +335,7 @@ test('ACP: cancel sends session/cancel and the next send continues the same sess
     const after = await terminal(x, (await x.manager.send(agent.id, 'after handoff')).id);
     assert.equal(after.nativeSessionId, handed.job.nativeSessionId);
     assert.match(after.response ?? '', /^echo m-alpha\/low\/default\/turn2\/pid\d+: after handoff$/);
-  }, { antigravity: { transport: 'acp', command: process.execPath, args: [ACP_AGENT], defaults: { model: 'm-alpha' }, catalog } });
+  }, { antigravity: { defaults: { model: 'm-alpha' }, catalog } });
 });
 
 test('Codex app-server: cancel interrupts the turn and the next send continues the same thread', async () => {
@@ -343,10 +343,7 @@ test('Codex app-server: cancel interrupts the turn and the next send continues t
     { id: 'model', category: 'model', type: 'select', currentValue: 'gpt-a', options: [{ value: 'gpt-a', name: 'GPT-A' }] },
   ] });
   await fixture(async (x) => {
-    await writeFakeCommand(x.bin, 'codex', CODEX_PROBES);
-    await updateRegistry(registryPath(x.store.path), (registry) => {
-      registry.agents.codex!.args = [APP_SERVER, join(x.root, 'app-server.jsonl')];
-    });
+    await writeProtocolCommand(x.bin, 'codex', APP_SERVER, [join(x.root, 'app-server.jsonl')]);
     const { agent, job } = await x.manager.spawn({ provider: 'codex', prompt: 'hang', cwd: x.cwd, access: 'read-only' });
     assert.equal(agent.transport, 'app-server');
     await until(async () => (await x.manager.result(job.id)).checkpoint?.partialResponse === 'working');
@@ -363,8 +360,11 @@ test('Codex app-server: cancel interrupts the turn and the next send continues t
     assert.equal(done.response, 'echo:after');
     assert.equal(done.nativeSessionId, canceled.job.nativeSessionId);
     const log = (await readFile(join(x.root, 'app-server.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
-    assert.equal(new Set(log.map((m) => m.pid)).size, 1, 'the same app-server process serves the next turn');
-  }, { codex: { transport: 'app-server', command: process.execPath, defaults: { model: 'gpt-a' }, catalog } });
+    assert.equal(log.filter((m) => m.method === 'thread/start').length, 1);
+    assert.deepEqual(log.filter((m) => m.method === 'turn/start').map((m) => m.params.threadId),
+      [canceled.job.nativeSessionId, canceled.job.nativeSessionId]);
+    assert.equal(new Set(log.filter((m) => m.method === 'turn/start' || m.method === 'turn/interrupt').map((m) => m.pid)).size, 1, 'catalog probing is separate; both turns and the cancel use the same worker process');
+  }, { codex: { defaults: { model: 'gpt-a' }, catalog } });
 });
 
 /** A broker that answers waiting requests late, as one does while a process takes its time to end. */

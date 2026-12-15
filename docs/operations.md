@@ -96,7 +96,9 @@ Optional Claude statusline integration: `agentmux usage claude-statusline instal
 agentmux tray install            # add --autostart to start with Windows
 ```
 
-The tray is a right-click menu, with no separate window: status and running count, warnings (click one to copy it), remaining quota per provider ("Codex — 5h 72% left · 7d 90% left · resets 18:20"), running sessions, an Agents submenu to register, enable or disable agents and change their defaults, Refresh quota, Start with Windows and Quit. Quota is checked at start, every 5 minutes and when the menu opens (at most every 2 minutes). Claude Code quota appears after a Claude worker has run, because Claude reports it only during a turn.
+Left-click for alerts, quota remaining by period, and up to five active sessions. Press Esc or click outside to close. A blue dot means work is running, orange indicates an action, and red indicates an error. Open failure details to acknowledge that failure group. Quota is checked at startup, every five minutes and when opening the dashboard if the last check was at least two minutes ago.
+
+Select a card to open Agents. Enable or disable an agent immediately, or choose a model and effort and click Save for future sessions. For a new agent, choose Load models and then Register. Re-check models requests a fresh catalog. Right-click the tray icon for Refresh, updates, Start with Windows and Quit.
 
 It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through `agentmux agents ... --json` and `agentmux tray-snapshot --json`. It never dispatches work or approves permissions.
 

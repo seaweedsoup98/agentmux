@@ -78,7 +78,7 @@ test('AGY quota probe does not invoke print when slash command handling is unver
     const result=await readAgyUsage(executable,3000,root);
     assert.equal(result.snapshot,undefined);
     assert.match(result.note??'',/skipped/);
-    assert.equal(await readFile(log,'utf8'),'["--help"]\n');
+    assert.equal(await readFile(log,'utf8'),'["usage","--json"]\n["--help"]\n');
   }finally{process.env.PATH=old;await rm(root,{recursive:true,force:true}).catch(()=>undefined);}
 });
 

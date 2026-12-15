@@ -31,7 +31,7 @@ export class NeedsInputError extends Error {
   }
 }
 
-export interface Selection { model: string; thoughtLevel?: string; transport: RegisteredAgent['transport'] }
+export interface Selection { model: string; thoughtLevel?: string }
 
 const show = (c: CatalogChoice) => ({ id: c.value, displayName: c.name });
 
@@ -135,7 +135,7 @@ export function resolveSelection(
     // A level from a role or a default is left to the model's own default.
     thought = undefined;
   }
-  return { model: model!, ...(thought ? { thoughtLevel: thought } : {}), transport: entry.transport };
+  return { model: model!, ...(thought ? { thoughtLevel: thought } : {}) };
 }
 
 function matchRole(registry: AgentRegistry, role: string): string | undefined {

@@ -21,11 +21,11 @@ const INSTRUCTIONS =
   'Do not use AgentMux just because parallel work might help. ' +
   'spawn, spawn_many and send return at once with job ids; the result comes to you, so do not poll. The reply\'s continuation says how: ' +
   '"background": run wait_command as a background shell command (Claude Code: Bash with run_in_background; AGY: run_command that goes async), then keep working or end your turn; you are woken with the results when it exits. ' +
-  '"queue": the result arrives as a new message in this conversation when the job ends; keep working or end your turn. ' +
-  '"wait": call wait with the job ids until they finish. ' +
+  '"wait": on Codex use only wait(job_ids) for worker questions and results. Pass unfinished job ids until all finish. ' +
   'Pass cwd, the absolute project folder. Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
   'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
-  'Report the worker\'s actual outcome, not only the job status. A reply, a wake or a wait may carry a worker\'s own message (a question, a request): answer it with message_send to that worker. Workers message their parent with message_send to "parent".';
+  'Report the worker\'s actual outcome. Answer worker questions with message_send and wake=true. Workers report to "parent". ' +
+  'For independent hosts, follow the wait_command returned by session_register while collaborating. Check list.receiver for readiness. Never automatically resend unknown deliveries.';
 
 const WORKER_INSTRUCTIONS =
   'You are an AgentMux worker. Use message_send to "parent" to report back and inbox to read messages.';
@@ -56,7 +56,7 @@ export function brief(job: AgentJob, progress?: JobProgress) {
 }
 
 export function messageItem(m: AgentMessage) {
-  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt, read_at: m.readAt });
+  return clean({ id: m.id, from: m.fromAgentId, kind: m.kind, job: m.jobId, text: m.body, at: m.createdAt, read_at: m.readAt, delivery: m.delivery?.via });
 }
 
 /** What the host should do with a needs_input reply: worded for what the items hold, and the tray only where it exists. */
@@ -123,6 +123,7 @@ function listed<T extends z.ZodType>(schema: T, adjust?: (json: Record<string, a
 
 const spawnFields = {
   provider: providerInput,
+  account: z.string().max(32).optional(),
   prompt: z.string().min(1),
   access: z.enum(ACCESS_MODES).optional(),
   model: z.string().min(1).optional(),
@@ -137,6 +138,7 @@ const spawnFields = {
 };
 const spawnHelp: Record<keyof typeof spawnFields, string> = {
   provider: 'Agent kind.',
+  account: 'Account ID for a new worker. Default: configured profile for a host; inherit the parent account for the same provider.',
   prompt: 'The task.',
   access: 'Never above the parent\'s. Default: workspace-write; read-only under a read-only parent.',
   model: 'Default: the registered one.',
@@ -180,7 +182,8 @@ export function buildServer(manager: AgentManager): McpServer {
     const ids = jobs.map(j => j.id);
     const how: Continuation = await push.dispatched(ids, ctx.mcpReq._meta, ctx.mcpReq.envelope);
     const host = jobs.find(j => j.replyToId)?.replyToId;
-    return { continuation: how, ...(how === 'background' ? { wait_command: waitCommand(ids, process.env, { any: each && ids.length > 1, host }) } : {}) };
+    return { continuation: how,
+      ...(how === 'background' ? { wait_command: waitCommand(ids, process.env, { any: each && ids.length > 1, host }) } : {}) };
   }
   /** Wait for jobs and return them briefly; progress notifications go to hosts that asked for them. */
   async function settle(jobIds: string[], timeoutMs: number, ctx: Ctx) {
@@ -217,7 +220,7 @@ export function buildServer(manager: AgentManager): McpServer {
     });
   };
   // The model and thought level the worker was started with (registry defaults apply when none was named).
-  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, cwd: agent.cwd, worktree: agent.worktreePath });
+  const describeAgent = (agent: AgentSession) => clean({ provider: agent.provider, account: agent.accountId, name: agent.name, model: agent.model, effort: agent.effort, team: agent.teamId, cwd: agent.cwd, worktree: agent.worktreePath });
 
   server.registerTool('message_send', {
     // On a worker the server itself keeps the worker inside its access ceiling.
@@ -226,21 +229,25 @@ export function buildServer(manager: AgentManager): McpServer {
     inputSchema: listed(z.object({
       to_agent_id: z.string().min(1).describe('Worker or host session id or name, or "parent".'),
       message: z.string().min(1).max(65_536).describe('The text.'),
-      wake: z.boolean().default(false).describe('Also start a turn of an idle worker. Default: false.'),
+      wake: z.boolean().optional().describe('Wake an idle worker or use a queued fallback. Default: on between hosts. A supervisor and its busy worker try live delivery. Worker reports to hosts follow the job route.'),
+      immediate: z.boolean().optional().describe('With wake, steer a busy worker if supported. Default: true. Set false to queue a follow-up.'),
     })),
-  }, async ({ to_agent_id, message: body, wake }, ctx) => {
+  }, async ({ to_agent_id, message: body, wake, immediate }, ctx) => {
     try {
-      const sent = await manager.messageSend(to_agent_id, body, wake);
+      const sent = await manager.messageSend(to_agent_id, body, wake, immediate);
       // The wake job is dispatched like any other: the reply says how its result reaches this host.
       // A worker has no wait tool unless worker spawning is on, so it gets no continuation.
       const next = sent.wakeJob && !sent.wakeError && fullTools ? await dispatched([sent.wakeJob], ctx as never) : undefined;
-      return text(clean({ id: sent.message.id, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError, ...next }));
+      const delivery = sent.message.delivery?.via ?? (sent.wakeJob && !sent.wakeError ? 'queued' :
+        sent.message.destination?.route === 'background' ? 'listening' :
+        sent.message.destination?.route === 'queue' || sent.message.delivery?.claimedBy ? 'pending' : 'inbox');
+      return text(clean({ id: sent.message.id, delivery, wake_job: sent.wakeJob?.id, wake_error: sent.wakeError, ...next }));
     } catch (error) { return failure(error); }
   });
 
   server.registerTool('inbox', {
     ...readOnly,
-    description: 'Read your unread messages (marked read).',
+    description: 'Read unread mailbox messages and mark them read. Use wait for delegated work on Codex.',
     inputSchema: listed(z.object({
       wait_ms: z.number().int().min(0).max(60_000).default(0).describe('Long-poll up to this. Default: 0.'),
       include_read: z.boolean().default(false).describe('Also show read ones (newest 50). Default: false.'),
@@ -308,7 +315,7 @@ export function buildServer(manager: AgentManager): McpServer {
 
   server.registerTool('wait', {
     ...readOnly,
-    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). Only for continuation "wait" or an overdue result. Marks the results it returns as read. Also returns early with messages workers sent you (messages; answer with message_send).',
+    description: 'Block until the jobs end or timeout_ms passes (jobs keep running). On Codex this is the single receive path for delegated work. Marks the results it returns as read. Also returns early with messages workers sent you (messages; answer with message_send).',
     inputSchema: listed(z.object({
       job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
       timeout_ms: z.number().int().min(0).max(60_000).optional().describe('0 reads their state now. Default: 45000.'),
@@ -319,7 +326,7 @@ export function buildServer(manager: AgentManager): McpServer {
 
   server.registerTool('list', {
     ...readOnly,
-    description: 'List your workers and named host sessions (alive: host still connected).',
+    description: 'List your workers and named host sessions. Check receiver for delivery readiness and alive for process presence.',
     inputSchema: listed(z.object({})),
   }, async () => {
     try {
@@ -329,7 +336,7 @@ export function buildServer(manager: AgentManager): McpServer {
       const progress = new Map<string, JobProgress>();
       if (running.length) for (const p of await manager.jobProgress(running).catch(() => [] as JobProgress[])) progress.set(p.jobId, p);
       return text(sessions.map(s => {
-        if (s.kind === 'external') return clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent });
+        if (s.kind === 'external') return clean({ id: s.id, name: s.name, provider: s.provider, kind: 'host', alive: s.processPresent, receiver: s.receiver });
         const p = s.status === 'running' && s.latestJobId ? progress.get(s.latestJobId) : undefined;
         return clean({ id: s.id, name: s.name, provider: s.provider, model: s.model, status: s.status, job: s.latestJobId, parent: s.parentAgentId, team: s.teamId, cwd: s.worktreeCleanedAt ? s.baseCwd ?? s.cwd : s.cwd, worktree: s.worktreeCleanedAt ? undefined : s.worktreePath,
           progress: p ? progressLine(p) : undefined, elapsed_s: p ? Math.round(p.elapsedMs / 1000) : undefined });
@@ -384,8 +391,15 @@ export function buildServer(manager: AgentManager): McpServer {
         provider: providerInput.describe('This host\'s agent kind.'),
         session_id: z.string().min(1).optional().describe('Exited session to reattach. Default: the one with this name.'),
       })),
-    }, async ({ name, provider, session_id }) => {
-      try { const host = await manager.registerSession({ name, provider, sessionId: session_id }); return text({ id: host.id, name: host.name }); }
+    }, async ({ name, provider, session_id }, ctx) => {
+      try {
+        const threadId = provider === 'codex' ? await push.registrationThread({ threadId: ctx.mcpReq._meta?.threadId }) : undefined;
+        const host = await manager.registerSession({ name, provider, sessionId: session_id, threadId });
+        const background = provider === 'claude' || provider === 'antigravity';
+        return text({ id: host.id, name: host.name, receive: background && host.receiver !== 'listening' ? 'background' : host.receiver,
+          ...(background && host.receiver !== 'listening' ? { wait_command: waitCommand(['inbox'], process.env, { host: host.id }),
+            instruction: 'Start wait_command once in the background now (Claude Bash run_in_background, AGY async). It returns incoming messages. Restart it after each notification while collaboration is active.' } : {}) });
+      }
       catch (error) { return failure(error); }
     });
   }

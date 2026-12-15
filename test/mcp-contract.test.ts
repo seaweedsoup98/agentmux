@@ -245,13 +245,13 @@ test('3 & 6. tool errors use { error, code, next }, unregistered agents return n
   const now = new Date().toISOString();
   await updateRegistry(registryPath(statePath), (reg) => {
     reg.agents.codex = {
-      id: 'codex', kind: 'codex', enabled: true, transport: 'cli',
+      id: 'codex', kind: 'codex', enabled: true,
       defaults: { model: 'gpt-big' },
       catalog: { models: [{ value: 'gpt-big', name: 'GPT Big' }], thoughtLevels: [], modes: [], current: {}, configIds: {}, observedAt: now },
       catalogVersion: CATALOG_VERSION, registeredAt: now, updatedAt: now,
     };
     reg.agents.claude = {
-      id: 'claude', kind: 'claude', enabled: false, transport: 'cli',
+      id: 'claude', kind: 'claude', enabled: false,
       defaults: { model: 'claude-sonnet-4-5' },
       catalog: { models: [{ value: 'claude-sonnet-4-5', name: 'Sonnet' }], thoughtLevels: [], modes: [], current: {}, configIds: {}, observedAt: now },
       catalogVersion: CATALOG_VERSION, registeredAt: now, updatedAt: now,
@@ -376,7 +376,7 @@ test('4. providers tool reflects agent registry defaults, models, effort levels 
   const now = new Date().toISOString();
   await updateRegistry(registryPath(statePath), (reg) => {
     reg.agents.codex = {
-      id: 'codex', kind: 'codex', enabled: true, transport: 'cli',
+      id: 'codex', kind: 'codex', enabled: true,
       defaults: { model: 'gpt-big', thoughtLevel: 'high' },
       catalog: {
         models: [{ value: 'gpt-big', name: 'GPT Big' }, { value: 'gpt-mini', name: 'GPT Mini' }],
@@ -384,10 +384,10 @@ test('4. providers tool reflects agent registry defaults, models, effort levels 
         modelThoughtLevels: { 'gpt-big': ['low', 'high'], 'gpt-mini': ['low'] },
         modes: [], current: {}, configIds: {}, observedAt: now,
       },
-      catalogVersion: CATALOG_VERSION, registeredAt: now, updatedAt: now,
+      catalogVersion: CATALOG_VERSION, nativeVersion: '1.0.0', registeredAt: now, updatedAt: now,
     };
     reg.agents.claude = {
-      id: 'claude', kind: 'claude', enabled: false, transport: 'cli',
+      id: 'claude', kind: 'claude', enabled: false,
       defaults: { model: 'claude-sonnet-4-5' },
       catalog: {
         models: [{ value: 'claude-sonnet-4-5', name: 'Sonnet 4.5' }],
@@ -412,7 +412,7 @@ test('4. providers tool reflects agent registry defaults, models, effort levels 
     assert.equal(codex.registered, true);
     assert.equal(codex.enabled, true);
     assert.equal(codex.available, true);
-    assert.equal(codex.transport, 'cli');
+    assert.equal(codex.transport, 'app-server');
     assert.equal(codex.default_model, 'gpt-big');
     assert.equal(codex.default_effort, 'high');
     assert.deepEqual(codex.models, ['gpt-big', 'gpt-mini']);
@@ -449,7 +449,7 @@ test('5 & 7. exact role defaults, unique live worker names with suggestions, nam
   const now = new Date().toISOString();
   await updateRegistry(registryPath(statePath), (reg) => {
     reg.agents.codex = {
-      id: 'codex', kind: 'codex', enabled: true, transport: 'cli',
+      id: 'codex', kind: 'codex', enabled: true,
       defaults: { model: 'gpt-big', thoughtLevel: 'high' },
       catalog: {
         models: [{ value: 'gpt-big', name: 'GPT Big' }],

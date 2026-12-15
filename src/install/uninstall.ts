@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, parse, relative, resolve } from 'node:path';
+import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { BrokerBusyError, pendingWork, stopBroker } from '../broker-client.js';
 import { formatCommand } from '../cli/shell-quote.js';
 import { appendEvent } from '../events.js';
@@ -278,6 +278,9 @@ function purgeRefusal(home: string, homeDir: string, brokerBusy: boolean, kept: 
     return { refused: 'AGENTMUX_HOME is ' + target + ', which holds your home folder; delete what you want there yourself' };
   }
   if (brokerBusy) return { refused: 'the broker is running jobs' };
+  if (existsSync(join(target, 'accounts'))) {
+    return { refused: 'isolated native accounts may contain login state and transcripts. Keep or back up the accounts directory before purging; normal uninstall leaves it alone' };
+  }
   if (kept && !force) return { refused: kept + ' worktree' + (kept === 1 ? '' : 's') + ' with work left would go with it; apply or discard ' + (kept === 1 ? 'it' : 'them') + ', or add --force' };
   return {};
 }

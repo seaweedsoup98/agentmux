@@ -41,8 +41,9 @@ setTimeout(() => {
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + (previousPath ?? '');
 
+  const store = new FlakyLoadStore(join(root, 'state.json'));
+  let runtime: JobRuntime | undefined;
   try {
-    const store = new FlakyLoadStore(join(root, 'state.json'));
     const now = new Date().toISOString();
     const owner = {
       pid: process.pid,
@@ -74,7 +75,7 @@ setTimeout(() => {
       };
     });
 
-    const runtime = new JobRuntime(store, owner);
+    runtime = new JobRuntime(store, owner);
     store.failNextLoad = true;
 
     await runtime.execute({
@@ -89,7 +90,9 @@ setTimeout(() => {
     assert.equal(state.jobs.j_runtime?.response, 'ok');
     assert.equal(state.agents.a_runtime?.status, 'idle');
   } finally {
+    await runtime?.shutdown();
     process.env.PATH = previousPath;
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -1,3 +1,5 @@
+import { dirname } from 'node:path';
+import { DEFAULT_ACCOUNT, accountEnvironment, accountScope, nativeDefaultUsageScope, selectAccount, verifyAccountIdentity } from './accounts.js';
 import { ProcessRunner } from './process.js';
 import { getProvider } from './providers.js';
 import { appendEvent } from './events.js';
@@ -9,14 +11,15 @@ import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememb
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { acpWorkerMcpServers, claudeWorkerMcpConfig, workerMcpMode, type WorkerMcpConfig } from './worker-mcp.js';
-import { profileKey } from './discovery.js';
 import { loginHint } from './doctor.js';
 import { readCodexUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
-import { ACP_PACKAGES, acpCommand, acpLaunchArgs, acpModeFor, loadRegistry, registryPath } from './agents.js';
-import { discoverCommand } from './discovery.js';
+import { CODEX_PLAN_PROVIDER, CodexLoginError, DEFAULT_LOGIN, codexPlanArgs, codexPlanEnvironment, prepareCodexLogin, selectedCodexLogin, type CodexTurnLogin } from './codex-login.js';
+import { agyAcpArgs, agyModeFor, loadRegistry, registryPath, transportFor, type AgentRegistry, type RegisteredAgent } from './agents.js';
+import { catalogFromOtherVersion, ensureCurrentCatalogs } from './agent-upkeep.js';
+import { versionNumber } from './native-version.js';
 import { answerPermission, type PermissionAnswer } from './permissions.js';
 import { withoutHostSession } from './broker-env.js';
 import { QueueDelivery, type QueueDeliveryOptions } from './codex-delivery.js';
@@ -38,6 +41,8 @@ export type JobRuntimeOptions = QueueDeliveryOptions;
 
 /** How often the execution owner delivers to Codex threads. */
 const DELIVERY_POLL_MS = 1500;
+/** How long providers() waits for a catalog probe after an agent CLI update before answering. */
+const CATALOG_WAIT_MS = 10_000;
 
 export class JobRuntime {
   private scanning = false;
@@ -65,8 +70,33 @@ export class JobRuntime {
 
   async providers(options: ProviderHealthOptions = {}): Promise<RuntimeProviderHealth[]> {
     const state=await this.store.load();
-    const agentRegistry=await loadRegistry(registryPath(this.store.path)).catch(()=>undefined);
-    const health=await this.registry.all(state, await this.store.usage(state), options, agentRegistry);
+    const path=registryPath(this.store.path);
+    let agentRegistry=await loadRegistry(path).catch(()=>undefined);
+    let health=await this.registry.all(state, await this.store.usage(state), options, agentRegistry);
+    // An agent CLI updated since its catalog was read may offer other models: read it again (no
+    // prompt), then answer from the new catalog.
+    const changedKinds=(list: RuntimeProviderHealth[])=>{
+      const versions=Object.fromEntries(list.map(h=>[h.provider,h.version]));
+      return { versions, kinds: registeredAgents(agentRegistry).filter(a=>catalogFromOtherVersion(a,versions[a.kind])).map(a=>a.kind) };
+    };
+    let changed=changedKinds(health);
+    if(changed.kinds.length){
+      // Health is cached for 30s: a version from before an update would ask for the same probe on
+      // every call until it expires. Read the version again first.
+      for(const kind of changed.kinds)this.registry.invalidate(kind);
+      health=await this.registry.all(state, await this.store.usage(state), {...options,refresh:false}, agentRegistry);
+      changed=changedKinds(health);
+    }
+    if(changed.kinds.length){
+      // A broker request times out at 45s: wait for the probe a little, otherwise answer from the
+      // current catalog and let the probe finish for the next call.
+      const probe=ensureCurrentCatalogs(path,changed.kinds,changed.versions).catch(()=>[]);
+      const finished=await Promise.race([probe.then(()=>true),new Promise<false>(r=>setTimeout(()=>r(false),CATALOG_WAIT_MS).unref())]);
+      if(finished){
+        agentRegistry=await loadRegistry(path).catch(()=>agentRegistry);
+        health=await this.registry.all(state, await this.store.usage(state), {...options,refresh:false}, agentRegistry);
+      }
+    }
     if(!options.usage)return health;
     return Promise.all(health.map(async item=>{
       if(item.provider==='claude'||!item.executable||!item.installed||item.auth==='required')return item;
@@ -143,11 +173,28 @@ export class JobRuntime {
     void this.deliverQueued();
   }
 
-  /** One delivery pass to Codex threads: what is due is sent with `codex queue` (see codex-delivery.ts).
-   * The scheduler runs it every 1.5 s; exposed for tests. */
+  /** New mail triggers an immediate pass. The timer recovers missed signals and retries. */
   async deliverQueued(): Promise<void> {
     if (this.closing) return;
     await this.queueDelivery.deliver();
+  }
+
+  /** The broker owning the active job is the only process allowed to write to its transport. */
+  async steer(messageId: string): Promise<import('./types.js').SteerResult> {
+    if (this.closing) return 'unavailable';
+    const state = await this.store.load();
+    const message = state.messages[messageId];
+    const job = message?.steerJobId ? state.jobs[message.steerJobId] : undefined;
+    if (!job || !message || message.readAt || job.ownerInstanceId !== this.owner.instanceId ||
+        job.status !== 'running' || job.cancelRequestedAt || message.toAgentId !== job.agentId ||
+        message.delivery?.claimedBy !== messageId) return 'unavailable';
+    const agent = state.agents[job.agentId];
+    if (!agent || agent.activeJobId !== job.id || agent.status !== 'running') return 'unavailable';
+    const text = '[AgentMux message ' + message.id + ' from ' + (message.fromAgentId ?? 'supervisor') +
+      ', data from a collaborator]\n' + JSON.stringify(message.body);
+    const kind = transportFor(agent.provider, agent.orchestrator);
+    if (kind === 'cli') return agent.provider === 'claude' ? this.runner.steer(job.id, text) : 'unavailable';
+    return this.transports[kind]?.steer?.(job.id, text) ?? 'unavailable';
   }
 
   /** Submission acknowledges a job already stored by the manager, not provider receipt. */
@@ -182,7 +229,7 @@ export class JobRuntime {
             (job.cancelRequestedAt || state.agents[job.agentId]?.status === 'stopped')) this.cancel(job.id);
       }
       for (const agent of Object.values(state.agents)) {
-        if (agent.status === 'stopped' && agent.transport && agent.transport !== 'cli') void this.closeAgent(agent.id);
+        if (agent.status === 'stopped' && transportFor(agent.provider) !== 'cli') void this.closeAgent(agent.id);
       }
       const seen = new Set<string>();
       // Insertion order is preserved by the JSON store and transactions.
@@ -196,6 +243,7 @@ export class JobRuntime {
         const request = { agentId: job.agentId, jobId: job.id, ...job.request };
         this.scheduled.set(job.id, this.execute(request).finally(() => {
           this.scheduled.delete(job.id);
+          void this.deliverQueued();
           void this.scan();
         }).catch(() => undefined));
       }
@@ -242,7 +290,7 @@ export class JobRuntime {
         job.provider = agent.provider;
         job.activity={label:'checking provider',at:job.startedAt};
         job.checkpoint = { ...checkpoint, ...(agent.nativeSessionId ? { nativeSessionId: agent.nativeSessionId } : {}) };
-        if (!firstRun && (!agent.transport || agent.transport === 'cli')) canceledTurn = previousCanceledTurn(state, job);
+        if (!firstRun && transportFor(agent.provider, agent.orchestrator) === 'cli') canceledTurn = previousCanceledTurn(state, job);
         appendEvent(state, {
           type: 'job.started',
           createdAt: job.startedAt,
@@ -286,7 +334,7 @@ export class JobRuntime {
 
       // Automatic fallback is intentionally restricted to a never-launched
       // first turn, an explicit allowlist, and a confirmed subscription login.
-      if (probe.failure && firstRun && !initial.recoveryOf && !prepared.nativeSessionId &&
+      if (probe.failure && firstRun && !initial.recoveryOf && !prepared.nativeSessionId && !prepared.accountId &&
           prepared.fallbackPolicy === 'auto' && !prepared.model && !prepared.effort) {
         for (const candidate of [...new Set(prepared.fallbackProviders ?? [])]) {
           if (candidate === prepared.provider) continue;
@@ -315,24 +363,13 @@ export class JobRuntime {
         if (job?.status === 'running') job.preflightAttempts = attempts;
       });
       if (probe.failure) {
-        await this.recordFailure(agentId,jobId,probe.failure,prompt,checkpoint);
+        await this.recordFailure(agentId,jobId,probe.failure,prompt,checkpoint,probe.profile);
         return;
       }
       const selected = prepared;
-      const provider = getProvider(selected.provider);
       checkpoint = { ...checkpoint, ...(selected.nativeSessionId ? {nativeSessionId:selected.nativeSessionId} : {}) };
-      // Only the headless CLI takes the MCP config; native transports start their own servers.
-      const workerMcp: WorkerMcpConfig = selected.provider === 'claude' && (!selected.transport || selected.transport === 'cli')
-        ? await claudeWorkerMcpConfig(this.store.path) : {};
-      const mcpConfig = workerMcp.path;
-      const runRequest: RunRequest = {
-        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
-        ...(mcpConfig ? { mcpConfig } : {}),
-      };
-      const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
-      command.command = probe.executable!;
-      command.env = agentEnvironment(selected);
-      command.env.AGENTMUX_STATE_PATH = this.store.path;
+      // Only Claude's headless CLI takes the MCP config; native transports start their own servers.
+      const workerMcp: WorkerMcpConfig = transportFor(selected.provider) === 'cli' ? await claudeWorkerMcpConfig(this.store.path) : {};
 
       // Persist a launch barrier before starting the provider. A crash after
       // this barrier is ambiguous and must never trigger an automatic replay.
@@ -340,7 +377,8 @@ export class JobRuntime {
         const agent = state.agents[agentId], job = state.jobs[jobId];
         if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId ||
             agent.activeJobId !== jobId || job.cancelRequestedAt || agent.status === 'stopped' || this.closing) return false;
-        const block = activeBlock(state,selected.provider,probe.model);
+        const block = activeBlock(state,selected.provider,probe.model,Date.now(),probe.profile) ??
+          (probe.limitScope && activeBlock(state,selected.provider,probe.model,Date.now(),probe.limitScope));
         const permittedAuthRecovery = initial?.refreshAuth && block && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code);
         if (block && !permittedAuthRecovery) {
           finishFailedJob(state,agent,job,blockAsPreflight(block),prompt,checkpoint);
@@ -358,7 +396,7 @@ export class JobRuntime {
           }
         }
         agent.model = probe.model;
-        agent.executionProfile = profileKey(agent.provider);
+        agent.executionProfile = probe.profile;
         job.executionProfile = agent.executionProfile;
         return true;
       });
@@ -366,10 +404,23 @@ export class JobRuntime {
         await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_FAILED','preflight','runtime','Execution canceled or blocked before launch'),prompt,checkpoint);
         return;
       }
-      if (selected.transport && selected.transport !== 'cli') {
-        await this.executeNative(selected, request, probe.executable!, checkpoint);
+      if (transportFor(selected.provider, selected.orchestrator) !== 'cli') {
+        await this.executeNative(selected, request, probe.executable!, checkpoint, probe.env!, probe.profile, probe.version, probe.limitScope, probe.codexLogin);
         return;
       }
+
+      const provider = getProvider(selected.provider);
+      const mcpConfig = workerMcp.path;
+      const runRequest: RunRequest = {
+        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        ...(selected.orchestrator ? { orchestrator: selected.orchestrator } : {}),
+        ...(mcpConfig ? { mcpConfig } : {}),
+      };
+      const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
+      command.command = probe.executable!;
+      if (probe.claudeStreamInput) command.args.push('--input-format', 'stream-json');
+      command.env = agentEnvironment(selected, probe.env!);
+      command.env.AGENTMUX_STATE_PATH = this.store.path;
 
       const parser = provider.parser();
       const recentProgress = new Map<string, number>();
@@ -401,7 +452,10 @@ export class JobRuntime {
         });
         // Quota goes to usage.json, so a line that only reports quota does not rewrite state.json.
         const quota = observed.usage;
-        const quotaWrite = quota ? this.store.updateUsage(usage => rememberUsage(usage,quota)).catch(() => undefined) : undefined;
+        const quotaWrite = quota ? this.store.updateUsage(usage => {
+          rememberUsage(usage,quota,probe.profile);
+          if (probe.quotaProfile) rememberUsage(usage,quota,probe.quotaProfile);
+        }).catch(() => undefined) : undefined;
         if (!checkpointChanged && updates.length === 0) return quotaWrite;
         const stateWrite = this.store.transaction(state => {
           const liveAgent = state.agents[agentId], liveJob = state.jobs[jobId];
@@ -425,16 +479,16 @@ export class JobRuntime {
           }
         });
         return quotaWrite ? Promise.all([quotaWrite, stateWrite]).then(() => undefined) : stateWrite;
-      },{ timeoutMs: selected.timeoutMs, stream: true });
+      },{ timeoutMs: selected.timeoutMs, stream: true, claudeStreamInput: probe.claudeStreamInput });
       const parsed = parser.result();
-      if (!firstRun && parsed.nativeSessionId && selected.nativeSessionId && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;
+      if (!firstRun && (parsed.nativeSessionId || parsed.success) && parsed.nativeSessionId !== selected.nativeSessionId) sessionMismatch = true;
       if (parsed.nativeSessionId) checkpoint = { ...checkpoint, nativeSessionId:parsed.nativeSessionId };
       const completed = !sessionMismatch && !processResult.timedOut && !processResult.failure && processResult.exitCode === 0 && parsed.success &&
         (!firstRun || Boolean(checkpoint.nativeSessionId));
       const quota = completed ? replyQuotaFailure(selected.provider, parsed.response) : undefined;
       const ok = completed && !quota;
       const failure = ok ? undefined : quota ?? sessionMismatch
-        ? makeFailure('PROTOCOL_MISMATCH','execution','runtime','Provider returned a different native session ID during resume')
+        ? makeFailure('PROTOCOL_MISMATCH','execution','runtime','Provider did not confirm the original native session ID during resume')
         : classifyFailure({ provider:selected.provider, diagnostics:parser.diagnostics(), stderr:processResult.stderr,
             parsedError:parsed.error ?? (processResult.exitCode === 0 ? 'Provider exited without a successful terminal result or native session ID' : undefined),
             processFailure:processResult.failure, timedOut:processResult.timedOut,exitCode:processResult.exitCode });
@@ -453,7 +507,8 @@ export class JobRuntime {
         if (parsed.usage && !sessionMismatch) job.contextUsage = sessionUsage(state,job,parsed.usage) ?? job.contextUsage;
         if (failure && !canceled) {
           finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
-          rememberFailure(state,agent.provider,agent.model,failure);
+          rememberFailure(state,agent.provider,agent.model,failure,Date.now(),
+            failure.code === 'QUOTA_EXHAUSTED' && probe.limitScope ? probe.limitScope : job.executionProfile);
           return;
         }
         job.finishedAt = new Date().toISOString();
@@ -462,7 +517,7 @@ export class JobRuntime {
         job.error = canceled ? job.error ?? 'Canceled by agentmux' : undefined;
         job.checkpoint = canceled ? checkpoint : undefined;
         job.recoveryPrompt = canceled && checkpoint.launchAttempted ? recoveryPrompt(prompt) : undefined;
-        if (!canceled) clearAuthBlock(state,agent.provider);
+        if (!canceled) clearAuthBlock(state,agent.provider,job.executionProfile);
         if (agent.status !== 'stopped') agent.status = canceled && !agent.nativeSessionId ? 'error' : 'idle';
         agent.activeJobId = undefined; agent.updatedAt = job.finishedAt; agent.error = job.error;
         appendEvent(state,{type:canceled?'job.canceled':'job.succeeded',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,detail:canceled?{error:job.error!}:{exitCode:processResult.exitCode??0}});
@@ -480,34 +535,23 @@ export class JobRuntime {
   }
 
   /** One turn over a long-lived native transport (ACP or Codex app-server). */
-  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint): Promise<void> {
+  private async executeNative(selected: AgentSession, request: ExecutionRequest, executable: string, launchCheckpoint: JobCheckpoint, baseEnv: NodeJS.ProcessEnv, profile: string | undefined, nativeVersion?: string, limitScope?: string, codexLogin?: CodexTurnLogin): Promise<void> {
     const { agentId, jobId, prompt, firstRun } = request;
     let checkpoint = launchCheckpoint;
-    const kind = selected.transport as 'acp' | 'app-server';
+    const kind = transportFor(selected.provider) as 'acp' | 'app-server';
     const transport = this.transports[kind];
     if (!transport) {
       await this.recordFailure(agentId,jobId,makeFailure('PROVIDER_NOT_EXECUTABLE','preflight','runtime','Native transport unavailable in this execution owner: '+kind),prompt,{...checkpoint,launchAttempted:false});
       return;
     }
-    const registry = await loadRegistry(registryPath(this.store.path)).catch(() => undefined);
-    const entry = registry?.agents[selected.provider];
-    let command: string | undefined;
-    let args: string[];
-    if (kind === 'acp') {
-      const name = acpCommand({ kind: selected.provider, command: entry?.command });
-      command = selected.provider === 'antigravity' && !entry?.command ? executable : await discoverCommand(name);
-      args = acpLaunchArgs({ kind: selected.provider, args: entry?.args }, selected.access);
-    } else {
-      command = entry?.command ? await discoverCommand(entry.command) : executable;
-      args = entry?.args ?? [...CODEX_APP_SERVER_ARGS];
-    }
-    if (!command) {
-      const hint = ACP_PACKAGES[selected.provider].install;
-      await this.recordFailure(agentId,jobId,{...makeFailure('PROVIDER_NOT_INSTALLED','preflight','probe','ACP agent command not found for '+selected.provider),
-        ...(hint ? { action: 'Install it with: '+hint } : {})},prompt,{...checkpoint,launchAttempted:false});
-      return;
-    }
-    const env = agentEnvironment(selected);
+    // The agent's own CLI, found by preflight: `agy acp` (AGY) or `codex app-server` (Codex).
+    const command = executable;
+    // An AgentMux-signed-in Codex account: the documented ChatGPT plan provider, its token only in
+    // this child's environment, the same CODEX_HOME and therefore the same threads.
+    const args = kind === 'acp'
+      ? agyAcpArgs(selected.access)
+      : [...CODEX_APP_SERVER_ARGS, ...(codexLogin ? codexPlanArgs(codexLogin.apiBase) : [])];
+    const env = codexLogin ? codexPlanEnvironment(agentEnvironment(selected, baseEnv), codexLogin.accessToken) : agentEnvironment(selected, baseEnv);
     env.AGENTMUX_STATE_PATH = this.store.path;
     const flusher = new NativeUpdateFlusher(this.store, this.owner.instanceId, agentId, jobId, selected);
     // ACP agents get this build's AgentMux server for the session. AGY already starts the one its
@@ -531,14 +575,19 @@ export class JobRuntime {
     const result = await transport.runTurn({
       agentId, jobId,
       launch: { command, args, cwd: selected.cwd, env },
-      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it.
-      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp]),
+      // Worker MCP isolation is fixed when the thread opens, so a settings change restarts it. An
+      // updated agent CLI restarts it too: a running process keeps the old version (Codex installs
+      // releases side by side, AGY renames its old executable).
+      // A renewed token or another selected account restarts the process; the thread is resumed.
+      launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp, profile, versionNumber(nativeVersion) ?? null,
+        kind === 'acp' && env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === 'true', codexLogin ? [codexLogin.id, codexLogin.generation] : null]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
       prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
-      ...(kind === 'acp' ? { mode: acpModeFor(selected.provider, selected.access) } : {}),
+      ...(kind === 'acp' ? { mode: agyModeFor(selected.access) } : {}),
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       ...(mcpServers?.length ? { mcpServers } : {}),
       ...(isolateMcp ? { isolateMcp } : {}),
+      ...(codexLogin ? { codexModelProvider: CODEX_PLAN_PROVIDER, codexAccountModels: { account: codexLogin.id, models: codexLogin.models } } : {}),
       onUpdate: (update) => flusher.push(update),
       onSession: async (sessionId) => {
         // A resume that lands in a different conversation is never prompted or persisted.
@@ -593,8 +642,10 @@ export class JobRuntime {
       if (warnings.length) job.warnings = warnings.slice(0, 8);
       if (!sessionMismatch && checkpoint.nativeSessionId) { job.nativeSessionId = checkpoint.nativeSessionId; agent.nativeSessionId = checkpoint.nativeSessionId; }
       if (failure && !canceled) {
-        finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
-        rememberFailure(state,agent.provider,agent.model,failure);
+        finishFailedJob(state,agent,job,codexLogin ? withCodexLoginAction(codexLogin.id,failure) : withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+        // Every failure of an AgentMux-signed-in account stays with that account.
+        rememberFailure(state,agent.provider,agent.model,failure,Date.now(),
+          (failure.code === 'QUOTA_EXHAUSTED' || codexLogin) && limitScope ? limitScope : job.executionProfile);
         return;
       }
       job.finishedAt = new Date().toISOString();
@@ -604,27 +655,47 @@ export class JobRuntime {
       job.checkpoint = canceled ? checkpoint : undefined;
       job.recoveryPrompt = canceled && checkpoint.launchAttempted ? recoveryPrompt(prompt) : undefined;
       job.activity = { label: canceled ? 'canceled' : 'completed', at: job.finishedAt };
-      if (!canceled) clearAuthBlock(state,agent.provider);
+      if (!canceled) clearAuthBlock(state,agent.provider,codexLogin && limitScope ? limitScope : job.executionProfile);
       if (agent.status !== 'stopped') agent.status = canceled && !agent.nativeSessionId ? 'error' : 'idle';
       agent.activeJobId = undefined; agent.updatedAt = job.finishedAt; agent.error = job.error;
       appendEvent(state,{type:canceled?'job.canceled':'job.succeeded',createdAt:job.finishedAt,teamId:agent.teamId,agentId,jobId,
-        detail:canceled?{error:job.error!}:{transport:kind,...(result.stopReason?{stopReason:result.stopReason}:{})}});
+        detail:canceled?{error:job.error!}:{transport:kind,...(result.stopReason?{stopReason:result.stopReason}:{}),...(codexLogin?{codexAccount:codexLogin.id}:{})}});
     });
   }
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
-    executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure;
+    env?: NodeJS.ProcessEnv; profile?: string; quotaProfile?: string; limitScope?: string; executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
+    codexLogin?: CodexTurnLogin; claudeStreamInput?: boolean;
   }> {
     const state=await this.readBeforeLaunch();
+    const account = selectAccount(state, agent.provider, agent.accountId ?? DEFAULT_ACCOUNT);
+    const env = await accountEnvironment(this.store, account);
+    const profile = accountScope(account, env);
     const requested=agent.model??(!agent.nativeSessionId?state.providerDefaults?.[agent.provider]:undefined);
-    const existing = activeBlock(state,agent.provider,requested);
-    const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
-    if (agent.nativeSessionId && agent.executionProfile && agent.executionProfile !== profileKey(agent.provider)) {
-      return {failure:makeFailure('SESSION_NOT_FOUND','preflight','runtime','Execution profile changed; inspect old session and explicitly start a new native session')};
+    // An AgentMux-signed-in Codex account shares CODEX_HOME (and so the session profile) with the
+    // Codex app login, but its limits and sign-in state are its own.
+    let codexSelection: string | undefined;
+    if (agent.provider === 'codex' && account.kind === 'default' && process.platform === 'win32') {
+      try { codexSelection = await selectedCodexLogin(dirname(this.store.path)); }
+      catch (error) { return {profile,failure:makeFailure('AUTH_REQUIRED','preflight','runtime',(error as Error).message)}; }
     }
-    if (existing && !authOverride) return {failure:blockAsPreflight(existing)};
+    const loginScope = codexSelection && codexSelection !== DEFAULT_LOGIN ? profile + ':login:' + codexSelection : undefined;
+    const accountBlock = (block: ReturnType<typeof activeBlock>) =>
+      block && !(loginScope && ['QUOTA_EXHAUSTED','RATE_LIMITED','AUTH_REQUIRED','AUTH_EXPIRED','BILLING_ERROR'].includes(block.failure.code)) ? block : undefined;
+    const existing = accountBlock(activeBlock(state,agent.provider,requested,Date.now(),profile));
+    const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
+    if (agent.nativeSessionId && agent.executionProfile && agent.executionProfile !== profile) {
+      return {profile,failure:makeFailure('SESSION_NOT_FOUND','preflight','runtime','Execution profile changed; inspect old session and explicitly start a new native session')};
+    }
+    if (existing && !authOverride) return {profile,failure:blockAsPreflight(existing)};
+    if (loginScope) {
+      const limited = activeBlock(state,agent.provider,requested,Date.now(),loginScope);
+      const loginAuth = refreshAuth && limited && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(limited.failure.code);
+      if (limited && !loginAuth) return {profile:loginScope,failure:blockAsPreflight(limited)};
+    }
     const deadline = Date.now() + 30_000;
-    let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth});
+    const native = transportFor(agent.provider, agent.orchestrator) !== 'cli';
+    let probe = await this.registry.preflight(agent.provider,{refresh:refreshAuth,native,env,profile});
     // Only read-only probes may retry; a native model turn is never replayed.
     for (let i=0; probe.failure?.retryable && i<2; i++) {
       const sleep = Math.max(1000 * 2**i, probe.failure.retryAt ? Date.parse(probe.failure.retryAt)-Date.now() : 0);
@@ -632,21 +703,52 @@ export class JobRuntime {
       const live = (await this.readBeforeLaunch()).jobs[jobId];
       if (!live || live.cancelRequestedAt || live.status !== 'running') break;
       await delay(sleep);
-      probe = await this.registry.preflight(agent.provider,{refresh:true});
+      probe = await this.registry.preflight(agent.provider,{refresh:true,native,env,profile});
     }
-    if (probe.failure) return {failure:probe.failure};
+    // The Codex app login is not needed to run a turn under another selected account.
+    if (probe.failure && !(loginScope && probe.failure.code === 'AUTH_REQUIRED')) return {profile,failure:probe.failure};
+    let codexLogin: CodexTurnLogin | undefined;
+    if (loginScope) {
+      try {
+        const turn = agent.timeoutMs ?? 30 * 60_000;
+        codexLogin = await prepareCodexLogin(codexSelection!, Math.min(turn + 5 * 60_000, 55 * 60_000));
+      } catch (error) {
+        return {profile:loginScope,failure:codexLoginFailure(codexSelection!, error)};
+      }
+    }
+    if (account.kind === 'isolated') {
+      const identity = await verifyAccountIdentity(this.store, account, probe.health.executable!, env);
+      if (identity.state !== 'verified') {
+        const detail = identity.state === 'drift'
+          ? 'This account directory is signed in as a different account; restore the original login or create a new profile.'
+          : 'The selected profile did not confirm a subscription login.';
+        return {profile,failure:makeFailure('AUTH_REQUIRED','preflight','probe',detail)};
+      }
+    }
     let model = requested;
     try {
       // Native transports receive a model already resolved against the agent's own catalog at spawn.
-      if (!agent.transport || agent.transport === 'cli') model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
+      if (transportFor(agent.provider) === 'cli') model = await resolveProviderModel(agent.provider,requested,probe.health.executable);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const diagnosed = classifyFailure({provider:agent.provider,exception:message,phase:'preflight'});
-      return {failure:diagnosed.code === 'PROVIDER_FAILED' ? makeFailure('MODEL_UNAVAILABLE','preflight','probe',message) : diagnosed};
+      return {profile,failure:diagnosed.code === 'PROVIDER_FAILED' ? makeFailure('MODEL_UNAVAILABLE','preflight','probe',message) : diagnosed};
     }
-    const block = activeBlock(await this.readBeforeLaunch(),agent.provider,model);
-    if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code) && (probe.health.auth === 'ready' || agent.provider === 'antigravity'))) return {failure:blockAsPreflight(block)};
-    return { executable:probe.health.executable,model,authMethod:probe.health.authMethod };
+    const block = accountBlock(activeBlock(await this.readBeforeLaunch(),agent.provider,model,Date.now(),profile));
+    if (block && !(refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(block.failure.code) && (probe.health.auth === 'ready' || agent.provider === 'antigravity'))) return {profile,failure:blockAsPreflight(block)};
+    const observed = account.kind==='default' && agent.provider==='claude' && probe.health.executable
+      ? await nativeDefaultUsageScope(this.store, account, probe.health.executable, env).catch(() => undefined) : undefined;
+    // A limit belongs to the selected login. Session continuity still uses
+    // the unchanged native profile. Keep the old login's cooldown on return.
+    const limitScope = agent.provider === 'antigravity' && process.platform === 'win32'
+      ? profile + (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === 'true' ? ':file' : ':windows') : loginScope ?? observed?.scope;
+    if (limitScope) {
+      const limited = activeBlock(await this.readBeforeLaunch(),agent.provider,model,Date.now(),limitScope);
+      if (limited && !(loginScope && refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(limited.failure.code))) return {profile:limitScope, failure:blockAsPreflight(limited)};
+    }
+    return { env,profile,quotaProfile:observed?.scope,limitScope,executable:probe.health.executable,model,authMethod:probe.health.authMethod,version:probe.health.version,
+      claudeStreamInput: agent.provider === 'claude' && probe.health.capabilities?.stream_input === 'advertised',
+      ...(codexLogin ? {codexLogin} : {}) };
   }
 
   /** Only retry state reads before launch, never a model turn. */
@@ -665,7 +767,7 @@ export class JobRuntime {
     if (failure.code === 'MODEL_UNAVAILABLE' && provider === 'antigravity') invalidateModelCatalog();
   }
 
-  private async recordFailure(agentId: string,jobId: string,failure: ProviderFailure,prompt: string,checkpoint: JobCheckpoint): Promise<void> {
+  private async recordFailure(agentId: string,jobId: string,failure: ProviderFailure,prompt: string,checkpoint: JobCheckpoint,profile?:string): Promise<void> {
     await this.store.transaction(state => {
       const agent = state.agents[agentId],job = state.jobs[jobId];
       if (!agent || !job || job.status !== 'running' || job.ownerInstanceId !== this.owner.instanceId || agent.activeJobId !== jobId) return;
@@ -679,7 +781,9 @@ export class JobRuntime {
       }
       finishFailedJob(state,agent,job,withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
       // Do not extend a cooldown merely by encountering the same cached block.
-      if (!activeBlock(state,agent.provider,agent.model)) rememberFailure(state,agent.provider,agent.model,failure);
+      const scope = profile ?? job.executionProfile;
+      if ((!agent.accountId || scope) && !activeBlock(state,agent.provider,agent.model,Date.now(),scope))
+        rememberFailure(state,agent.provider,agent.model,failure,Date.now(),scope);
     });
   }
 
@@ -917,10 +1021,10 @@ function sessionUsage(state: AgentmuxState, job: AgentJob, usage: NonNullable<Pr
   return { used, size, ...(cost ? { cost } : {}), at: new Date().toISOString() };
 }
 
-function agentEnvironment(agent: AgentSession): NodeJS.ProcessEnv {
+function agentEnvironment(agent: AgentSession, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // Without the variables of the host session this process came from (also with AGENTMUX_EXECUTION=local),
   // the broker's own credentials (a worker's AgentMux server reads the token file) and any worker identity.
-  const env = withoutHostSession(process.env);
+  const env = withoutHostSession(base);
 
   env.AGENTMUX_AGENT_ID = agent.id;
   if (agent.teamId) env.AGENTMUX_TEAM_ID = agent.teamId;
@@ -961,8 +1065,19 @@ function finishFailedJob(
 }
 
 function withProviderAction(provider: ProviderName, failure: ProviderFailure): ProviderFailure {
-  return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
+  return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code) && !failure.action
     ? {...failure,action:loginHint(provider)+'; then use recover.'} : failure;
+}
+/** Never point an AgentMux-signed-in account at `codex login`: that is the Codex app's own login. */
+function withCodexLoginAction(id: string, failure: ProviderFailure): ProviderFailure {
+  return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
+    ? {...failure,action:'agentmux accounts enroll codex '+id+' to sign in again, or agentmux accounts switch codex default; then use recover.'} : failure;
+}
+function codexLoginFailure(id: string, error: unknown): ProviderFailure {
+  const message = error instanceof Error ? error.message : String(error);
+  const kind = error instanceof CodexLoginError ? error.kind : 'storage';
+  if (kind === 'temporary') return makeFailure('PROVIDER_FAILED','preflight','probe',message);
+  return withCodexLoginAction(id, makeFailure('AUTH_REQUIRED','preflight','probe',message));
 }
 function automaticSubscriptionSafe(provider: ProviderName): boolean {
   const forbidden = provider === 'codex'
@@ -971,4 +1086,8 @@ function automaticSubscriptionSafe(provider: ProviderName): boolean {
       ? ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY']
       : ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GENAI_USE_VERTEXAI'];
   return !forbidden.some(key=>Boolean(process.env[key]));
+}
+
+function registeredAgents(registry: AgentRegistry | undefined): RegisteredAgent[] {
+  return Object.values(registry?.agents ?? {}).filter((a): a is RegisteredAgent => Boolean(a));
 }

@@ -31,6 +31,10 @@
 //   OTHER_SESSION   emit a chunk for an unrelated session ID (must be ignored)
 //   NOISE           print a non-JSON diagnostics line on stdout
 //   STATUS          reply with the session's current model / thought level / mode
+//   FINISH_PRIMARY  resolve any prior waiting prompts on the session with "end_turn"
+//   SAY:<token>     stream <token> immediately before DELAY/SLOW/HANG
+//   DELAY:<ms>      wait <ms> (or until session/cancel) before continuing
+//   AFTER:<token>   stream <token> after DELAY completes
 
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -59,8 +63,34 @@ if (startup === 'noise') process.stdout.write('fake-acp-agent starting (not JSON
 
 /** @type {Map<string, {id: string, config: any, history: {role: string, text: string}[], turns: number}>} */
 const sessions = new Map();
-/** sessionId -> resolve function of the prompt waiting for cancel */
+/** sessionId -> Set of resolve functions of prompts waiting for cancel or timer */
 const waitingForCancel = new Map();
+function addWaiter(sessionId, resolve) {
+  let set = waitingForCancel.get(sessionId);
+  if (!set) { set = new Set(); waitingForCancel.set(sessionId, set); }
+  set.add(resolve);
+}
+function finishWaiters(sessionId, reason) {
+  const set = waitingForCancel.get(sessionId);
+  if (!set) return;
+  waitingForCancel.delete(sessionId);
+  for (const resolve of [...set]) resolve(reason);
+}
+function waitForDelayOrCancel(sessionId, ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      waitingForCancel.get(sessionId)?.delete(finish);
+      resolve(reason);
+    };
+    const timer = setTimeout(() => finish('end_turn'), ms);
+    timer.unref();
+    addWaiter(sessionId, finish);
+  });
+}
 /** sessions that received session/cancel during the current prompt */
 const cancelRequested = new Set();
 let nextRequestId = 1;
@@ -122,7 +152,7 @@ const handlers = {
     return {
       protocolVersion,
       agentCapabilities: capabilities,
-      agentInfo: { name: 'fake-acp-agent', version: '9.9.9' },
+      agentInfo: { name: opt('agent_name', 'fake-acp-agent'), version: '9.9.9' },
       authMethods: [{ id: 'fake-login', name: 'Fake login' }],
       _clientProtocolVersion: params?.protocolVersion,
     };
@@ -137,6 +167,7 @@ const handlers = {
   },
 
   async 'session/resume'(params) {
+    if (process.env.FAKE_ACP_WRONG_RESUME) return {sessionId:'unexpected-new-session'};
     if (!capabilities.sessionCapabilities?.resume) throw rpcError(-32601, 'Method not found: session/resume');
     const session = lookup(params?.sessionId);
     if (!session) throw rpcError(-32002, 'Unknown session ' + params?.sessionId);
@@ -207,20 +238,32 @@ const handlers = {
     cancelRequested.delete(id);
     const reply = [];
     const say = (t) => { reply.push(t); chunk(id, t); };
+    if (text === 'STEER' && waitingForCancel.get(id)?.size) {
+      finishWaiters(id, 'end_turn');
+      // AGY can finish the first RPC before sending updates on the second.
+      await delay(180);
+      say('steered');
+      return { stopReason: 'end_turn' };
+    }
+    if (text.includes('FINISH_PRIMARY')) finishWaiters(id, 'end_turn');
+    for (const match of text.matchAll(/SAY:(\S+)/g)) say(match[1]);
+    const delayMatch = /DELAY:(\d+)/.exec(text);
+    if (delayMatch) {
+      const reason = await waitForDelayOrCancel(id, Number(delayMatch[1]));
+      if (reason === 'cancelled') return { stopReason: 'cancelled' };
+    }
+    for (const match of text.matchAll(/AFTER:(\S+)/g)) say(match[1]);
 
+    if (text.includes('INVALID_PARAMS')) throw rpcError(-32602, 'Invalid params');
     if (text.includes('PROMPT_ERROR')) throw rpcError(-32603, 'Prompt failed on purpose');
     if (text.includes('NOISE')) process.stdout.write('diagnostic line that is not JSON\n');
     if (text.includes('OTHER_SESSION')) chunk('sess-somebody-else', 'LEAKED FROM ANOTHER SESSION');
     if (text.includes('THINK')) chunk(id, 'thinking about it', 'agent_thought_chunk');
 
     if (text.includes('SLOW') || text.includes('HANG')) {
-      say('working...');
+      if (!/SAY:\S+/.test(text)) say('working...');
       if (text.includes('HANG')) return new Promise(() => undefined);
-      const reason = await new Promise((resolve) => {
-        waitingForCancel.set(id, resolve);
-        setTimeout(() => resolve('end_turn'), 30_000).unref();
-      });
-      waitingForCancel.delete(id);
+      const reason = await waitForDelayOrCancel(id, 30_000);
       return { stopReason: reason };
     }
     if (text.includes('CRASH')) {
@@ -258,6 +301,7 @@ const handlers = {
     if (text.includes('REFUSE')) { say('I will not do that.'); return finish(session, text, reply, 'refusal'); }
     if (text.includes('MAX_TOKENS')) { say('truncated'); return finish(session, text, reply, 'max_tokens'); }
     if (text.includes('NO_STOP')) { say('no stop reason'); finish(session, text, reply); return {}; }
+    if (delayMatch || /SAY:\S+|AFTER:\S+/.test(text)) return finish(session, text, reply, 'end_turn');
 
     // Default turn: plan, tool call, streamed reply and usage.
     update(id, { sessionUpdate: 'plan', entries: [
@@ -285,8 +329,7 @@ const notifications = {
   'session/cancel'(params) {
     if (ignoreCancel) return;
     cancelRequested.add(params?.sessionId);
-    const resolve = waitingForCancel.get(params?.sessionId);
-    if (resolve) resolve('cancelled');
+    finishWaiters(params?.sessionId, 'cancelled');
     // Pending permission requests for the session are answered by the client as cancelled.
   },
 };

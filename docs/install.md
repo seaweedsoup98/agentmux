@@ -91,6 +91,17 @@ agentmux update                  # asks, then installs the latest version and re
 
 The Windows tray shows **Update to x.y.z** when a newer version is published (it checks at most every 6 hours, in the background) and runs `agentmux update --yes` in a console window after you confirm.
 
+### The agents' own CLIs
+
+AgentMux runs Codex, Claude Code and AGY, but does not update them. A newer CLI can bring new models (Codex 0.177 did), so AgentMux checks for them:
+
+```bash
+agentmux agents update --check   # installed and latest versions (npm's answer is kept for 6 hours)
+agentmux agents update codex     # runs `codex update` (likewise `claude update`, `agy update`)
+```
+
+Codex and Claude Code are checked against npm (`@openai/codex`, `@anthropic-ai/claude-code`; Claude Code follows its `autoUpdatesChannel`). AGY publishes no version to compare with, so it is only updated when you ask. `agents update` refuses while that agent has running or queued jobs. When the version changes, it reads a registered agent's model list again; AgentMux also does that by itself the next time it sees another installed version, and the next turn starts a fresh agent process on the new version.
+
 ## Without a global install (npx)
 
 If you prefer not to install globally, run setup through npx:

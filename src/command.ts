@@ -20,6 +20,7 @@ export async function runCommand(
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
     maxOutput?: number;
+    input?: string;
   } = {},
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? 10_000;
@@ -29,10 +30,14 @@ export async function runCommand(
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: nativeProcessEnvironment(command, options.env),
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     });
 
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {}); // A command can reject the request before reading stdin.
+      child.stdin.end(options.input);
+    }
     let stdout = '';
     let stderr = '';
     let settled = false;

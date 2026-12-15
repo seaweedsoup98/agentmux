@@ -2,22 +2,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AcpSessionPool } from './acp/pool.js';
-import type { AgentCatalog, CatalogChoice } from './acp/catalog.js';
-import { ACP_PACKAGES, DEFAULT_TRANSPORT, type AgentTransportKind } from './agents.js';
+import { levelName, levelRank, type AgentCatalog, type CatalogChoice } from './acp/catalog.js';
+import { readNativeVersion } from './native-version.js';
 import { discoverExecutable } from './discovery.js';
-import { inspectProviderModels } from './models.js';
+import { selectedAgyEnvironment } from './agy-login.js';
 import { readCodexModels } from './usage.js';
 import { PROVIDERS, type ProviderName } from './types.js';
 
-/** Live model / thought-level catalog for registration, read from the agent itself.
- * Probes never send a prompt: ACP uses initialize + session/new (+ session/close),
- * Codex uses app-server model/list, Claude (v0.2 CLI transport) uses a static alias list. */
+/** Live model / thought-level catalog for registration, read from the agent over its own transport
+ * (agents.ts AGENT_TRANSPORT). Probes never send a prompt: AGY's ACP server uses initialize +
+ * session/new (+ session/close), Codex uses App Server model/list, Claude uses a static alias list. */
 
 export interface ProbeAgentOptions {
-  transport?: AgentTransportKind;
-  /** Launch override for ACP transports (defaults per kind). */
-  command?: string;
-  args?: string[];
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
 }
@@ -25,19 +21,14 @@ export interface ProbeAgentOptions {
 export interface AgentCatalogProbe {
   catalog: AgentCatalog;
   agentInfo?: { name?: string; version?: string };
-  transport: AgentTransportKind;
   /** Where the catalog came from. */
-  source: 'acp' | 'codex-app-server' | 'agy-models' | 'static';
+  source: 'acp' | 'codex-app-server' | 'static';
   executable?: string;
   authMethods?: string[];
   note?: string;
+  /** The version number of the agent's own CLI when the catalog was read (src/native-version.ts). */
+  nativeVersion?: string;
 }
-
-export const TRANSPORTS: Record<ProviderName, AgentTransportKind[]> = {
-  antigravity: ['acp', 'cli'],
-  codex: ['app-server', 'cli', 'acp'],
-  claude: ['cli', 'acp'],
-};
 
 export const KIND_LABELS: Record<ProviderName, string> = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code' };
 
@@ -53,27 +44,15 @@ export function parseAgentKind(value: string | undefined): ProviderName {
   return kind;
 }
 
-export function parseTransport(kind: ProviderName, value: string | undefined): AgentTransportKind {
-  if (!value) return DEFAULT_TRANSPORT[kind];
-  if (!(TRANSPORTS[kind] as string[]).includes(value)) {
-    throw new AgentCatalogError('unsupported_transport', 'Transport ' + value + ' is not supported for ' + kind + '. Use one of ' + TRANSPORTS[kind].join(', ') + '.');
-  }
-  return value as AgentTransportKind;
-}
-
 export class AgentCatalogError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
-const LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const LEVEL_NAMES: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
-
 function levelChoices(values: Iterable<string>): CatalogChoice[] {
   const unique = [...new Set(values)];
-  unique.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return unique.map((value) => ({ value, name: LEVEL_NAMES[value] ?? value }));
+  unique.sort((a, b) => levelRank(a) - levelRank(b) || a.localeCompare(b));
+  return unique.map((value) => ({ value, name: levelName(value) }));
 }
-function rank(level: string): number { const i = LEVEL_ORDER.indexOf(level); return i < 0 ? LEVEL_ORDER.length : i; }
 
 /** Claude Code CLI accepts aliases and full model IDs. Static: no paid probe is sent. */
 export const CLAUDE_STATIC_MODELS: CatalogChoice[] = [
@@ -111,34 +90,37 @@ async function withProbeDir<T>(fn: (cwd: string) => Promise<T>): Promise<T> {
   try { return await fn(cwd); } finally { await rm(cwd, { recursive: true, force: true }).catch(() => undefined); }
 }
 
+/** Read the agent's catalog without a prompt, with the version of its CLI, so a later version
+ * change can tell that the stored catalog may be out of date. */
 export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentOptions = {}): Promise<AgentCatalogProbe> {
-  const transport = parseTransport(kind, options.transport);
+  const [probe, nativeVersion] = await Promise.all([
+    probeCatalog(kind, options),
+    readNativeVersion(kind, options.env).catch(() => undefined),
+  ]);
+  return { ...probe, ...(nativeVersion ? { nativeVersion } : {}) };
+}
+
+async function probeCatalog(kind: ProviderName, options: ProbeAgentOptions): Promise<AgentCatalogProbe> {
   const timeoutMs = options.timeoutMs ?? 60_000;
 
-  if (transport === 'acp') {
-    let command = options.command;
-    let executable: string | undefined;
-    if (!command) {
-      if (kind === 'antigravity') command = executable = await requireExecutable(kind, options.env);
-      else command = ACP_PACKAGES[kind].command;
-    }
-    const args = options.args ?? (kind === 'antigravity' ? ['acp', '--sandbox'] : []);
+  if (kind === 'antigravity') {
+    const env = await selectedAgyEnvironment(options.env);
+    const executable = await requireExecutable(kind, env);
     return withProbeDir(async (cwd) => {
       let probe;
       try {
-        probe = await AcpSessionPool.probe({ command, args, cwd, ...(options.env ? { env: options.env } : {}) }, timeoutMs);
+        probe = await AcpSessionPool.probe({ command: executable, args: ['acp', '--sandbox'], cwd, env }, timeoutMs);
       } catch (error) {
-        const hint = ACP_PACKAGES[kind].install ? ' (install: ' + ACP_PACKAGES[kind].install + ')' : '';
-        throw new AgentCatalogError('probe_failed', 'ACP probe of ' + command + ' failed: ' + message(error) + hint);
+        throw new AgentCatalogError('probe_failed', 'ACP probe of ' + executable + ' failed: ' + message(error));
       }
-      if (!probe.catalog.models.length) throw new AgentCatalogError('catalog_empty', 'ACP agent ' + command + ' exposed no model options');
-      return { catalog: probe.catalog, agentInfo: probe.agentInfo, transport, source: 'acp' as const, executable, authMethods: probe.authMethods };
+      if (!probe.catalog.models.length) throw new AgentCatalogError('catalog_empty', 'ACP agent ' + executable + ' exposed no model options');
+      return { catalog: probe.catalog, agentInfo: probe.agentInfo, source: 'acp' as const, executable, authMethods: probe.authMethods };
     });
   }
 
   if (kind === 'codex') {
     const executable = await requireExecutable(kind, options.env);
-    const result = await withProbeDir((cwd) => readCodexModels(executable, Math.min(timeoutMs, 30_000), cwd));
+    const result = await withProbeDir((cwd) => readCodexModels(executable, Math.min(timeoutMs, 30_000), cwd, options.env));
     if (!result.models.length) throw new AgentCatalogError('probe_failed', 'Codex model/list failed: ' + (result.note ?? 'no models'));
     const efforts = new Set<string>();
     for (const model of result.models) for (const effort of model.reasoningEfforts ?? []) efforts.add(effort);
@@ -153,24 +135,12 @@ export async function probeAgentCatalog(kind: ProviderName, options: ProbeAgentO
       configIds: {},
       observedAt: new Date().toISOString(),
     };
-    return { catalog, transport, source: 'codex-app-server', executable, ...(result.note ? { note: result.note } : {}) };
+    return { catalog, source: 'codex-app-server', executable, ...(result.note ? { note: result.note } : {}) };
   }
 
-  if (kind === 'antigravity') {
-    const executable = await requireExecutable(kind, options.env);
-    let models;
-    try { models = (await inspectProviderModels('antigravity', undefined, executable)).models; } catch (error) {
-      throw new AgentCatalogError('probe_failed', message(error));
-    }
-    const catalog: AgentCatalog = {
-      models: models.map((m) => ({ value: m.id, name: m.displayName })),
-      thoughtLevels: [], modes: [], current: {}, configIds: {}, observedAt: new Date().toISOString(),
-    };
-    return { catalog, transport, source: 'agy-models', executable };
-  }
 
   const executable = await requireExecutable(kind, options.env);
-  return { catalog: claudeStaticCatalog(), transport, source: 'static', executable,
+  return { catalog: claudeStaticCatalog(), source: 'static', executable,
     note: 'Claude Code CLI aliases and current model IDs; no account catalog is queried.' };
 }
 

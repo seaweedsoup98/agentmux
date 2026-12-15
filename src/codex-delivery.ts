@@ -1,8 +1,9 @@
 import { redactDiagnostic } from './compatibility.js';
-import { readableMessages } from './delivery.js';
+import { steerCodexHost } from './codex/host-steer.js';
+import { deliveryInFlight, readableMessages } from './delivery.js';
 import { discoverExecutable } from './discovery.js';
 import { appendEvent } from './events.js';
-import { chunks, codexQueue, queueLimit, render, type QueueRunner } from './host-push.js';
+import { chunks, codexQueue, QueueAckLost, queueLimit, render, type QueueRunner } from './host-push.js';
 import type { StateStore } from './state.js';
 import type { AgentMessage, AgentmuxState, MessageDelivery } from './types.js';
 
@@ -11,21 +12,22 @@ import type { AgentMessage, AgentmuxState, MessageDelivery } from './types.js';
  * this does not depend on the MCP server that dispatched the work still running.
  *
  * What is delivered: every unread message to a host session whose route is 'queue' with a thread id.
- * A job result takes the route of its job, a plain message from a worker (to "parent") the route of that
- * worker. Messages are grouped by thread and sent with `codex queue`, in as few commands as fit.
+ * Only legacy jobs can carry queue routes. Independent hosts bind a thread at registration.
+ * Try the existing turn first, falling back to `codex queue` only when steering is unavailable.
  *
  * Several owner processes may run (local mode), so a message is claimed in a state transaction before it
  * is sent: only the owner that holds the claim sends it. A claim older than CLAIM_STALE_MS is taken over
  * (its owner died). A failed send is recorded on the message and retried with a growing delay; after
  * DELIVERY_ATTEMPTS the message is left unread for inbox and wait, with `gaveUpAt` and an event. */
 
-export const CLAIM_STALE_MS = 60_000;
+export { CLAIM_STALE_MS } from './delivery.js';
 export const DELIVERY_ATTEMPTS = 5;
 /** The wait after the first, second, third and fourth failed attempt. */
 export const DELIVERY_BACKOFF_MS = [5_000, 30_000, 120_000, 600_000];
 const CODEX_RETRY_MS = 60_000;
 
 export interface QueueDeliveryOptions {
+  steerHost?: typeof steerCodexHost;
   /** Runs `codex queue`. Default: the real command. */
   runQueue?: QueueRunner;
   /** The codex executable. Default: found like the MCP server does (AGENTMUX_CODEX_PATH, then PATH). */
@@ -40,9 +42,16 @@ export interface QueueDeliveryOptions {
 export function queueThread(state: AgentmuxState, message: AgentMessage): string | undefined {
   if (message.readAt || !state.hostSessions?.[message.toAgentId]) return undefined;
   let route;
-  if (message.kind === 'job_result') route = message.jobId ? state.jobs[message.jobId]?.delivery : undefined;
-  else if (!message.kind && message.fromAgentId) route = state.agents[message.fromAgentId]?.delivery;
-  return route?.route === 'queue' ? route.threadId : undefined;
+  if (message.jobId) {
+    const job = state.jobs[message.jobId];
+    if (!job || job.replyToId !== message.toAgentId || job.agentId !== message.fromAgentId) return undefined;
+    route = job.delivery;
+  } else if (!message.kind && message.fromAgentId) {
+    route = message.destination;
+    if (route?.route === 'queue' && message.fromAgentId.startsWith('h_') &&
+        state.hostSessions[message.toAgentId].threadId !== route.threadId) return undefined;
+  }
+  return route?.route === 'queue' && route.threadId ? route.threadId : undefined;
 }
 
 /** Whether a message may be sent now: not given up, past its retry time, and not claimed by a live owner. */
@@ -51,7 +60,7 @@ function ready(message: AgentMessage, now: number): boolean {
   if (!d) return true;
   if (d.gaveUpAt) return false;
   if (d.nextAttemptAt && Date.parse(d.nextAttemptAt) > now) return false;
-  if (d.claimedBy && d.claimedAt && now - Date.parse(d.claimedAt) < CLAIM_STALE_MS) return false;
+  if (deliveryInFlight(message, now)) return false;
   return true;
 }
 
@@ -80,7 +89,7 @@ export class QueueDelivery {
   }
 
   /** One pass: send what is due. Never throws; a failure is recorded on the messages or retried on the next pass. */
-  async deliver(): Promise<void> {
+  async deliver(onlyMessageId?: string): Promise<void> {
     if (this.running) return;
     this.running = true;
     try {
@@ -89,6 +98,7 @@ export class QueueDelivery {
       const byThread = new Map<string, AgentMessage[]>();
       const due = Object.values(state.messages).filter((m) => ready(m, now)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       for (const message of due) {
+        if (onlyMessageId && message.id !== onlyMessageId) continue;
         const thread = queueThread(state, message);
         if (thread) byThread.set(thread, [...(byThread.get(thread) ?? []), message]);
       }
@@ -111,16 +121,24 @@ export class QueueDelivery {
       const claimed = await this.claim(thread, group.map((m) => m.id));
       const mine = group.filter((m) => claimed.has(m.id));
       if (!mine.length) continue;
+      const ids = mine.map((m) => m.id);
+      let via: 'queue' | 'steer' | 'unknown' = 'queue';
       try {
         if (!codex) throw new Error('codex executable not found');
-        await this.runQueue(codex, thread, render(mine, Math.floor(limit / 2)));
+        const body = render(mine, Math.floor(limit / 2));
+        const steer = this.options.steerHost ?? (this.options.runQueue ? undefined : steerCodexHost);
+        const accepted = steer ? await steer(codex, thread, body).catch(() => 'unknown' as const) : 'unavailable';
+        if (accepted === 'unavailable') await this.runQueue(codex, thread, body);
+        else via = accepted === 'steer' ? 'steer' : 'unknown';
       } catch (error) {
-        await this.failed(mine.map((m) => m.id), error);
-        continue;
+        if (error instanceof QueueAckLost) via = 'unknown';
+        else {
+          await this.failed(ids, error);
+          continue;
+        }
       }
       // The message is sent: marking it must not be lost, or it would go out again.
-      const ids = mine.map((m) => m.id);
-      await this.delivered(ids).catch(() => this.delivered(ids));
+      await this.delivered(ids, via).catch(() => this.delivered(ids, via));
     }
   }
 
@@ -139,17 +157,38 @@ export class QueueDelivery {
     });
   }
 
-  private delivered(ids: string[]): Promise<void> {
+  private delivered(ids: string[], via: 'queue' | 'steer' | 'unknown'): Promise<void> {
     return this.store.transaction((state) => {
       const at = new Date(this.now()).toISOString();
       for (const id of ids) {
         const message = state.messages[id];
-        if (!message) continue;
+        if (!message || message.delivery?.claimedBy !== this.ownerId) continue;
+        if (via === 'unknown') {
+          if (message.readAt) {
+            const delivery: MessageDelivery = { ...message.delivery };
+            delete delivery.claimedBy; delete delivery.claimedAt;
+            message.delivery = delivery;
+            continue;
+          }
+          const attempts = (message.delivery.attempts ?? 0) + 1;
+          const lastError = 'Unconfirmed Codex delivery. No automatic replay.';
+          message.delivery = { via, attempts, gaveUpAt: at, lastError };
+          appendEvent(state, {
+            type: 'message.delivery_failed',
+            createdAt: at,
+            teamId: message.teamId,
+            agentId: message.toAgentId,
+            messageId: id,
+            ...(message.jobId ? { jobId: message.jobId } : {}),
+            detail: { via, attempts, error: lastError },
+          });
+          continue;
+        }
         if (!message.readAt) {
           message.readAt = at;
-          appendEvent(state, { type: 'message.read', createdAt: at, teamId: message.teamId, agentId: message.toAgentId, messageId: message.id, detail: { via: 'codex_queue' } });
+          appendEvent(state, { type: 'message.read', createdAt: at, teamId: message.teamId, agentId: message.toAgentId, messageId: message.id, detail: { via: 'codex_' + via } });
         }
-        const delivery: MessageDelivery = { ...message.delivery, deliveredAt: at };
+        const delivery: MessageDelivery = { ...message.delivery, via, deliveredAt: at };
         delete delivery.claimedBy; delete delivery.claimedAt; delete delivery.nextAttemptAt; delete delivery.lastError;
         message.delivery = delivery;
       }

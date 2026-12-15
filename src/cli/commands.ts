@@ -1,6 +1,7 @@
+import { runNativeAccounts } from './native-accounts.js';
+import { runAccounts, runAccountUsage } from './accounts.js';
 import { readFile } from 'node:fs/promises';
 import {
-  TRANSPORT_DESCRIPTIONS,
   agentsCheck,
   agentsList,
   agentsProbe,
@@ -41,6 +42,7 @@ import { formatCommandHelp, formatRootHelp } from './help.js';
 import { runStatusHandler } from './status.js';
 import { runUninstallHandler } from './uninstall.js';
 import { runUpdateHandler } from './update.js';
+import { runAgentsUpdateHandler } from './agents-update.js';
 import { matchCommandPath } from './parser.js';
 import { UsageError, type CliIo, type CommandSpec, type CommandTable, type OptionSpec, type PositionalSpec } from './types.js';
 
@@ -69,25 +71,18 @@ const KIND_POSITIONAL: PositionalSpec = {
   description: 'Agent kind: antigravity (agy), codex, or claude',
 };
 
-const TRANSPORT_OPTION: OptionSpec = {
-  name: 'transport',
-  type: 'string',
-  arg: '<name>',
-  description:
-    'Transport override: acp (' +
-    TRANSPORT_DESCRIPTIONS.acp +
-    '), app-server (' +
-    TRANSPORT_DESCRIPTIONS['app-server'] +
-    '), or cli (' +
-    TRANSPORT_DESCRIPTIONS.cli +
-    ')',
-};
-
 const MODEL_OPTION: OptionSpec = {
   name: 'model',
   type: 'string',
   arg: '<name>',
   description: 'Model ID or informal name',
+};
+
+const ORCHESTRATOR_OPTION: OptionSpec = {
+  name: 'orchestrator',
+  type: 'string',
+  arg: '<json>',
+  description: 'Antigravity orchestrator models: {"planner":"<name> (<effort>)","executor":"<name> (<effort>)"}',
 };
 
 const EFFORT_OPTION: OptionSpec = {
@@ -132,7 +127,7 @@ export const WAIT_COMMAND: CommandSpec = {
   description:
     'Used by hosts as a background shell command so they are woken when worker jobs finish. Only a host marks the results it receives read: pass --host with the host session id; without it the results are printed and nothing is marked.',
   positionals: [
-    { name: 'job_id', description: 'Job ID(s) to wait for', required: true, variadic: true },
+    { name: 'job_id', description: 'Job ID(s) or inbox with --host for a registered Claude or AGY host', required: true, variadic: true },
   ],
   options: [
     { name: 'any', type: 'boolean', description: 'Return as soon as any job finishes' },
@@ -182,6 +177,13 @@ export const CLI_TABLE: CommandTable = {
     'agentmux doctor --usage',
   ],
   commands: [
+    {
+      path: ['agy-host'],
+      summary: 'Open a named read-only AGY session with automatic inbox input',
+      description: 'Type one prompt per line. Incoming host messages use the same session and may run after the current reply. EOF closes the session.',
+      positionals: [{ name: 'name', description: 'Independent host name', required: true }],
+      run: async ctx => (await import('./agy-host.js')).runAgyHost(ctx.positionals[0], ctx.io),
+    },
     {
       path: ['setup'],
       summary: 'Configure hosts, skills, and registered agents',
@@ -351,6 +353,32 @@ export const CLI_TABLE: CommandTable = {
           ctx.io,
         ),
     },
+    { path: ['accounts'], summary: 'Manage saved logins and worker profiles', defaultSubcommand: 'list' },
+    ...(['saved','enroll','switch','remove'] as const).map((action): CommandSpec => ({
+      path:['accounts',action],
+      summary:{saved:'List saved Windows logins and mark the verified selection (agy, claude, codex)',
+        enroll:'Register a login for the shared session history (agy, claude, codex)',
+        remove:'Remove an inactive saved login by ID and matching email',
+        switch:'Select and verify a login for subsequent turns (agy, claude, codex)'}[action],
+      positionals:[KIND_POSITIONAL,...(action==='remove' ? [{name:'account',description:'Saved account ID'}, {name:'email',description:'Confirm the saved email'}]
+        : action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}]
+        : action==='enroll' ? [{name:'account',required:false,description:'Codex only: ID for a new account, or an existing one to sign in again'}] : [])],
+      options:action==='enroll' ? [{name:'email',type:'string',description:'Only accept this new Claude Code email'}] : [JSON_OPTION],
+      run:ctx=>runNativeAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io,ctx.options.email as string | undefined),
+    })),
+    ...(['list', 'add', 'use', 'status', 'doctor', 'login'] as const).map((action): CommandSpec => {
+      const descriptions = {
+        list: 'List native and isolated account profiles', add: 'Create an isolated account profile',
+        use: 'Choose the default for new workers', status: 'Inspect the account and its last usage observation',
+        doctor: 'Check account login and identity', login: 'Sign in through the provider CLI in an isolated profile',
+      };
+      const required = !['list','doctor'].includes(action);
+      const positionals: PositionalSpec[] = [{...KIND_POSITIONAL, required}];
+      if (required) positionals.push({name:'account', description:'Local account ID'});
+      if (action === 'add') positionals.push({name:'label', required:false, description:'Short label, not an email address'});
+      return {path:['accounts',action],summary:descriptions[action],positionals,options:action==='login' ? [] : [JSON_OPTION],
+        run:ctx=>runAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io)};
+    }),
     {
       path: ['agents'],
       summary: 'Manage registered worker agents and defaults',
@@ -367,23 +395,15 @@ export const CLI_TABLE: CommandTable = {
       path: ['agents', 'probe'],
       summary: 'Read a live model catalog without sending a prompt',
       positionals: [KIND_POSITIONAL],
-      options: [TRANSPORT_OPTION, JSON_OPTION],
+      options: [JSON_OPTION],
       run: (ctx) =>
-        runWithCliError(ctx.options.json === true, ctx.io, (out) =>
-          agentsProbe(
-            {
-              kind: ctx.positionals[0],
-              transport: ctx.options.transport as string | undefined,
-            },
-            out,
-          ),
-        ),
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => agentsProbe({ kind: ctx.positionals[0] }, out)),
     },
     {
       path: ['agents', 'register'],
       summary: 'Register a worker agent with a default model and effort',
       positionals: [KIND_POSITIONAL],
-      options: [MODEL_OPTION, EFFORT_OPTION, TRANSPORT_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
+      options: [MODEL_OPTION, EFFORT_OPTION, ORCHESTRATOR_OPTION, USAGE_PROBE_OPTION, JSON_OPTION],
       examples: [
         'agentmux agents register codex --model gpt-5.5-codex --effort high',
         'agentmux agents register claude --model claude-opus-4-7',
@@ -395,7 +415,7 @@ export const CLI_TABLE: CommandTable = {
               kind: ctx.positionals[0],
               model: ctx.options.model as string | undefined,
               effort: ctx.options.effort as string | undefined,
-              transport: ctx.options.transport as string | undefined,
+              orchestrator: ctx.options.orchestrator as string | undefined,
               probeUsage: ctx.options.usage !== false,
             },
             out,
@@ -412,6 +432,7 @@ export const CLI_TABLE: CommandTable = {
       options: [
         MODEL_OPTION,
         EFFORT_OPTION,
+        ORCHESTRATOR_OPTION,
         {
           name: 'clear-effort',
           type: 'boolean',
@@ -429,6 +450,7 @@ export const CLI_TABLE: CommandTable = {
               modelPositional: ctx.positionals[1],
               effort: ctx.options.effort as string | undefined,
               clearEffort: ctx.options['clear-effort'] === true,
+              orchestrator: ctx.options.orchestrator as string | undefined,
             },
             out,
           ),
@@ -472,6 +494,35 @@ export const CLI_TABLE: CommandTable = {
       run: (ctx) =>
         runWithCliError(ctx.options.json === true, ctx.io, (out) =>
           agentsRefresh({ kind: ctx.positionals[0] }, out),
+        ),
+    },
+    {
+      path: ['agents', 'update'],
+      summary: 'Update an agent CLI with its own update command, or check for newer versions',
+      description:
+        "Runs the agent's own update command (codex update, claude update, agy update), then reads a registered agent's " +
+        'model list again when its version changed. It refuses while that agent has running or queued jobs. ' +
+        'With --check it only shows the installed and latest versions: Codex and Claude Code are asked of npm ' +
+        '(npm view <package> dist-tags; Claude Code follows its autoUpdatesChannel), and the answer is kept for 6 hours. ' +
+        'Antigravity publishes no version to compare with.',
+      positionals: [{ ...KIND_POSITIONAL, required: false }],
+      options: [
+        { name: 'check', type: 'boolean', description: 'Only show whether newer versions are published' },
+        { name: 'refresh', type: 'boolean', description: 'With --check: ask npm now instead of using the answer from the last 6 hours' },
+        { name: 'pause', type: 'boolean', hidden: true, description: "Wait for Enter at the end (the tray's console window)" },
+        JSON_OPTION,
+      ],
+      examples: ['agentmux agents update --check', 'agentmux agents update codex'],
+      run: (ctx) =>
+        runAgentsUpdateHandler(
+          {
+            ...(ctx.positionals[0] !== undefined ? { kind: ctx.positionals[0] } : {}),
+            check: ctx.options.check === true,
+            refresh: ctx.options.refresh === true,
+            json: ctx.options.json === true,
+            pause: ctx.options.pause === true,
+          },
+          ctx.io,
         ),
     },
     {
@@ -592,7 +643,9 @@ export const CLI_TABLE: CommandTable = {
     CANCEL_COMMAND,
     {
       path: ['usage'],
-      summary: 'Manage Claude Code quota statusline capture',
+      summary: 'Inspect account quota or manage Claude Code statusline capture',
+      options: [JSON_OPTION, {name:'all',type:'boolean',description:'Refresh and show quota for all configured accounts'}],
+      run: ctx => runAccountUsage(ctx.io,{json:ctx.options.json===true,refresh:ctx.options.all===true}),
     },
     {
       path: ['usage', 'capture-claude'],

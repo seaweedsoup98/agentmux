@@ -1,3 +1,4 @@
+import { DEFAULT_ACCOUNT, selectAccount } from '../accounts.js';
 // Starting workers: spawn, spawnMany and teams.
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -43,6 +44,7 @@ import { dispatch, newJob } from './turns.js';
 
 export interface SpawnOptions {
   provider: ProviderName;
+  account?: string;
   prompt: string;
   /** Required from a host (absolute). A worker's child defaults to the parent's folder and resolves a relative one against it. */
   cwd?: string;
@@ -161,12 +163,26 @@ function nonGitConflict(folder: string, writer: string): ToolError {
 
 interface ConflictingWriter { writer: AgentSession; folder: FolderIdentity }
 
+function resolveCallerForSelection(ctx: ManagerContext, state: Parameters<typeof resolveCaller>[1]) {
+  return ctx.callerAgentId ? resolveCaller(ctx, state) : undefined;
+}
+
 export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise<{ agent: AgentSession; job: AgentJob }> {
   requireHostCwd(ctx, options);
   if (options.fallbackPolicy === 'auto' && (!options.fallbackProviders?.length || options.model || options.effort)) {
     throw new Error('Auto fallback requires an explicit provider allowlist and no provider-specific model or effort');
   }
-  const selection = await selectModel(ctx, options);
+  const current = await ctx.store.load();
+  const caller = resolveCallerForSelection(ctx, current);
+  if (caller && options.account !== undefined && (caller.provider !== options.provider || options.account !== (caller.accountId ?? DEFAULT_ACCOUNT))) {
+    throw new ToolError('PERMISSION_DENIED', 'Only the supervising host can choose another account.', 'Omit account or ask the supervisor.');
+  }
+  const target = options.account ?? (caller?.provider === options.provider ? caller.accountId ?? DEFAULT_ACCOUNT : undefined);
+  const account = selectAccount(current, options.provider, target);
+  if (account.kind === 'isolated' && options.fallbackPolicy === 'auto') {
+    throw new ToolError('INVALID_INPUT', 'Automatic fallback is not available for an isolated account.', 'Use suggest or none.');
+  }
+  const selection = await selectModel(ctx, options, account);
   await prepareExecution(ctx);
   const spawned = await ctx.store.transaction(async (state) => {
     const now = new Date().toISOString();
@@ -294,7 +310,9 @@ export async function spawn(ctx: ManagerContext, options: SpawnOptions): Promise
       fallbackPolicy: options.fallbackPolicy ?? 'suggest',
       fallbackProviders: options.fallbackProviders,
       effort: selection.effort,
-      ...(selection.transport ? { transport: selection.transport } : {}),
+      orchestrator: selection.orchestrator,
+      transport: selection.transport,
+      ...(account.kind === 'isolated' ? { accountId: account.id } : {}),
       role: options.role,
       access,
       timeoutMs,

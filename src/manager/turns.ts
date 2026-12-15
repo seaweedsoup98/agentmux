@@ -148,6 +148,10 @@ export async function recover(ctx: ManagerContext, options: RecoverOptions): Pro
     }
     if (options.mode==='resume' && !choice.modes.includes('resume')) throw new ToolError('INVALID_INPUT', stop+' It has no native session to resume.', next);
     if (options.mode==='resume' && !options.prompt?.trim()) throw new ToolError('INVALID_INPUT', 'Resume requires an explicit remaining-work prompt', 'Retry with prompt: the remaining work.');
+    if (options.mode==='handoff' && agent.accountId) {
+      throw new ToolError('INVALID_INPUT', 'Handoff cannot change the account of an isolated worker.',
+        'Resume this worker on its original account or explicitly spawn a new worker on the intended account.');
+    }
     if (options.mode==='handoff' && !options.provider) throw new ToolError('INVALID_INPUT', 'Handoff requires an explicit provider (it may be the same one)', 'Retry with provider.');
     if (options.mode==='handoff' && !choice.safeToRetry && !options.prompt?.trim()) {
       throw new ToolError('INVALID_INPUT', 'Handoff after a launched turn requires an explicit remaining-work prompt', 'Retry with prompt: the remaining work.');
@@ -178,6 +182,7 @@ export async function recover(ctx: ManagerContext, options: RecoverOptions): Pro
       agent.executionProfile=undefined;
       agent.model=handoff?.model;
       agent.effort=handoff?.effort;
+      agent.orchestrator=handoff?.orchestrator;
       agent.transport=handoff?.transport;
     }
     const job=newJob(ctx,state,agent.id,now,prompt,firstRun);

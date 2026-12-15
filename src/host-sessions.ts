@@ -33,9 +33,17 @@ export function hostProcessPresent(host:HostSession):boolean{
   try{process.kill(host.ownerPid,0);return true;}
   catch(error){return (error as NodeJS.ErrnoException).code!=='ESRCH';}
 }
+export function hasListener(host: HostSession): boolean {
+  const listener = host.listener;
+  if (!listener || listener.until <= Date.now() || !Number.isSafeInteger(listener.pid) || listener.pid <= 0) return false;
+  try { process.kill(listener.pid, 0); return true; }
+  catch { return false; }
+}
 export function publicHost(host:HostSession){
+  const processPresent = hostProcessPresent(host);
+  const receiver = !processPresent ? 'offline' : host.threadId ? 'codex' : hasListener(host) ? 'listening' : 'inbox';
   return {kind:'external' as const,id:host.id,name:host.name,provider:host.provider,
-    processPresent:hostProcessPresent(host),createdAt:host.createdAt,updatedAt:host.updatedAt};
+    processPresent,receiver,createdAt:host.createdAt,updatedAt:host.updatedAt};
 }
 export type PublicHostSession=ReturnType<typeof publicHost>;
 
@@ -60,7 +68,7 @@ export function ensureHost(state:AgentmuxState,id:string,connectionId:string,cli
 }
 
 export function registerHost(state:AgentmuxState,currentId:string,connectionId:string,options:{
-  name:string;provider:ProviderName;sessionId?:string;client?:Client;
+  name:string;provider:ProviderName;sessionId?:string;client?:Client;threadId?:string;
 }):HostSession{
   const name=addressableName(options.name);
   if(!name)throw new ToolError('INVALID_INPUT','Choose a unique session name, not an internal ID','Pass '+NAME_RULE+'.');
@@ -90,6 +98,8 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
       delete hosts[current.id];
     }
     requested.connectionId=connectionId;
+    delete requested.threadId;
+    delete requested.listener;
     requested.ownerPid=process.pid;
     requested.disconnectedAt=undefined;
     stamp(requested,options.client);
@@ -98,6 +108,12 @@ export function registerHost(state:AgentmuxState,currentId:string,connectionId:s
   if(host.connectionId!==connectionId||host.disconnectedAt)throw conflict('Mailbox is owned by another or disconnected MCP connection','Restart this host, then register its name again with session_register.');
   if(host.name&&nameKey(host.name)!==nameKey(name))throw conflict('This MCP connection already has a different name; use a separate native host','Keep using "'+host.name+'" here, or open another host for this name.');
   if(host.provider&&host.provider!==options.provider)throw conflict('This MCP connection already has a different provider','Pass provider "'+host.provider+'".');
+  if (options.provider === 'codex' && options.threadId) {
+    if (host.threadId && host.threadId !== options.threadId) {
+      throw conflict('This mailbox is already bound to another Codex thread', 'Use a separate MCP connection.');
+    }
+    host.threadId = options.threadId;
+  }
   host.name=name;host.provider=options.provider;host.updatedAt=new Date().toISOString();
   return host;
 }

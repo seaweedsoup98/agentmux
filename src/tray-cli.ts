@@ -15,6 +15,9 @@ import { createInstallContext, trayItem, type InstallContext } from './install/i
 import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } from './install/launch.js';
 import { TRAY_EXE, trayInstallDir } from './install/tray.js';
 import { snapshotUpdate } from './install/update.js';
+import { snapshotAgentUpdates, type AgentUpdateStatus } from './agent-updates.js';
+import { buildAlerts, type AlertInput } from './tray-alerts.js';
+import { poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { JobRuntime } from './runtime.js';
@@ -101,12 +104,13 @@ function failuresView(state: AgentmuxState, now: number) {
     });
 }
 
-function providerView(p: RuntimeProviderHealth) {
+function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined) {
   const loginRequired = p.auth === 'required' || p.state === 'auth_required' ||
     p.blocks.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED');
   return {
-    provider: p.provider, label: KIND_LABELS[p.provider], installed: p.installed, state: p.state, auth: p.auth,
-    authMethod: p.authMethod ?? null, version: p.version ?? null, available: p.available, availability: p.availability ?? 'unknown',
+    provider: p.provider, label: KIND_LABELS[p.provider], installed: p.installed, installation: p.installation ?? null, state: p.state, auth: p.auth,
+    authMethod: p.authMethod ?? null, version: p.version ?? null, executable: p.executable ?? null,
+    available: p.available, availability: p.availability ?? 'unknown',
     loginRequired, loginHint: p.loginHint ?? null, installHint: p.installHint ?? null,
     error: p.error ? redactDiagnostic(p.error, 300) : null,
     warnings: (p.warnings ?? []).map((w) => redactDiagnostic(w, 500)),
@@ -116,54 +120,71 @@ function providerView(p: RuntimeProviderHealth) {
       source: p.usage?.source ?? null,
       observedAt: p.usage?.observedAt ?? null,
       windows: (p.usage?.windows ?? []).map((w) => ({
-        pool: w.pool, window: w.window, usedPercent: w.usedPercent ?? null, resetsAt: w.resetsAt ?? null,
+        pool: w.pool, window: w.window, label: windowLabel(w.window, w.durationMinutes), poolLabel: poolLabel(p.provider, w.pool),
+        usedPercent: w.usedPercent ?? null, resetsAt: w.resetsAt ?? null,
         durationMinutes: w.durationMinutes ?? null, status: w.status ?? null, observedAt: w.observedAt ?? p.usage?.observedAt ?? null,
       })),
       report: p.usage?.report ?? null,
       note: p.usageNote ?? null,
       setup: p.usageSetup ?? null,
     },
+    // Whether a newer version of the agent's CLI is published (src/agent-updates.ts).
+    update: update ?? null,
   };
 }
 
-async function providerHealth(store: StateStore, usage: boolean, notes: string[]): Promise<RuntimeProviderHealth[]> {
+async function providerHealth(store: StateStore, usage: boolean, notes: string[], problems: AlertInput['problems']): Promise<RuntimeProviderHealth[]> {
   const options = { details: false, usage };
   try {
     const existing = await existingBroker(store.path);
     if (existing) return await existing.providers(options);
   } catch (error) {
-    notes.push('Broker: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 600));
+    const detail = redactDiagnostic(error instanceof Error ? error.message : String(error), 600);
+    notes.push('Broker: ' + detail);
+    problems.push({ id: 'broker', title: 'The AgentMux broker did not answer', detail: 'Status was read without it. ' + detail });
   }
   const local = new JobRuntime(store, { mode: 'local', persistent: false, pid: process.pid, instanceId: 'tray-snapshot' });
   return await local.providers(options);
 }
 
-/** `startUpdateCheck` is for tests: what starts the background update check when the cached one is stale. */
-export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?: () => void } = {}) {
+/** `startUpdateCheck` and `startAgentUpdateCheck` are for tests: what starts the background update
+ * checks (AgentMux's own, the agent CLIs') when the cached answers are stale. */
+export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?: () => void; startAgentUpdateCheck?: () => void } = {}) {
   const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
   const regPath = registryPath(store.path);
   const notes: string[] = [];
+  const problems: AlertInput['problems'] = [];
+  const hostProblems: AlertInput['hostProblems'] = [];
   let registry: AgentRegistry | undefined;
   try { registry = await loadRegistry(regPath); } catch (error) {
-    notes.push('Agent registry unreadable: ' + redactDiagnostic(error instanceof Error ? error.message : String(error), 200));
+    const detail = redactDiagnostic(error instanceof Error ? error.message : String(error), 200);
+    notes.push('Agent registry unreadable: ' + detail);
+    problems.push({ id: 'registry', title: 'AgentMux cannot read its agent list', detail: regPath + ': ' + detail });
   }
+  const state = await store.load();
+  const health = await providerHealth(store, options.usage === true, notes, problems);
   if (registry) {
-    // Catalogs from an older AgentMux are probed once (no prompt), so the dialogs get per-model levels.
-    await ensureCurrentCatalogs(regPath).catch(() => []);
+    // Catalogs from an older AgentMux, or from another version of the agent's CLI than the installed
+    // one, are probed again (no prompt), so the dialogs offer what the agent offers now.
+    const versions = Object.fromEntries(health.map((h) => [h.provider, h.version]));
+    await ensureCurrentCatalogs(regPath, undefined, versions).catch(() => []);
     registry = await loadRegistry(regPath).catch(() => registry);
     for (const agent of registeredAgents(registry)) if (agent.notice) notes.push(agent.notice.message);
   }
-  const state = await store.load();
-  const health = await providerHealth(store, options.usage === true, notes);
   for (const host of PROVIDERS) {
     const target = await hostAgentmuxTarget(host, homedir()).catch(() => undefined);
     if (target?.status === 'other_version' || target?.status === 'missing_entry') {
-      notes.push(KIND_LABELS[host] + ' launches ' + (target.status === 'missing_entry' ? 'a missing AgentMux file' : 'AgentMux ' + target.version) +
-        ' (' + (target.entry ?? target.command) + '). Run ' + agentmuxCommand('setup') + ' from this version, then fully quit and reopen it.');
+      const text = KIND_LABELS[host] + ' launches ' + (target.status === 'missing_entry' ? 'a missing AgentMux file' : 'AgentMux ' + target.version) +
+        ' (' + (target.entry ?? target.command) + '). Run ' + agentmuxCommand('setup') + ' from this version, then fully quit and reopen it.';
+      notes.push(text);
+      hostProblems.push({ host, text });
     }
   }
   const now = Date.now();
-  const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p)).map(providerView);
+  const versions = Object.fromEntries(health.map((h) => [h.provider, h.version]));
+  const agentUpdates = await snapshotAgentUpdates(versions, options.startAgentUpdateCheck);
+  const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p))
+    .map((p) => providerView(p, agentUpdates.find((u) => u.provider === p.provider)));
   const sessions = sessionsView(state, now);
   const failures = failuresView(state, now);
 
@@ -181,6 +202,10 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
   });
 
   const jobs = Object.values(state.jobs);
+  // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
+  const update = await snapshotUpdate(currentLaunch(), options.startUpdateCheck);
+  const inUse = registry ? agents.filter((a) => a.enabled).map((a) => a.kind) : providers.filter((p) => p.installed).map((p) => p.provider);
+  const alerts = buildAlerts({ inUse, providers, agentUpdates, agentmuxUpdate: update, failures, hostProblems, problems });
   return {
     ok: true as const,
     generatedAt: new Date(now).toISOString(),
@@ -199,8 +224,9 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     sessions,
     failures,
     notes,
-    // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
-    update: await snapshotUpdate(currentLaunch(), options.startUpdateCheck),
+    /** What the user needs to do, each with its action (src/tray-alerts.ts). */
+    alerts,
+    update,
   };
 }
 
@@ -211,7 +237,8 @@ export async function traySnapshotAction(args: { usage: boolean }, out: CliOutpu
     const s = snapshot.summary;
     out.write('agents ' + s.enabledAgents + '/' + s.registeredAgents + ' enabled, ' + s.running + ' running, ' + s.queued + ' queued, ' +
       s.failedRecent + ' failed (24h)' +
-      (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n');
+      (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n' +
+      snapshot.alerts.map((a) => (a.level === 'update' ? '↑ ' : '! ') + a.title + (a.action ? ' [' + a.action.label + ']' : '') + '\n').join(''));
   }
   return EXIT_OK;
 }

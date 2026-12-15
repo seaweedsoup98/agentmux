@@ -1,7 +1,11 @@
 import type { ChildProcess } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import spawn from 'cross-spawn';
 import { nativeProcessEnvironment } from '../provider-env.js';
 import { terminateTree } from '../process.js';
+
+// Opt-in live verification. Never publish prompts, responses or login RPCs.
+const turnTrace = channel('agentmux.turn');
 
 /** Minimal ACP v1 JSON-RPC 2.0 client over a child's stdio (newline-delimited JSON).
  * No fs or terminal client capabilities are advertised: agents use their own sandboxed tools. */
@@ -92,7 +96,15 @@ export class AcpConnection {
       const settle = (fn: () => void) => { if (timer) clearTimeout(timer); fn(); };
       this.pending.set(id, {
         method,
-        resolve: (value) => settle(() => resolve(value)),
+        resolve: (value) => settle(() => {
+          if (turnTrace.hasSubscribers && ['turn/start', 'turn/steer', 'session/prompt'].includes(method)) {
+            const p = params as { threadId?: string; sessionId?: string; expectedTurnId?: string } | undefined;
+            const r = value as { turn?: { id?: string }; turnId?: string } | undefined;
+            turnTrace.publish({ method, rpcId: id, sessionId: p?.threadId ?? p?.sessionId,
+              expected: p?.expectedTurnId, turnId: r?.turn?.id ?? r?.turnId });
+          }
+          resolve(value);
+        }),
         reject: (error) => settle(() => reject(error)),
       });
       if (timeoutMs) {

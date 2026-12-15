@@ -10,6 +10,7 @@ export const MAX_STREAM_STDERR_CHARS = 64 * 1024;
 export const PIPE_GRACE_MS = 2000;
 
 export interface ProcessRunOptions {
+  claudeStreamInput?: boolean;
   timeoutMs?: number;
   stream?: boolean;
   maxLineChars?: number;
@@ -17,8 +18,25 @@ export interface ProcessRunOptions {
   maxOutputChars?: number;
 }
 
+function claudeInput(content: string): string {
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null }) + '\n';
+}
+
 export class ProcessRunner {
   private readonly active = new Map<string, ChildProcess>();
+  private readonly input = new Map<string, ChildProcess>();
+
+  async steer(jobId: string, text: string): Promise<import('./types.js').SteerResult> {
+    const child = this.input.get(jobId);
+    if (!child?.stdin?.writable || child.exitCode !== null || child.signalCode !== null) return 'unavailable';
+    return new Promise(resolve => {
+      const timer = setTimeout(() => resolve('unknown'), 5000);
+      child.stdin!.write(claudeInput(text), error => {
+        clearTimeout(timer);
+        resolve(error ? 'unknown' : 'stream');
+      });
+    });
+  }
 
   run(
     jobId: string,
@@ -99,6 +117,17 @@ export class ProcessRunner {
       };
 
       const enqueueLine = (line: string): void => {
+        if (options.claudeStreamInput && !child.stdin?.writableEnded) {
+          // Accept follow-ups only between init and the terminal result, on this exact process.
+          try {
+            const event = JSON.parse(line);
+            if (event.type === 'system' && event.subtype === 'init') this.input.set(jobId, child);
+            if (event.type === 'result') {
+              this.input.delete(jobId);
+              child.stdin?.end();
+            }
+          } catch { /* The provider parser handles invalid output. */ }
+        }
         if (!onStdoutLine || !line.trim()) return;
         if (draining) {
           pendingLines.push(line);
@@ -214,10 +243,12 @@ export class ProcessRunner {
       stderrStream.on('data', (chunk: string) => collect('stderr', chunk));
       if (spec.stdin !== undefined && child.stdin) {
         child.stdin.on('error', (error) => { inputError = 'Provider stdin: ' + error.message; });
-        child.stdin.end(spec.stdin, 'utf8');
+        if (options.claudeStreamInput) child.stdin.write(claudeInput(spec.stdin));
+        else child.stdin.end(spec.stdin, 'utf8');
       }
 
       child.once('error', (error) => {
+        this.input.delete(jobId);
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -246,6 +277,7 @@ export class ProcessRunner {
       });
 
       child.once('close', (exitCode, signal) => {
+        this.input.delete(jobId);
         if (settled) return;
         settled = true;
         clearTimeout(timer);

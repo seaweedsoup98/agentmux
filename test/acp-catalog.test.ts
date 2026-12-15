@@ -11,7 +11,7 @@ import {
 } from '../src/acp/catalog.js';
 // @ts-expect-error plain JavaScript fixture shared with the fake ACP agent
 import { agySessionNew, codexSessionNew, legacySessionNew } from './fixtures/acp-catalogs.mjs';
-import { acpModeFor } from '../src/agents.js';
+import { agyModeFor, transportFor } from '../src/agents.js';
 
 const agy = parseCatalog(agySessionNew(), 'test');
 const codex = parseCatalog(codexSessionNew(), 'test');
@@ -289,22 +289,14 @@ test('resolveThoughtLevel prefers a level that literally exists over an alias', 
 // ---------------------------------------------------------------------------
 // Access -> mode
 
-test('the fixed access modes exist in the real agent catalogs', () => {
-  const claudeModes = [
-    { value: 'default', name: 'Default' }, { value: 'acceptEdits', name: 'Accept Edits' }, { value: 'auto', name: 'Auto' },
-    { value: 'plan', name: 'Plan Mode' }, { value: 'bypassPermissions', name: 'Bypass Permissions' },
-  ];
-  const offered = { antigravity: agy.modes, codex: codex.modes, claude: claudeModes } as const;
-  for (const kind of ['antigravity', 'codex', 'claude'] as const) {
-    for (const access of ['read-only', 'workspace-write', 'full'] as const) {
-      const mode = acpModeFor(kind, access);
-      assert.ok(offered[kind].some((m) => m.value === mode), kind + ' offers ' + mode + ' for ' + access);
-    }
+test('each provider has one fixed transport and AGY modes are in the native catalog', () => {
+  assert.deepEqual(['codex', 'antigravity', 'claude'].map((name) =>
+    transportFor(name as 'codex' | 'antigravity' | 'claude')), ['app-server', 'acp', 'cli']);
+  for (const access of ['read-only', 'workspace-write', 'full'] as const) {
+    const mode = agyModeFor(access);
+    assert.ok(agy.modes.some((m) => m.value === mode), 'AGY offers ' + mode);
   }
-  // Read-only AGY stays out of plan mode, which writes a plan file and waits for approval.
-  assert.equal(acpModeFor('antigravity', 'read-only'), 'default');
-  assert.equal(acpModeFor('codex', 'workspace-write'), 'workspace-write');
-  assert.equal(acpModeFor('claude', 'full'), 'bypassPermissions');
+  assert.equal(agyModeFor('read-only'), 'default');
 });
 
 test('never guesses across families, model tiers or variant suffixes (review cases)', () => {

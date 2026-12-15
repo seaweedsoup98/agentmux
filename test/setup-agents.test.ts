@@ -19,6 +19,7 @@ const fakeAgy = [
   '#!/usr/bin/env node',
   "if(process.argv.includes('--version')){console.log('agy 1.5.21');process.exit(0);}",
   "if(process.argv.includes('--help')){console.log('usage: agy [--sandbox] [--output-format] [--resume] --disable-slash-commands');process.exit(0);}",
+  "if(process.argv[2]==='usage'){console.error('Unknown command usage');process.exit(2);}",
   "if(process.argv[2]==='-p'){console.log('Gemini Models\\tWeekly Limit Remaining\\t80%\\t2030-01-01T00:00:00Z');process.exit(0);}",
   "if(process.argv[2]!=='acp')process.exit(2);",
   "const send=m=>process.stdout.write(JSON.stringify(Object.assign({jsonrpc:'2.0'},m))+'\\n');",

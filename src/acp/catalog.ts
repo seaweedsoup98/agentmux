@@ -236,12 +236,26 @@ export function resolveModelName(input: string, catalog: Pick<AgentCatalog, 'mod
   return { status: 'unknown', candidates: nearest(query, models) };
 }
 
-/** Resolve an informal reasoning level ("high", "extra", "max", "x-high") against the catalog. */
+/** Reasoning effort ids from lowest to highest; an unknown id sorts after these. */
+export const LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const LEVEL_NAMES: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
+
+/** The display name of a reasoning effort id: known ids by name, any other capitalised. */
+export function levelName(value: string): string {
+  return LEVEL_NAMES[value] ?? (value ? value.charAt(0).toUpperCase() + value.slice(1) : value);
+}
+
+/** The sort position of a reasoning effort id (see LEVEL_ORDER). */
+export function levelRank(value: string): number {
+  const i = LEVEL_ORDER.indexOf(value);
+  return i < 0 ? LEVEL_ORDER.length : i;
+}
+
 /** The thought levels a model offers: its own list when the catalog knows it, else the union. */
 export function levelsForModel(catalog: Pick<AgentCatalog, 'thoughtLevels' | 'modelThoughtLevels'>, model: string | undefined): CatalogChoice[] {
   const own = model ? catalog.modelThoughtLevels?.[model] : undefined;
   if (!own) return catalog.thoughtLevels;
-  return own.map((value) => catalog.thoughtLevels.find((l) => l.value === value) ?? { value, name: value });
+  return own.map((value) => catalog.thoughtLevels.find((l) => l.value === value) ?? { value, name: levelName(value) });
 }
 
 /** True when the catalog knows the levels of this model, so a level outside them is rejected. */

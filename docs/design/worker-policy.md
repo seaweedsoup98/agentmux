@@ -44,7 +44,7 @@ request by default.
 
 ## 4. Launch table
 
-| Level | Codex (app-server) | Claude (CLI, the default) | AGY (ACP; the CLI fallback alike) |
+| Level | Codex (app-server) | Claude (headless CLI) | AGY (built-in ACP) |
 |---|---|---|---|
 | read-only | sandbox `read-only`, approval `never` | unchanged: `dontAsk` with Read, Glob, Grep and AgentMux tools (`plan` when the user's own MCP servers are loaded) | `--sandbox --agent agentmux-readonly`, mode `default` |
 | workspace-write | sandbox `workspace-write`, approval `never` | unchanged: `acceptEdits` and AgentMux tools | `--sandbox`, mode `accept-edits` |
@@ -53,19 +53,16 @@ request by default.
 - Codex: today only `full` uses `never`. With `never` at every level, a blocked action comes back to
   Codex as an error and the turn goes on. Under `never` an MCP tool that needs approval is refused,
   so wherever the AgentMux server is in the worker's config (AgentMux's own or the user's), the
-  thread also gets `mcp_servers.agentmux.default_tools_approval_mode = "approve"`. The `codex exec`
-  fallback is unchanged: exec already runs without approvals.
+  thread also gets `mcp_servers.agentmux.default_tools_approval_mode = "approve"`.
 - Claude already never asks: `claude -p` refuses tools it was not given and the turn goes on. At
   workspace-write it runs only commands the user's own Claude settings already allow; Claude has no
   working sandbox on Windows, so those commands are not contained. A parent that needs commands run
   asks for `full`.
-- AGY read-only stays in `default` mode, never `plan` (the CLI fallback drops `--mode=plan` too).
+- AGY read-only stays in `default` mode, never `plan`.
   The `agentmux-readonly` profile gives it only `read_file` and no shell, so it has little to ask
   about besides some reads and AgentMux's own MCP tools.
-- Optional ACP registrations: a fixed mode per level by exact name (`claude-agent-acp`: `plan`,
-  `acceptEdits`, `bypassPermissions`; `codex-acp`: `read-only`, `workspace-write`,
-  `agent-full-access`). If the agent does not offer the mode or refuses it, the job fails before its
-  prompt instead of running at an unknown level.
+- If AGY does not offer the required ACP mode or refuses it, the job fails before its prompt
+  instead of running at an unknown level.
 
 ## 5. Answer rule (only when a provider still asks)
 
