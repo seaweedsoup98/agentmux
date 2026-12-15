@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {assertProcessListIdle, removeLogin, resolveLogin, switchLogin as switchNativeAgy} from '../src/cli/native-accounts.js';
-import {claudeSlots} from '../src/cli/claude-accounts.js';
-import {assertClaudeCliIdle} from '../src/cli/claude-processes.js';
 import {agyEnvironment, chooseAgyLogin, selectedAgyLogin} from '../src/agy-login.js';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -29,39 +27,11 @@ test('Antigravity changes only native login storage and keeps the same workspace
     await rm(root,{recursive:true,force:true});
   }
 });
-test('Claude selects explicit slots A -> B -> C -> A by live email and organization',async()=>{
-  const rows=claudeSlots(JSON.stringify({sequence:[1,2,3],activeAccountNumber:3,accounts:{
-    1:{email:a.email,organizationUuid:'X'},2:{email:b.email,organizationUuid:'Y'},
-    3:{email:b.email,organizationUuid:'Z',token:'ignored'},
-  }}));
-  assert.equal(rows.length,3);
-  assert.ok(!JSON.stringify(rows).includes('ignored'));
-  assert.throws(()=>resolveLogin(rows,b.email),/distinct/);
-  assert.throws(()=>claudeSlots('{"accounts":{},"sequence":["--force"]}'),/Invalid/);
-  let active=rows[0];
-  const ops={list:async()=>rows,identity:async()=>active.identity,assertIdle:async()=>{},
-    switchTo:async(id:string)=>{active=resolveLogin(rows,id);return true;}};
-  for (const id of ['2','3','1']) assert.deepEqual(await switchNativeAgy(id,ops),{changed:true,id});
-  assert.equal(active,rows[0]);
-});
 test('Windows process guard blocks live native clients and unparseable output',()=>{
   assert.throws(()=>assertProcessListIdle('antigravity','"AGY.exe","123"'),/running/);
   assert.throws(()=>assertProcessListIdle('codex','"codex.exe","123"'),/running/);
   assert.throws(()=>assertProcessListIdle('antigravity',''),/idle/);
   assertProcessListIdle('antigravity','"Claude.exe","123"');
-});
-test('distinguishes Windows Desktop sessions from standalone Claude Code and stale registrations',async()=>{
-  const app={name:'Claude.exe',path:'C:\\Program Files\\WindowsApps\\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\\app\\Claude.exe',pid:100,parent:2,start:'123'};
-  const child={name:'claude.exe',path:'C:\\Local\\Claude-Data\\claude_pzs8sxrjxfjjc\\claude-code\\2.1.345\\a93061786b48\\claude.exe',pid:101,parent:100,start:'500'};
-  const entry={pid:101,entrypoint:'claude-desktop',procStart:'507'};
-  const meta=async()=>JSON.stringify(entry);
-  await assertClaudeCliIdle([app,child],meta);
-  for (const row of [{...child,path:null},{...child,path:'C:\\cli\\claude.exe'},{...child,parent:99},
-    {...child,start:'490'},{...child,name:'node.exe',path:'C:\\node.exe'}]) {
-    await assert.rejects(assertClaudeCliIdle([app,row],meta),/running/);
-  }
-  await assert.rejects(assertClaudeCliIdle([app,child],async()=>JSON.stringify({...entry,entrypoint:'cli'})),/running/);
-  await assert.rejects(assertClaudeCliIdle([app,child],async()=>''),/running/);
 });
 test('ambiguous identities cannot be selected even by id',()=>{
   assert.throws(()=>resolveLogin([a,{...a,id:'alias'}],a.id),/distinct/);

@@ -4,8 +4,11 @@ import { authorizeInBrowser, listPlanModels, OAuthError, revokeRefreshToken, typ
 import {
   CodexLoginError, CodexLoginStore, DEFAULT_LOGIN, LOGIN_ID, chooseCodexLogin, selectedCodexLogin, type PlanCredential,
 } from '../codex-login.js';
+import { profileKey } from '../discovery.js';
+import { usageKey } from '../provider-health.js';
 import { StateStore } from '../state.js';
 import { readSubscriptionIdentity } from '../usage.js';
+import { loginUsageView } from './native-accounts.js';
 import type { CliIo } from './types.js';
 
 /** `accounts enroll|saved|switch codex`. The default account is the Codex Desktop/CLI login in
@@ -13,7 +16,7 @@ import type { CliIo } from './types.js';
  * browser sign-in (Sign in with ChatGPT for open-source apps) and are stored with Windows DPAPI.
  * A switch only changes which login AgentMux's Codex workers use for their next turn. */
 
-export interface CodexAccountRow { id: string; email?: string; selected: boolean; status: string }
+export interface CodexAccountRow { id: string; email?: string; selected: boolean; status: string; usage?: ReturnType<typeof loginUsageView> }
 
 export interface CodexAccountDeps {
   store: CodexLoginStore;
@@ -25,6 +28,9 @@ export interface CodexAccountDeps {
   assertIdle(): Promise<void>;
   openBrowser(url: string): Promise<void>;
   authorize?: typeof authorizeInBrowser;
+  /** The Codex app login's plan usage as the last usage refresh read it. An AgentMux-signed-in
+   * account has no usage query, and its turns do not report one. */
+  appUsage?(): Promise<ReturnType<typeof loginUsageView>>;
 }
 
 const VERIFY_VALIDITY_MS = 10 * 60_000;
@@ -158,19 +164,25 @@ export function openWindowsBrowser(url: string): Promise<void> {
   });
 }
 
+/** The Desktop/CLI login itself, never an override. */
+function codexAppEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (/^(CODEX_HOME|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY)$/i.test(name)) delete env[name];
+  return env;
+}
+
 export function codexAccountDeps(executable: string): CodexAccountDeps {
   return {
     store: new CodexLoginStore(),
     selectionDir: dirname(new StateStore(process.env.AGENTMUX_STATE_PATH).path),
     async defaultIdentity() {
-      const env = { ...process.env };
-      // Read the Desktop/CLI login itself, never an override.
-      for (const name of Object.keys(env)) if (/^(CODEX_HOME|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY)$/i.test(name)) delete env[name];
-      const r = await readSubscriptionIdentity('codex', executable, env);
+      const r = await readSubscriptionIdentity('codex', executable, codexAppEnvironment());
       return r.identity;
     },
     assertIdle: () => assertNoCodexTurn(),
     openBrowser: openWindowsBrowser,
+    // Only what was read with that same login: a refresh under another CODEX_HOME is kept apart.
+    async appUsage() { return loginUsageView('codex', (await new StateStore(process.env.AGENTMUX_STATE_PATH).usage())[usageKey('codex', profileKey('codex', codexAppEnvironment()))]); },
   };
 }
 
@@ -190,6 +202,9 @@ export async function runCodexAccounts(action: 'saved' | 'enroll' | 'switch' | '
     return 0;
   }
   if (action === 'enroll') await enrollCodex(deps, io, args[1]);
-  printRows(io, json, await codexRows(deps));
+  const rows = await codexRows(deps);
+  const app = json ? await deps.appUsage?.().catch(() => undefined) : undefined;
+  if (app) rows[0].usage = app;
+  printRows(io, json, rows);
   return 0;
 }

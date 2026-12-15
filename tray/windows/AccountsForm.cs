@@ -14,23 +14,88 @@ namespace AgentMux.Tray
         public string Email { get; }
         public bool Selected { get; }
         public string Status { get; }
+        /// <summary>What is left of each plan window, as last seen for this login.</summary>
+        public string Usage { get; }
+        /// <summary>The smallest share left of any window, when one has a percentage.</summary>
+        public double? Lowest { get; }
+        /// <summary>When the sign-in itself lapses (Claude), in UTC.</summary>
+        public DateTime? LoginExpiresAt { get; }
 
-        public SavedAccount(string id, string email, bool selected, string status = null)
+        /// <summary>A sign-in that lapses within this long is shown with a warning.</summary>
+        internal static readonly TimeSpan ExpiryWarning = TimeSpan.FromDays(7);
+
+        public SavedAccount(string id, string email, bool selected, string status = null, Dictionary<string, object> usage = null, string loginExpiresAt = null)
         {
             Id = id ?? "";
             Email = email ?? "";
             Selected = selected;
             Status = status ?? "";
+            double? lowest;
+            Usage = UsageText(usage, out lowest);
+            Lowest = lowest;
+            if (DateTime.TryParse(loginExpiresAt, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var expires))
+                LoginExpiresAt = expires;
+        }
+
+        public bool IsDefault => string.Equals(Id, "default", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Signed out, or its sign-in lapses soon.</summary>
+        public bool NeedsSignIn(DateTime utcNow) =>
+            string.Equals(Status, "sign-in required", StringComparison.OrdinalIgnoreCase) ||
+            (LoginExpiresAt.HasValue && LoginExpiresAt.Value - utcNow <= ExpiryWarning);
+
+        /// <summary>"Sign-in expires in 3 days", or null while it is far off or unknown.</summary>
+        public string ExpiryWarningText(DateTime utcNow)
+        {
+            if (!LoginExpiresAt.HasValue || string.Equals(Status, "sign-in required", StringComparison.OrdinalIgnoreCase)) return null;
+            var left = LoginExpiresAt.Value - utcNow;
+            if (left > ExpiryWarning) return null;
+            if (left <= TimeSpan.Zero) return "Sign-in expired";
+            var days = (int)Math.Ceiling(left.TotalDays);
+            return days <= 1 ? "Sign-in expires today" : "Sign-in expires in " + days + " days";
+        }
+
+        /// <summary>"5h 16% left · Week 8% left"; a window whose period ended since is "reset"; an old
+        /// reading says when it was seen.</summary>
+        internal static string UsageText(Dictionary<string, object> usage, out double? lowest)
+        {
+            lowest = null;
+            var parts = new List<string>();
+            foreach (var w in J.List(usage, "windows"))
+            {
+                var name = string.Join(" ", new[] { J.Str(w, "poolLabel"), J.Str(w, "label") }.Where(x => !string.IsNullOrEmpty(x)));
+                var used = J.Num(w, "usedPercent");
+                if (used.HasValue)
+                {
+                    var left = Math.Max(0, Math.Min(100, 100 - used.Value));
+                    lowest = lowest.HasValue ? Math.Min(lowest.Value, left) : left;
+                    parts.Add(name + " " + left.ToString("0") + "% left");
+                }
+                else if (J.Str(w, "status") == "reset") parts.Add(name + " reset");
+            }
+            if (parts.Count == 0) return "Usage unknown";
+            var text = string.Join(" · ", parts);
+            var seen = J.Str(usage, "observedAt");
+            if (DateTime.TryParse(seen, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var utc) &&
+                DateTime.UtcNow - utc > TimeSpan.FromMinutes(15))
+                text += " · seen " + J.Ago(seen);
+            return text;
         }
 
         public string DisplayName => !string.IsNullOrEmpty(Email) ? Email : Id;
 
         public string Tag(string kind)
         {
-            if (string.Equals(Id, "default", StringComparison.OrdinalIgnoreCase)) return "Codex app (default)";
+            if (kind == "claude")
+            {
+                var tag = IsDefault ? "Claude Code login (default)" : "AgentMux login " + Id;
+                return LoginExpiresAt.HasValue ? tag + " · signed in until " + LoginExpiresAt.Value.ToLocalTime().ToString("yyyy-MM-dd") : tag;
+            }
+            if (IsDefault) return "Codex app (default)";
             if (string.Equals(Id, "windows", StringComparison.OrdinalIgnoreCase)) return "Windows";
             if (kind == "antigravity" && string.Equals(Id, "file", StringComparison.OrdinalIgnoreCase)) return "File login";
-            if (kind == "claude") return "Slot " + Id;
             return Id;
         }
 
@@ -45,11 +110,12 @@ namespace AgentMux.Tray
         private static readonly Color SoftBlue = Color.FromArgb(232, 240, 252);
         private static readonly Color Green = Color.FromArgb(0, 132, 100);
         private static readonly Color Amber = Color.FromArgb(159, 85, 6);
+        private static readonly Color Red = Color.FromArgb(185, 44, 53);
         private static readonly Color ListBg = Color.FromArgb(242, 245, 249);
         private static readonly Color ListSelectedBg = Color.FromArgb(215, 229, 252);
         private static readonly Regex LinkPattern = new Regex(@"https?://\S+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private const string SmokeCodexJson = "[{\"id\":\"default\",\"email\":\"app@example.invalid\",\"selected\":false,\"status\":\"ready\"},{\"id\":\"chatgpt-1\",\"email\":\"one@example.invalid\",\"selected\":true,\"status\":\"ready\"},{\"id\":\"chatgpt-2\",\"email\":\"two@example.invalid\",\"selected\":false,\"status\":\"ready\"}]";
+        private const string SmokeCodexJson = "[{\"id\":\"default\",\"email\":\"app@example.invalid\",\"selected\":false,\"status\":\"ready\"},{\"id\":\"chatgpt-1\",\"email\":\"one@example.invalid\",\"selected\":true,\"status\":\"ready\",\"usage\":{\"windows\":[{\"label\":\"5h\",\"usedPercent\":84},{\"label\":\"Week\",\"usedPercent\":97}]}},{\"id\":\"chatgpt-2\",\"email\":\"two@example.invalid\",\"selected\":false,\"status\":\"ready\",\"usage\":{\"observedAt\":\"2026-01-01T00:00:00Z\",\"windows\":[{\"label\":\"5h\",\"status\":\"reset\"},{\"label\":\"Week\",\"usedPercent\":40}]}}]";
         private readonly TrayContext _tray;
         private readonly string _kind;
         private readonly bool _smoke;
@@ -92,7 +158,7 @@ namespace AgentMux.Tray
             BackColor = Color.White;
             ForeColor = Ink;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(P(520), P(414));
+            ClientSize = new Size(P(520), P(470));
             KeyPreview = true;
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) Close(); };
 
@@ -134,32 +200,32 @@ namespace AgentMux.Tray
 
             _list.BackColor = ListBg;
             _list.DrawMode = DrawMode.OwnerDrawFixed;
-            _list.ItemHeight = P(43);
+            _list.ItemHeight = P(62);
             _list.AccessibleName = "Saved logins";
             _list.DrawItem += DrawAccountItem;
-            Place(_list, 20, 124, 480, 172);
+            Place(_list, 20, 124, 480, 228);
 
-            Place(_status, 20, 304, 388, 42);
+            Place(_status, 20, 360, 388, 42);
             _details.Text = "Details";
-            Place(_details, 415, 310, 85, 30);
+            Place(_details, 415, 366, 85, 30);
 
             _switch.Text = "Switch";
             _switch.BackColor = Blue;
             _switch.ForeColor = Color.White;
-            Place(_switch, 20, 358, 90, 36);
+            Place(_switch, 20, 414, 90, 36);
 
             _add.Text = "Add account";
-            Place(_add, 118, 358, 116, 36);
+            Place(_add, 118, 414, 116, 36);
 
             _remove.Text = "Remove";
-            Place(_remove, 242, 358, 90, 36);
+            Place(_remove, 242, 414, 90, 36);
 
             _reload.Text = "Reload";
-            Place(_reload, 340, 358, 74, 36);
+            Place(_reload, 340, 414, 74, 36);
 
             _close.Text = "Close";
             _close.DialogResult = DialogResult.Cancel;
-            Place(_close, 422, 358, 78, 36);
+            Place(_close, 422, 414, 78, 36);
             CancelButton = _close;
 
             _list.SelectedIndexChanged += (s, e) => Sync();
@@ -214,8 +280,19 @@ namespace AgentMux.Tray
             if (CanRemove("antigravity", agyWinActive[0]) || !CanSwitch(agyWinActive[1]) || !CanRemove("antigravity", agyWinActive[1]))
                 throw new InvalidOperationException("AGY file removal check failed");
 
+            var now = new DateTime(2026, 12, 15, 0, 0, 0, DateTimeKind.Utc);
+            var claude = ParseSavedAccounts("[{\"id\":\"default\",\"email\":\"code@example.invalid\",\"selected\":false,\"status\":\"ready\",\"loginExpiresAt\":\"2026-12-18T00:00:00Z\"}," +
+                "{\"id\":\"claude-1\",\"email\":\"one@example.invalid\",\"selected\":true,\"status\":\"ready\",\"loginExpiresAt\":\"2027-03-01T00:00:00Z\"}," +
+                "{\"id\":\"claude-2\",\"selected\":false,\"status\":\"sign-in required\"}]");
+            if (claude[0].ExpiryWarningText(now) != "Sign-in expires in 3 days" || CanSignInAgain("claude", claude[0], now) ||
+                claude[1].ExpiryWarningText(now) != null || CanSignInAgain("claude", claude[1], now) ||
+                !CanSignInAgain("claude", claude[2], now) || !CanRemove("claude", claude[2]) || CanRemove("claude", claude[0]))
+                throw new InvalidOperationException("Claude sign-in checks failed");
+            report.AppendLine("account claude tags=" + string.Join(" | ", claude.Select(a => a.Tag("claude").Split('·')[0].Trim())));
+
             _list.SelectedIndex = 1;
             report.AppendLine("accounts codex rows=" + _list.Items.Count + " ok");
+            foreach (SavedAccount account in _list.Items) report.AppendLine("account " + account.Id + " usage=" + account.Usage);
         }
 
         private int P(int n) => (int)Math.Round(n * DeviceDpi / 96.0);
@@ -263,7 +340,9 @@ namespace AgentMux.Tray
                     id,
                     J.Str(item, "email"),
                     J.Bool(item, "selected"),
-                    J.Str(item, "status")));
+                    J.Str(item, "status"),
+                    J.Obj(item, "usage"),
+                    J.Str(item, "loginExpiresAt")));
             }
             return rows;
         }
@@ -277,8 +356,16 @@ namespace AgentMux.Tray
 
         internal static bool CanSwitch(SavedAccount account) => account != null && !account.Selected;
 
+        /// <summary>A signed-out Claude login has no email to show, and can still go.</summary>
         internal static bool CanRemove(string kind, SavedAccount account) =>
-            account != null && !IsProtected(kind, account) && !string.IsNullOrEmpty(account.Email);
+            account != null && !IsProtected(kind, account) && (!string.IsNullOrEmpty(account.Email) || NormalizeKind(kind) == "claude");
+
+        /// <summary>AgentMux signs in only its own Claude and Codex logins again, never the app's own.</summary>
+        internal static bool CanSignInAgain(string kind, SavedAccount account, DateTime utcNow)
+        {
+            var k = NormalizeKind(kind);
+            return account != null && !account.IsDefault && (k == "claude" || k == "codex") && account.NeedsSignIn(utcNow);
+        }
 
         internal static string ConfirmMessage(string kind, string action, SavedAccount account)
         {
@@ -287,13 +374,16 @@ namespace AgentMux.Tray
             {
                 case "claude":
                     if (action == "switch")
-                        return "Switch Claude Code to " + target + "?" + Environment.NewLine + Environment.NewLine +
-                               "Restores this login from Claude's cswap backup for future sessions.";
+                        return "Use " + target + " for AgentMux's Claude workers?" + Environment.NewLine + Environment.NewLine +
+                               "Workers use it from their next turn and continue their conversations. Your Claude Code login is untouched.";
                     if (action == "add")
-                        return "Add a Claude Code account?" + Environment.NewLine + Environment.NewLine +
-                               "Saves your current login to cswap backup if needed, then opens your browser automatically to sign in.";
+                        return "Add a Claude account?" + Environment.NewLine + Environment.NewLine +
+                               "Opens your browser to sign in once with Claude. The login stays in AgentMux's own folder; your Claude Code login is untouched.";
+                    if (action == "again")
+                        return "Sign in to " + target + " again?" + Environment.NewLine + Environment.NewLine +
+                               "Opens your browser to sign in with the same Claude account. Your Claude Code login is untouched.";
                     return "Remove " + target + "?" + Environment.NewLine + Environment.NewLine +
-                           "Deletes this slot from Claude's cswap backup. Your active login stays signed in.";
+                           "Signs out and deletes this AgentMux login. Conversations and your Claude Code login stay.";
 
                 case "antigravity":
                     if (action == "switch")
@@ -309,6 +399,9 @@ namespace AgentMux.Tray
                     if (action == "switch")
                         return "Switch Codex to " + target + "?" + Environment.NewLine + Environment.NewLine +
                                "Changes AgentMux's local Codex selection only. Your Codex app login is untouched.";
+                    if (action == "again")
+                        return "Sign in to " + target + " again?" + Environment.NewLine + Environment.NewLine +
+                               "Opens your browser to sign in with the same ChatGPT account. Your Codex app login is untouched.";
                     if (action == "add")
                         return "Add a Codex account?" + Environment.NewLine + Environment.NewLine +
                                "Opens your browser automatically and stores credentials locally in AgentMux only. Your Codex app login is untouched.";
@@ -375,7 +468,7 @@ namespace AgentMux.Tray
             switch (kind)
             {
                 case "claude":
-                    return "Saved logins use Claude's cswap backup. Active logins stay protected.";
+                    return "Each extra login is signed in once and kept in AgentMux. Your Claude Code login stays untouched.";
                 case "antigravity":
                     return "Your Windows login stays protected. A second Google account uses AGY's file login.";
                 default:
@@ -406,6 +499,7 @@ namespace AgentMux.Tray
             var leftWidth = Math.Max(P(80), e.Bounds.Width - padX * 2 - badgeWidth);
             var primaryRect = new Rectangle(e.Bounds.X + padX, e.Bounds.Y + P(4), leftWidth, P(20));
             var tagRect = new Rectangle(e.Bounds.X + padX, e.Bounds.Y + P(23), leftWidth, P(16));
+            var usageRect = new Rectangle(e.Bounds.X + padX, e.Bounds.Y + P(40), e.Bounds.Width - padX * 2, P(17));
             var badgeRect = new Rectangle(e.Bounds.Right - padX - badgeWidth, e.Bounds.Y, badgeWidth, e.Bounds.Height);
 
             TextRenderer.DrawText(
@@ -424,17 +518,31 @@ namespace AgentMux.Tray
                 Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
+            TextRenderer.DrawText(
+                e.Graphics,
+                account.Usage,
+                _tagFont,
+                usageRect,
+                account.Lowest <= 0 ? Red : account.Lowest <= 10 ? Amber : Muted,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
             string badge = null;
             var badgeColor = Muted;
-            if (account.Selected)
+            var expiry = account.ExpiryWarningText(DateTime.UtcNow);
+            if (!string.IsNullOrEmpty(account.Status) && !string.Equals(account.Status, "ready", StringComparison.OrdinalIgnoreCase))
+            {
+                badge = account.Selected ? "Current · " + account.Status : account.Status;
+                badgeColor = Amber;
+            }
+            else if (expiry != null)
+            {
+                badge = expiry;
+                badgeColor = Amber;
+            }
+            else if (account.Selected)
             {
                 badge = "Current";
                 badgeColor = Green;
-            }
-            else if (!string.IsNullOrEmpty(account.Status) && !string.Equals(account.Status, "ready", StringComparison.OrdinalIgnoreCase))
-            {
-                badge = account.Status;
-                badgeColor = Amber;
             }
             else if (IsProtected(_kind, account))
             {
@@ -462,6 +570,7 @@ namespace AgentMux.Tray
 
             _list.Enabled = !_busy;
             _switch.Enabled = ready && CanSwitch(selected);
+            _add.Text = CanSignInAgain(_kind, selected, DateTime.UtcNow) ? "Sign in again" : "Add account";
             _add.Enabled = ready;
             _remove.Enabled = ready && CanRemove(_kind, selected);
             _reload.Enabled = ready;
@@ -539,7 +648,10 @@ namespace AgentMux.Tray
         private async Task EnrollAsync()
         {
             if (_smoke || _busy || StopRequested() || _tray?.Cli == null) return;
-            if (!DialogHost.ShowOwnedConfirm(this, "Add account", ConfirmMessage(_kind, "add", null), "Continue", MessageBoxIcon.Question))
+            // With a login selected that needs it, the same button signs that login in again.
+            var again = CanSignInAgain(_kind, SelectedAccount, DateTime.UtcNow) ? SelectedAccount : null;
+            if (!DialogHost.ShowOwnedConfirm(this, again != null ? "Sign in again" : "Add account",
+                    ConfirmMessage(_kind, again != null ? "again" : "add", again), "Continue", MessageBoxIcon.Question))
                 return;
             if (_busy || StopRequested()) return;
 
@@ -547,15 +659,17 @@ namespace AgentMux.Tray
                 "Waiting for browser sign-in (up to 7 minutes)…",
                 async () =>
                 {
-                    var result = await _tray.Cli.RunAsync(TimeSpan.FromMinutes(7), "accounts", "enroll", _kind);
+                    var result = again != null
+                        ? await _tray.Cli.RunAsync(TimeSpan.FromMinutes(7), "accounts", "enroll", _kind, again.Id)
+                        : await _tray.Cli.RunAsync(TimeSpan.FromMinutes(7), "accounts", "enroll", _kind);
                     if (StopRequested()) return;
                     if (result.TimedOut || result.ExitCode != 0)
                         throw new InvalidOperationException(FormatError(result, redactLinks: true));
 
                     Changed = true;
-                    await LoadCoreAsync(SelectedAccount?.Id);
+                    await LoadCoreAsync(again?.Id ?? SelectedAccount?.Id);
                     if (StopRequested()) return;
-                    SetStatus("Account added.", Green);
+                    SetStatus(again != null ? "Signed in again." : "Account added.", Green);
                 });
         }
 
@@ -571,7 +685,9 @@ namespace AgentMux.Tray
                 "Removing saved login…",
                 async () =>
                 {
-                    var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(60), "accounts", "remove", _kind, account.Id, account.Email, "--json");
+                    var result = string.IsNullOrEmpty(account.Email)
+                        ? await _tray.Cli.RunAsync(TimeSpan.FromSeconds(60), "accounts", "remove", _kind, account.Id, "--json")
+                        : await _tray.Cli.RunAsync(TimeSpan.FromSeconds(60), "accounts", "remove", _kind, account.Id, account.Email, "--json");
                     if (StopRequested()) return;
                     if (result.TimedOut || result.ExitCode != 0)
                         throw new InvalidOperationException(FormatError(result, redactLinks: false));

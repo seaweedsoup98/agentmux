@@ -122,13 +122,15 @@ export async function setupClaudeStatusline(p: Prompter, ctx: InstallContext, wa
   if (/your own statusline/.test(check.detail)) {
     return { item: 'Claude quota', status: 'skipped', detail: 'your Claude Code statusline runs its own command; to track Claude quota, also pipe its stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet', ctx.launch) + '` from that script' };
   }
-  // Quota seen in a past worker run counts as tracked; an explicit --claude-statusline still sets the feed.
+  // Quota Claude Code reported (its usage query, a worker run) counts as tracked; an explicit
+  // --claude-statusline still sets the feed.
   if (claude.usage.state === 'tracked' && want !== true) return undefined;
   let consent: boolean | undefined = want;
   if (consent === undefined && p.interactive) {
-    output.write('\nClaude has no quota API. Claude Code passes plan usage (Pro/Max) to its statusline command, so AgentMux can\n' +
-      'track it if the statusline runs AgentMux. This sets "statusLine" in your Claude Code settings.json (a backup is kept);\n' +
-      'the status line then shows model, context and plan usage. Undo with `' + agentmuxCommand('usage claude-statusline remove', ctx.launch) + '`.\n');
+    output.write('\nThis Claude Code did not report plan usage to AgentMux; updating Claude Code fixes that. Claude Code also\n' +
+      'passes plan usage (Pro/Max) to its statusline command, so AgentMux can track it if the statusline runs AgentMux.\n' +
+      'This sets "statusLine" in your Claude Code settings.json (a backup is kept); the status line then shows model,\n' +
+      'context and plan usage. Undo with `' + agentmuxCommand('usage claude-statusline remove', ctx.launch) + '`.\n');
     consent = yes(await p.ask('Set the Claude Code statusline? [y/N] ', 'n'));
   }
   if (!consent) return { item: 'Claude quota', status: 'skipped', detail: 'not tracked until a Claude worker runs; set it up later with `' + agentmuxCommand('usage claude-statusline install', ctx.launch) + '`' };

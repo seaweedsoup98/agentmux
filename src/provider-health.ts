@@ -1,7 +1,7 @@
 import { checkProvider, loginHint, type ProviderHealth } from './doctor.js';
 import { discoverExecutable, profileKey } from './discovery.js';
 import { classifyFailure, makeFailure } from './compatibility.js';
-import { CLAUDE_USAGE_SETUP, normalizeUsage } from './usage.js';
+import { CLAUDE_USAGE_SETUP, currentUsage, mergeUsageWindow, usageWindowEnded } from './usage.js';
 import { transportFor, type AgentRegistry, type AgentTransportKind, type RegisteredAgent } from './agents.js';
 import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure, type ProviderName, type UsageSnapshot } from './types.js';
 
@@ -15,6 +15,9 @@ export interface RuntimeProviderHealth extends ProviderHealth {
   usageNote?: string;
   /** What the user can do to get quota data, when none is observed. */
   usageSetup?: string;
+  /** How the agent's own usage query answered on this refresh (Claude): it works, this CLI version
+   * has none, or the login has no plan limits. Absent when it was not asked or did not answer. */
+  usageQuery?: 'supported' | 'unsupported' | 'unavailable';
   defaultModel?: string;
   registered?: boolean;
   enabled?: boolean;
@@ -98,7 +101,7 @@ export class ProviderRegistry {
       const health = await this.inspect(provider, options);
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
-      const usage = normalizeUsage(quota[usageKey(provider)]);
+      const usage = currentUsage(quota[usageKey(provider)]);
       const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
       const entry = agentRegistry?.agents[provider];
       const blocked = blocks.some(b => b.failure.scope === 'provider');
@@ -177,16 +180,48 @@ export function blockAsPreflight(block: ProviderBlock): ProviderFailure {
   return { ...block.failure, phase: 'preflight', safeToRetry: true, retryAt: block.until,
     message: 'Provider temporarily blocked: ' + block.failure.code + '. ' + block.failure.message };
 }
-/** Merge a snapshot into the stored quota (StateStore.updateUsage). */
-export function rememberUsage(store: Record<string, UsageSnapshot>, snapshot: UsageSnapshot, profile?: string): void {
+/** Merge a snapshot into the stored quota (StateStore.updateUsage).
+ *
+ * `profile` is a config directory, which can be signed in to another account later. `account` is
+ * the scope of the login that was confirmed for this observation (nativeDefaultUsageScope). When it
+ * is known, the account's own entry is merged and the profile shows that entry, so a switch never
+ * carries one account's quota into another's. */
+export function rememberUsage(store: Record<string, UsageSnapshot>, snapshot: UsageSnapshot, profile = profileKey(snapshot.provider), account?: string): void {
   const k = usageKey(snapshot.provider, profile);
-  const previous = store[k];
-  const windows = new Map<string, UsageSnapshot['windows'][number]>();
-  if (snapshot.provider === 'claude' && previous) {
-    for (const w of previous.windows) if (!w.resetsAt || Date.parse(w.resetsAt) > Date.now()) windows.set(w.pool + ':' + w.window, {...w, observedAt:w.observedAt??previous.observedAt});
+  // An isolated profile is pinned to one login, so its own scope (id:key) already names the account.
+  const scope = account ?? (profile.includes(':') ? profile : undefined);
+  if (snapshot.provider !== 'claude') {
+    store[k] = { ...snapshot, windows: snapshot.windows.map(w => ({ ...w, observedAt: w.observedAt ?? snapshot.observedAt })).slice(-16) };
+    if (account) store[usageKey(snapshot.provider, account)] = store[k];
+  } else if (scope) {
+    const accountKey = usageKey('claude', scope);
+    store[k] = store[accountKey] = mergeClaudeUsage(store[accountKey], snapshot, true);
+  } else {
+    // Once logins of this profile were identified, its entry may belong to any of them.
+    const identified = Object.keys(store).some(id => id.startsWith(JSON.stringify(['claude', profile + ':native:']).slice(0, -2)));
+    store[k] = mergeClaudeUsage(identified ? undefined : store[k], snapshot, false);
   }
-  for (const w of snapshot.windows) windows.set(w.pool + ':' + w.window, {...w,observedAt:w.observedAt??snapshot.observedAt});
-  store[k] = { ...snapshot, windows: [...windows.values()].slice(-16) };
   const ids = Object.keys(store).sort((a,b) => store[a].observedAt.localeCompare(store[b].observedAt));
   for (const id of ids.slice(0, Math.max(0,ids.length - 24))) delete store[id];
+}
+
+/** After a login change the profile's entry still shows the previous account, so it goes until the
+ * new login is observed. Each account keeps its own entry. */
+export function forgetProfileUsage(store: Record<string, UsageSnapshot>, provider: ProviderName, profile = profileKey(provider)): void {
+  delete store[usageKey(provider, profile)];
+}
+
+/** Claude reports one window at a time, and its stream events often have no percentage. */
+function mergeClaudeUsage(previous: UsageSnapshot | undefined, snapshot: UsageSnapshot, sameAccount: boolean, now = Date.now()): UsageSnapshot {
+  const live = (s: UsageSnapshot) => s.windows.map(w => ({ ...w, observedAt: w.observedAt ?? s.observedAt })).filter(w => !usageWindowEnded(w, now));
+  const windows = new Map((previous ? live(previous) : []).map(w => [w.pool + ':' + w.window, w]));
+  // An idle session's statusline can still report a period that is over; it never replaces a live one.
+  for (const w of live(snapshot)) {
+    const id = w.pool + ':' + w.window, known = windows.get(id);
+    windows.set(id, known && sameAccount ? mergeUsageWindow(known, w) : w);
+  }
+  const merged = [...windows.values()].slice(-16);
+  // A kept percentage keeps its own time, so freshness is the age of what is shown.
+  const observedAt = merged.map(w => w.observedAt).sort().at(-1) ?? snapshot.observedAt;
+  return { ...snapshot, observedAt, windows: merged };
 }

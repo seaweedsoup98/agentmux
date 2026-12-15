@@ -70,13 +70,37 @@ function usableOverride(path: string | undefined): string | undefined {
   } catch { return undefined; }
 }
 /** Scope observations to the execution profile, not globally across homes. Never hash credentials. */
+/** The official endpoint is the one used when none is set. The Claude desktop app sets it in the
+ * processes it starts, so set or not, it names the same login. */
+const OFFICIAL_BASE_URL: Record<string, RegExp> = { ANTHROPIC_BASE_URL: /^https:\/\/api\.anthropic\.com\/?$/i };
+
+/** Whether this variable only names the endpoint used when none is set. */
+export function officialEndpoint(name: string, value: string | undefined): boolean {
+  return value !== undefined && OFFICIAL_BASE_URL[name.toUpperCase()]?.test(value.trim()) === true;
+}
+
 export function profileKey(provider: ProviderName, env = process.env): string {
+  return profileHash(provider, env, false);
+}
+
+/** The key AgentMux 0.8.0 and earlier gave the same profile, when the official endpoint was set and so
+ * the key differs: a worker started then still resumes. */
+export function legacyProfileKey(provider: ProviderName, env = process.env): string | undefined {
+  const legacy = profileHash(provider, env, true);
+  return legacy !== profileKey(provider, env) ? legacy : undefined;
+}
+
+function profileHash(provider: ProviderName, env: NodeJS.ProcessEnv, keepOfficial: boolean): string {
   const keys = provider === 'codex' ? ['CODEX_HOME','OPENAI_BASE_URL','OPENAI_API_KEY']
     : provider === 'claude' ? ['CLAUDE_CONFIG_DIR','ANTHROPIC_BASE_URL','ANTHROPIC_API_KEY','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX']
     : ['GEMINI_CONFIG_DIR','GEMINI_API_KEY','GOOGLE_API_KEY'];
+  const value = (k: string) => {
+    const v = envValue(env, k);
+    return !keepOfficial && officialEndpoint(k, v) ? undefined : v;
+  };
   return createHash('sha256').update(JSON.stringify([
     provider, envValue(env,'HOME') ?? envValue(env,'USERPROFILE') ?? homedir(),
     usableOverride(envValue(env, OVERRIDES[provider])) ?? '',
-    ...keys.map(k => /KEY|TOKEN/.test(k) ? Boolean(envValue(env,k)) : envValue(env,k) ?? ''),
+    ...keys.map(k => /KEY|TOKEN/.test(k) ? Boolean(envValue(env,k)) : value(k) ?? ''),
   ])).digest('hex').slice(0,24);
 }

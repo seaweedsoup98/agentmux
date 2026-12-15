@@ -34,6 +34,8 @@ namespace AgentMux.Tray
         private bool _exiting;
         private bool _refreshAllRunning;
         private bool _updateRunning;
+        private Task _connect = Task.CompletedTask;
+        private string _connectResult;
         private Task _activeRefresh;
         private bool _activeRefreshHasUsage;
         private bool _queuedRefresh;
@@ -160,7 +162,12 @@ namespace AgentMux.Tray
                             bitmap.Save(_smokeLog + "." + name + ".png", System.Drawing.Imaging.ImageFormat.Png);
                         }
                         report.AppendLine("window " + name + " ok " + form.ClientSize.Width + "x" + form.ClientSize.Height);
-                        if (form is AgentsForm agents) agents.CheckSelections(report);
+                        if (form is Dashboard dashboard) await CheckClaudeUsage(dashboard, report);
+                        if (form is AgentsForm agents)
+                        {
+                            agents.CheckSelections(report);
+                            if (J.Bool(Snapshot, "smokeAccountChanged")) await agents.AccountChanged();
+                        }
                         if (form is AccountsForm accounts) accounts.CheckSmoke(report);
                         form.Close();
                     }
@@ -175,6 +182,19 @@ namespace AgentMux.Tray
             catch { /* the exit code still reports the result */ }
             ExitCode = Snapshot != null && windowsOk ? 0 : 1;
             ExitThread();
+        }
+
+        /// <summary>Connect is clicked only when the snapshot says smokeConnect, which only the fake CLI of
+        /// scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
+        private async Task CheckClaudeUsage(Dashboard dashboard, StringBuilder report)
+        {
+            var click = J.Str(Snapshot, "smokeConnect") != null;
+            dashboard.CheckClaudeUsage(report, click);
+            if (!click) return;
+            await _connect;
+            dashboard.Render();
+            report.AppendLine("connect result=" + (_connectResult ?? "cancelled"));
+            dashboard.CheckClaudeUsage(report);
         }
 
         private string DescribeForSmoke()
@@ -457,6 +477,64 @@ namespace AgentMux.Tray
             {
                 _updateRunning = false;
             }
+        }
+
+        public bool Connecting => !_connect.IsCompleted;
+        public bool CanConnect => _cli != null && !_exiting && !Connecting;
+
+        public void ConnectClaudeUsage()
+        {
+            if (!CanConnect) return;
+            _panel?.Close();
+            _connect = ConnectClaudeUsageAsync();
+        }
+
+        /// <summary>After the user confirms, runs `usage claude-statusline install`, which leaves any status line
+        /// of the user's own alone, then reads the snapshot again and says what it shows.</summary>
+        private async Task ConnectClaudeUsageAsync()
+        {
+            const string title = "AgentMux — Claude usage";
+            _connectResult = null;
+            var confirmed = _smokeLog != null
+                ? J.Str(Snapshot, "smokeConnect") == "confirm"
+                : _dialogs.Confirm(null, title,
+                    "Connect Claude Code usage?" + Environment.NewLine + Environment.NewLine +
+                    "Adds a status line to Claude Code's settings so AgentMux can read your plan usage. " +
+                    "A status line you already have is never replaced.",
+                    "Connect", MessageBoxIcon.Question);
+            if (!confirmed || _exiting) return;
+            var install = await _cli.RunAsync(TimeSpan.FromSeconds(60), "usage", "claude-statusline", "install");
+            if (_exiting) return;
+            await RefreshAsync(true);
+            if (_exiting) return;
+
+            // The fresh snapshot decides; the exit code alone does not show whose status line is set.
+            var usage = J.Obj(TrayModel.Provider(Snapshot, "claude"), "usage");
+            var setup = LastError == null ? J.Str(usage, "setup", "status") : null;
+            string text;
+            var icon = MessageBoxIcon.Warning;
+            if (setup == "conflict")
+            {
+                _connectResult = "Your own status line was left unchanged";
+                text = TrayModel.OwnStatusLine(usage);
+            }
+            else if (install.TimedOut || install.ExitCode != 0)
+            {
+                _connectResult = "Could not connect Claude usage";
+                text = install.ErrorMessage;
+            }
+            else if (setup == "installed")
+            {
+                _connectResult = "Claude usage is connected";
+                text = "Percentages appear after Claude Code's next reply.";
+                icon = MessageBoxIcon.Information;
+            }
+            else
+            {
+                _connectResult = "Could not confirm the connection";
+                text = LastError ?? "AgentMux could not read Claude Code's status line setting. Choose Refresh to check again.";
+            }
+            if (_smokeLog == null) _dialogs.ShowMessage(null, title, _connectResult, text, icon);
         }
 
         public async Task RefreshAllAsync()

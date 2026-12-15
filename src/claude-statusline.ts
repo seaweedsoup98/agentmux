@@ -1,7 +1,7 @@
-/** Claude has no quota API. Claude Code passes its plan rate limits (Pro/Max) to the statusline
- * command on stdin, so a statusline that runs `agentmux usage capture-claude` keeps AgentMux's
- * Claude quota current. AgentMux sets one up only when asked and only when none exists; an
- * existing statusline is left alone (the user adds one pipe to it). */
+/** For a Claude Code too old for its usage query (readClaudeUsage). Claude Code passes its plan rate
+ * limits (Pro/Max) to the statusline command on stdin, so a statusline that runs `agentmux usage
+ * capture-claude` keeps AgentMux's Claude quota current. AgentMux sets one up only when asked and
+ * only when none exists; an existing statusline is left alone (the user adds one pipe to it). */
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,21 @@ const CAPTURE = /\busage\s+capture-claude\b/;
 /** The command AgentMux sets: one program ending in `usage capture-claude`, nothing chained to it. */
 const OWN = /\busage\s+capture-claude\s*$/;
 const SHELL = /[|;&<>`\r\n]|\$\(/;
-const isOwn = (command: string) => OWN.test(command) && !SHELL.test(command);
+const isOwn = (command: string) => OWN.test(command) && !SHELL.test(command) && startsAgentmux(command.replace(OWN, ''));
+
+/** Whether the command starts AgentMux itself, in a form AgentMux writes (resolveRuntimeSpec): Node with
+ * its index.js, npx with its package, or `agentmux`. A script of the user's that only takes
+ * `usage capture-claude` as its last arguments is theirs. */
+function startsAgentmux(launch: string): boolean {
+  const parts = [...launch.matchAll(/"((?:\\"|[^"])*)"|(\S+)/g)].map((m) => m[1] ?? m[2]!);
+  const name = (part = '') => part.split(/[\\/]/).pop()!.toLowerCase().replace(/\.(?:exe|cmd)$/, '');
+  const [program, ...args] = parts;
+  if (name(program) === 'agentmux') return args.length === 0;
+  if (name(program) === 'npx') return isPackage(args);
+  if (name(program) !== 'node' && program !== process.execPath) return false;
+  return name(args[0]) === 'npx-cli.js' ? isPackage(args.slice(1)) : args.length === 1 && name(args[0]) === 'index.js';
+}
+const isPackage = (args: string[]) => args.length === 2 && args[0] === '-y' && /(?:^|\/)agentmux(?:@[^/]*)?$/.test(args[1]!);
 
 export function claudeSettingsFile(homeDir = homedir()): string {
   const base = process.env.CLAUDE_CONFIG_DIR || join(homeDir, '.claude');
@@ -33,6 +47,20 @@ export async function claudeStatuslineState(homeDir?: string): Promise<{ command
   const { settings } = await readSettingsText(claudeSettingsFile(homeDir));
   const command = typeof settings?.statusLine?.command === 'string' ? settings.statusLine.command : undefined;
   return { ...(command ? { command } : {}), capturing: Boolean(command && CAPTURE.test(command)) };
+}
+
+/** missing: no statusline is set. installed: the one set feeds AgentMux (its own, or the user's with the
+ * pipe). conflict: the user's own, which does not. unknown: settings.json cannot be read. */
+export type ClaudeStatuslineStatus = 'missing' | 'installed' | 'conflict' | 'unknown';
+
+/** Read from settings.json on every call and never written: only `installClaudeStatusline` changes it. */
+export async function claudeStatuslineStatus(homeDir?: string): Promise<ClaudeStatuslineStatus> {
+  try {
+    const { settings } = await readSettingsText(claudeSettingsFile(homeDir));
+    const line = settings?.statusLine;
+    if (line === undefined || line === null) return 'missing';
+    return line.type === 'command' && typeof line.command === 'string' && CAPTURE.test(line.command) ? 'installed' : 'conflict';
+  } catch { return 'unknown'; }
 }
 
 /** Quote for the shell Claude Code runs the statusline with (bash, or cmd on some Windows setups). */

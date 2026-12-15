@@ -208,6 +208,36 @@ export function isBlockedFailure(f: ProviderFailure): boolean {
   return !['PROVIDER_FAILED','PROTOCOL_MISMATCH','EXECUTION_TIMEOUT','EXECUTION_UNKNOWN'].includes(f.code);
 }
 
+const CLAUDE_WINDOW = /^[a-z][a-z0-9_]{0,39}$/;
+
+/** One window of a Claude rate_limit_event: utilization is the fraction of the window used (above 1
+ * when usage runs past the cap), resetsAt is in epoch seconds. */
+function claudeWindow(name: string, raw: Obj): UsageWindow {
+  const status = string(raw.status);
+  const utilization = number(raw.utilization);
+  const resetsAt = iso(raw.resetsAt ?? raw.resets_at);
+  return {
+    pool: 'claude', window: name,
+    ...(status ? { status } : {}),
+    ...(utilization !== undefined && utilization >= 0 ? { usedPercent: Math.min(100, Math.round(utilization * 10_000) / 100) } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+  };
+}
+
+/** Newer Claude Code lists every plan window in unifiedWindows, each with its own utilization, on
+ * every event. The top-level fields describe only the window that limits now and carry utilization
+ * only near a limit; older versions send nothing else. */
+function claudeStreamWindows(info: Obj): UsageWindow[] {
+  const windows = new Map<string, UsageWindow>();
+  for (const [name, raw] of Object.entries(object(info.unifiedWindows ?? info.unified_windows) ?? {})) {
+    const w = object(raw);
+    if (w && CLAUDE_WINDOW.test(name)) windows.set(name, claudeWindow(name, w));
+  }
+  const limiting = string(info.rateLimitType ?? info.rate_limit_type);
+  if (!windows.size || (limiting && !windows.has(limiting))) windows.set(limiting ?? 'unknown', claudeWindow(limiting ?? 'unknown', info));
+  return [...windows.values()].slice(0, 8);
+}
+
 /** Capture only documented identity and assistant output, never raw tool input/transcripts. */
 export function observeProviderLine(provider: ProviderName, line: string): {
   sessionId?: string; response?: string; append?: boolean; toolActivity?: boolean; usage?: UsageSnapshot;
@@ -225,17 +255,8 @@ export function observeProviderLine(provider: ProviderName, line: string): {
     if (e.type === 'system' && e.subtype === 'init') return { sessionId: string(e.session_id) };
     if (e.type === 'rate_limit_event') {
       const info = object(e.rate_limit_info ?? e.rateLimitInfo);
-      if (info) {
-        const status = string(info.status);
-        const utilization = number(info.utilization);
-        const window: UsageWindow = {
-          pool: 'claude', window: string(info.rateLimitType ?? info.rate_limit_type) ?? 'unknown',
-          ...(status ? { status } : {}),
-          ...(utilization !== undefined && utilization >= 0 && utilization <= 1 ? { usedPercent: utilization * 100 } : {}),
-          ...(iso(info.resetsAt ?? info.resets_at) ? { resetsAt: iso(info.resetsAt ?? info.resets_at) } : {}),
-        };
-        return { usage: { provider, source: 'claude-stream', observedAt: new Date().toISOString(), windows: [window] } };
-      }
+      const windows = info ? claudeStreamWindows(info) : [];
+      if (windows.length) return { usage: { provider, source: 'claude-stream', observedAt: new Date().toISOString(), windows } };
     }
     if (e.type === 'assistant' && !e.error) {
       const content = object(e.message)?.content;

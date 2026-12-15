@@ -17,6 +17,9 @@ export function windowLabel(window: string, durationMinutes?: number | null): st
   }
   const named = WINDOW_NAMES[window];
   if (named) return named;
+  // Claude's weekly limit of one model (seven_day_opus).
+  const scoped = /^seven_day_([a-z0-9_]+)$/.exec(window);
+  if (scoped) return 'Week · ' + scoped[1].replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
   if (durationMinutes) {
     const m = Math.round(durationMinutes);
     if (m >= 1440 && m % 1440 === 0) return m / 1440 + 'd';

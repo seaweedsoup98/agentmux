@@ -2,23 +2,29 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import lockfile from 'proper-lockfile';
 import { parseAgentKind } from '../agent-catalog.js';
+import { agyEnvironment, type AgyLogin } from '../agy-login.js';
 import { runCommand } from '../command.js';
 import { discoverExecutable } from '../discovery.js';
+import { currentUsage, readAgyUsage } from '../usage.js';
+import { poolLabel, windowLabel } from '../usage-labels.js';
 import { agyAccounts } from './agy-accounts.js';
-import { claudeAccounts } from './claude-accounts.js';
+import { claudeAccountDeps, runClaudeAccounts } from './claude-accounts.js';
 import { codexAccountDeps, runCodexAccounts } from './codex-accounts.js';
-import { verifyClaudeIdle } from './claude-processes.js';
-import type { ProviderName } from '../types.js';
+import type { ProviderName, UsageSnapshot } from '../types.js';
 import type { CliIo } from './types.js';
 
-export interface SavedLogin { id: string; identity: string; email: string }
+export interface SavedLogin { id: string; identity: string; email: string; organization?: string }
 export interface LoginOps {
   list(): Promise<SavedLogin[]>;
+  /** The plan usage last known for a saved login, read without switching to it. */
+  usage?(login: SavedLogin): Promise<UsageSnapshot | undefined>;
   identity(): Promise<string | undefined>;
   assertIdle(): Promise<void>;
   switchTo(id: string): Promise<boolean>;
   remove(id: string): Promise<void>;
   enroll(io: CliIo, address?: string): Promise<void>;
+  /** The live login is no longer the one before the switch. */
+  loginChanged?(): Promise<void>;
 }
 
 export function resolveLogin(rows: SavedLogin[], selector: string) {
@@ -41,7 +47,13 @@ export async function switchLogin(selector: string, ops: Omit<LoginOps, 'enroll'
   await ops.assertIdle();
   const ok = await ops.switchTo(target.id).catch(() => false);
   const after = await ops.identity().catch(() => undefined);
-  if (ok && after === target.identity) return { changed: true, id: target.id };
+  // Also when the new login is wrong or unreadable: what was shown for the old one no longer holds.
+  // A failure here must not skip the rollback below.
+  const uncleared = after !== before && await ops.loginChanged?.().then(() => false, () => true);
+  if (ok && after === target.identity) {
+    if (uncleared) throw new Error('Login switched, but the previous login\'s usage could not be cleared. It may show until the next Claude run.');
+    return { changed: true, id: target.id };
+  }
   if (after !== before) {
     // Never write over a newly started client or a reassigned slot.
     const saved = await ops.list();
@@ -82,10 +94,9 @@ export function assertProcessListIdle(provider: Exclude<ProviderName,'claude'>, 
   }
 }
 
-async function verifyIdle(provider: ProviderName) {
+async function verifyIdle(provider: Exclude<ProviderName, 'claude'>) {
   const limit = 2 * 1024 * 1024;
   if (!process.env.SystemRoot) throw new Error('Cannot locate Windows process tools.');
-  if (provider === 'claude') return verifyClaudeIdle(process.env.SystemRoot);
   const r = await runCommand(join(process.env.SystemRoot, 'System32', 'tasklist.exe'), ['/FO','CSV','/NH'],
     {timeoutMs: 10000, maxOutput: limit});
   if (r.exitCode !== 0 || r.timedOut || r.stdout.length >= limit - 2) throw new Error('Cannot inspect Windows processes.');
@@ -104,19 +115,36 @@ async function withSelectionLock<T>(provider: ProviderName, run: (executable: st
   finally { await release(); }
 }
 
-export async function withLoginOps<T>(provider: Exclude<ProviderName, 'codex'>, run: (ops: LoginOps) => Promise<T>): Promise<T> {
+/** A saved login's plan windows for the accounts list: what is left of each, as last seen. */
+export function loginUsageView(provider: ProviderName, snapshot: UsageSnapshot | undefined) {
+  const usage = currentUsage(snapshot);
+  if (!usage) return undefined;
+  // Windows are kept as they arrive: the list is as old as its oldest percentage.
+  const seen = usage.windows.filter(w => w.usedPercent !== undefined).map(w => w.observedAt ?? usage.observedAt).sort()[0];
+  return {
+    observedAt: seen ?? usage.observedAt,
+    windows: usage.windows.map(w => ({
+      label: windowLabel(w.window, w.durationMinutes), poolLabel: poolLabel(provider, w.pool),
+      usedPercent: w.usedPercent ?? null, resetsAt: w.resetsAt ?? null, status: w.status ?? null,
+    })),
+  };
+}
+
+export async function withLoginOps<T>(provider: 'antigravity', run: (ops: LoginOps) => Promise<T>): Promise<T> {
   return withSelectionLock(provider, async executable => {
-    const idle = () => verifyIdle(provider);
-    return provider === 'antigravity' ? run(agyAccounts(executable, idle)) : run(claudeAccounts(executable, idle));
+    // Each agy login answers for itself, the one not selected included.
+    return run({...agyAccounts(executable, () => verifyIdle(provider)),
+      usage: async login => (await readAgyUsage(executable, 8000, homedir(), agyEnvironment(login.id as AgyLogin))).snapshot});
   });
 }
 
 export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 'remove', args: string[], json: boolean, io: CliIo, address?: string) {
   const provider = parseAgentKind(args[0]);
   if (address && provider !== 'claude') throw new Error('--email is only supported for Claude Code.');
-  // Codex keeps the Codex app login as is and adds AgentMux's own signed-in accounts beside it.
+  // Codex and Claude keep the app's own login as is and add AgentMux's own signed-in accounts beside it.
   if (provider === 'codex') return withSelectionLock(provider, executable => runCodexAccounts(action, args, json, io, codexAccountDeps(executable)));
-  if (action === 'enroll' && args[1] !== undefined) throw new Error('An account ID is only accepted for Codex.');
+  if (provider === 'claude') return withSelectionLock(provider, executable => runClaudeAccounts(action, args, json, io, claudeAccountDeps(executable), address));
+  if (action === 'enroll' && args[1] !== undefined) throw new Error('An account ID is only accepted for Codex and Claude.');
   return withLoginOps(provider, async ops => {
     if (action === 'remove') {
       await removeLogin(args[1], args[2], ops);
@@ -133,7 +161,11 @@ export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 
     }
     const rows = await ops.list();
     const current = await ops.identity();
-    const list = rows.map(({id, email, identity}) => ({id, email, selected: identity === current}));
+    const usage = json && ops.usage ? await Promise.all(rows.map(row => ops.usage!(row).catch(() => undefined))) : [];
+    const list = rows.map(({id, email, identity}, i) => {
+      const left = loginUsageView(provider, usage[i]);
+      return {id, email, selected: identity === current, ...(left ? {usage: left} : {})};
+    });
     io.stdout(json ? JSON.stringify(list, null, 2) + '\n' : list.length ?
       list.map(r => (r.selected ? '* ' : '  ') + r.id + '  ' + r.email).join('\n') + '\n' :
       'No saved sign-ins. Run agentmux accounts enroll ' + args[0] + '.\n');

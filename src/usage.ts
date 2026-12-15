@@ -8,7 +8,9 @@ import type { ProviderName, UsageSnapshot, UsageWindow } from './types.js';
 import { agentmuxCommand } from './install/launch.js';
 
 type Obj = Record<string,unknown>;
-export interface UsageProbe { snapshot?: UsageSnapshot; note?: string }
+/** `query`: why no quota came back, when it is lasting. unsupported: this version of the agent's
+ * CLI has no usage query. unavailable: the login has no plan limits (an API key, for example). */
+export interface UsageProbe { snapshot?: UsageSnapshot; note?: string; query?: 'unsupported' | 'unavailable' }
 
 function resetTime(value: unknown): string | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= 8.64e12) return undefined;
@@ -102,8 +104,9 @@ async function readCodexMetadata(
   });
 }
 
+/** `loginExpiresAt` (Claude): when the sign-in itself lapses and Claude Code asks for a new one. */
 export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<{
-  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string; organization?: string;
+  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string; organization?: string; loginExpiresAt?: string;
 }> {
   if (provider === 'codex') {
     const {result} = await readCodexMetadata(executable, 'identity', 8_000, homedir(), env);
@@ -121,8 +124,10 @@ export async function readSubscriptionIdentity(provider: ProviderName, executabl
     if (a?.loggedIn === false) return {state:'required'};
     if (r.exitCode !== 0 || a?.loggedIn !== true || !/claude\.ai|oauth|subscription/i.test(String(a.authMethod ?? '')) ||
         typeof a.email !== 'string' || !a.email.trim()) return {state:'unknown'};
+    const expires = typeof a.loginExpiresAt === 'string' ? Date.parse(a.loginExpiresAt) : NaN;
     return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined,
-      organization:typeof a.orgId === 'string' ? a.orgId : undefined};
+      organization:typeof a.orgId === 'string' ? a.orgId : undefined,
+      ...(Number.isFinite(expires) ? {loginExpiresAt:new Date(expires).toISOString()} : {})};
   }
   if (provider === 'antigravity') {
     const r = await runCommand(executable, ['login','--status'], {env,timeoutMs:4000,maxOutput:4096});
@@ -216,21 +221,44 @@ export function currentUsage(snapshot: UsageSnapshot | undefined, now = Date.now
     ? {...w, usedPercent:undefined, status:'reset'} : w)};
 }
 
+/** Reset times of one period can differ by a rounding step between Claude's two feeds. */
+const SAME_RESET_MS = 60_000;
+
+/** Whether the period a window describes is over. Without a reset time, it ended at the latest one
+ * full period after it was observed. */
+export function usageWindowEnded(w: UsageWindow, now = Date.now()): boolean {
+  if (w.resetsAt) return Date.parse(w.resetsAt) <= now;
+  const minutes = w.durationMinutes ?? (w.window === 'five_hour' ? 300 : w.window.startsWith('seven_day') ? 10_080 : undefined);
+  return minutes !== undefined && w.observedAt !== undefined && Date.parse(w.observedAt) + minutes * 60_000 <= now;
+}
+
+/** Two observations of one window of one account: the newer wins. If it has no percentage, the older
+ * one's stays, with the time it was observed, as long as both describe the same period. 'rejected'
+ * says the limit is used up, so an earlier percentage is no longer true. */
+export function mergeUsageWindow<T extends UsageWindow & { observedAt: string }>(a: T, b: T): T {
+  const [older, newer] = Date.parse(a.observedAt) > Date.parse(b.observedAt) ? [b, a] : [a, b];
+  if (newer.usedPercent !== undefined || older.usedPercent === undefined || newer.status === 'rejected' || !older.resetsAt) return newer;
+  // Without a reset time in the newer one, the older period is the current one: it has not ended.
+  if (newer.resetsAt && Math.abs(Date.parse(newer.resetsAt) - Date.parse(older.resetsAt)) > SAME_RESET_MS) return newer;
+  return { ...newer, usedPercent: older.usedPercent, resetsAt: newer.resetsAt ?? older.resetsAt, observedAt: older.observedAt };
+}
+
 /** How a provider's quota can be read: windows, a report that could not be parsed, or nothing yet. */
 export function usageStatus(snapshot:UsageSnapshot|undefined):'windows'|'unparsed'|'none'{
   if(snapshot?.windows.length)return 'windows';
   return snapshot?.report?'unparsed':'none';
 }
 
-/** Shared guidance for optional Claude quota tracking (used by readiness, doctor, tray snapshot, and providers tool). */
+/** Shared guidance for Claude quota when none is observed (used by readiness, doctor, tray snapshot, and providers tool). */
 export function claudeUsageSetup(options: { hasCustomStatusline?: boolean } = {}): string {
+  const read = 'AgentMux reads Claude plan usage from Claude Code when it refreshes usage (`' + agentmuxCommand('doctor --usage') + '`); ';
   if (options.hasCustomStatusline) {
-    return 'Claude has no quota API; your statusline already runs its own command, so pipe its stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from that script';
+    return read + 'with a Claude Code too old to report it, update Claude Code, or pipe your statusline\'s stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from that script';
   }
-  return 'Claude quota appears after a Claude worker run; for continuous updates, run `' + agentmuxCommand('usage claude-statusline install') + '` or pipe stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from your own statusline script';
+  return read + 'with a Claude Code too old to report it, update Claude Code, or run `' + agentmuxCommand('usage claude-statusline install') + '` or pipe stdin JSON to `' + agentmuxCommand('usage capture-claude --quiet') + '` from your own statusline script';
 }
 
-/** Claude has no quota RPC: it is seen only in worker stream events or a statusline feed the user sets up. */
+/** Claude's quota comes from its usage query, worker stream events, or a statusline feed. */
 export const CLAUDE_USAGE_SETUP=claudeUsageSetup();
 
 /** Human-readable name for a usage window's time span ('5-hour', 'weekly', etc.). */
@@ -256,6 +284,9 @@ export function formatUsageWindowName(window: Pick<UsageWindow, 'window' | 'dura
   }
   if (window.window === 'primary') return '5-hour';
   if (window.window === 'secondary') return 'weekly';
+  // Claude's weekly limit of one model (seven_day_opus).
+  const scoped = /^seven_day_(.+)$/.exec(window.window);
+  if (scoped) return 'weekly ' + scoped[1].replace(/_/g, ' ');
   return window.window.replace(/_/g, ' ');
 }
 
@@ -334,6 +365,103 @@ export async function readAgyUsage(executable:string,timeoutMs=8000,cwd=homedir(
   const observedAt=new Date().toISOString();
   const report=redactDiagnostic(r.stdout,8192).replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,'[account]');
   return {snapshot:{provider:'antigravity',source:'agy-report',observedAt,windows:parseAgyUsage(report,observedAt),report}};
+}
+
+/** A row of Claude Code's get_usage answer: 'session' is the 5-hour window, 'weekly_all' the weekly
+ * one, and 'weekly_scoped' a weekly limit of its own for a model, named after it as in rate_limits
+ * (seven_day_opus). Other rows are not plan windows. */
+function claudeUsageWindow(row: Obj): string | undefined {
+  if (row.kind === 'session') return 'five_hour';
+  if (row.kind === 'weekly_all') return 'seven_day';
+  if (row.kind !== 'weekly_scoped') return undefined;
+  const scope = object(row.scope);
+  const name = [scope?.id, scope?.key, scope?.name, scope?.label, row.scope].find((v): v is string => typeof v === 'string' && Boolean(v.trim()));
+  const slug = name?.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24);
+  return slug ? 'seven_day_' + slug : undefined;
+}
+
+/** Claude Code's get_usage answer: the plan's usage rows from the claude.ai usage endpoint, each a
+ * share of its window, 0-100. */
+export function parseClaudeUsage(result: unknown, observedAt = new Date().toISOString()): UsageSnapshot | undefined {
+  // rate_limits is what the claude.ai usage endpoint answered: rows of meters, or an object per window.
+  const limits = object(object(result)?.rate_limits);
+  const windows: UsageWindow[] = [];
+  const add = (window: string | undefined, value: unknown, resets: unknown) => {
+    if (!window || windows.some(w => w.window === window)) return;
+    const usedPercent = typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.min(100, Math.round(value * 100) / 100) : undefined;
+    const reset = typeof resets === 'string' ? Date.parse(resets) : NaN;
+    const resetsAt = Number.isFinite(reset) ? new Date(reset).toISOString() : undefined;
+    if (usedPercent !== undefined || resetsAt) windows.push({ pool: 'claude', window, usedPercent, resetsAt, observedAt });
+  };
+  if (Array.isArray(limits?.limits)) for (const raw of limits.limits) {
+    const row = object(raw);
+    if (row) add(claudeUsageWindow(row), typeof row.percent_precise === 'number' ? row.percent_precise : row.percent, row.resets_at);
+  }
+  // A window the rows left out is taken from the endpoint's own object. Its utilization is a
+  // percentage too, as /usage shows it.
+  if (limits) for (const name of CLAUDE_ENDPOINT_WINDOWS) {
+    const w = object(limits[name]);
+    if (w) add(name, typeof w.utilization_precise === 'number' ? w.utilization_precise : w.utilization, w.resets_at);
+  }
+  return windows.length ? { provider: 'claude', source: 'claude-usage', observedAt, windows: windows.slice(0, 16) } : undefined;
+}
+/** The plan windows of the endpoint's object form: the 5-hour one, the weekly one, and the weekly
+ * one of a model. Its other entries are credits, promotions and spend, not windows. */
+const CLAUDE_ENDPOINT_WINDOWS = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'];
+
+/** Print mode with no prompt: no model turn runs and no session is saved. No MCP server or hook
+ * starts, so a refresh runs nothing of the user's. */
+const CLAUDE_USAGE_ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+  '--strict-mcp-config', '--no-session-persistence', '--settings', '{"disableAllHooks":true}'];
+/** How Claude Code answers a control request it does not have (its SDK docs list these words). */
+const UNSUPPORTED_REQUEST = /Unsupported control request subtype|does not handle control_request subtype|is not supported in this context/i;
+/** How its command line parser rejects an option or a value it does not know. */
+const OPTION_REJECTED = /unknown option|unknown argument|unexpected argument|unrecognized|is invalid|invalid (?:value|choice|option|argument)/i;
+
+/** Claude Code's own usage query (the get_usage control request, as /usage shows it). It reads the
+ * signed-in account's plan limits; no credential passes through AgentMux. */
+export async function readClaudeUsage(executable: string, timeoutMs = 10_000, cwd = homedir(), env?: NodeJS.ProcessEnv): Promise<UsageProbe> {
+  return new Promise(resolve => {
+    const child = spawn(executable, CLAUDE_USAGE_ARGS, {
+      cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32',
+    });
+    let settled = false, chars = 0, stderr = '';
+    const reader = child.stdout ? createInterface({ input: child.stdout, crlfDelay: Infinity }) : undefined;
+    const finish = (probe: UsageProbe) => {
+      if (settled) return; settled = true; clearTimeout(timer);
+      reader?.close(); child.stdin?.end(); terminateTree(child);
+      child.stdout?.destroy(); child.stderr?.destroy(); child.unref(); resolve(probe);
+    };
+    const unsupported: UsageProbe = { note: 'This Claude Code version cannot report plan usage; update Claude Code', query: 'unsupported' };
+    const timer = setTimeout(() => finish({ note: 'Claude Code usage query timed out' }), timeoutMs);
+    child.stderr?.on('data', (data: Buffer) => { if (stderr.length < 4096) stderr += data.toString(); });
+    // A CLI that exits at once closes its input too: its exit says why.
+    child.stdin?.on('error', () => undefined);
+    child.once('error', () => finish({ note: 'Claude Code could not be started' }));
+    // A version without this mode or one of its flags rejects it at start; any other exit is not about the version.
+    child.once('close', () => finish(OPTION_REJECTED.test(stderr) ? unsupported : { note: 'Claude Code exited before returning usage' }));
+    reader?.on('line', line => {
+      chars += line.length;
+      if (chars > 512 * 1024) { finish({ note: 'Claude Code usage output exceeded limit' }); return; }
+      const event = jsonObject(line);
+      const response = event?.type === 'control_response' ? object(event.response) : undefined;
+      if (response?.request_id !== 'agentmux-usage') return;
+      if (response.subtype !== 'success') {
+        finish(response.error_code === 'unsupported_request' || UNSUPPORTED_REQUEST.test(String(response.error ?? ''))
+          ? unsupported : { note: 'Claude Code did not return plan usage' });
+        return;
+      }
+      const result = object(response.response);
+      if (result?.rate_limits_available === false) {
+        finish({ note: 'This Claude login has no plan limits (API key, Bedrock or Vertex)', query: 'unavailable' }); return;
+      }
+      const snapshot = parseClaudeUsage(result);
+      // rate_limits is null when Claude Code could not fetch them this time.
+      finish(snapshot ? { snapshot } : { note: 'Claude Code could not fetch plan usage' });
+    });
+    if (!reader || !child.stdin) { finish({ note: 'Claude Code stdio unavailable' }); return; }
+    child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'agentmux-usage', request: { subtype: 'get_usage', skip_behaviors: true } }) + '\n');
+  });
 }
 
 /** Optional official statusline feed; callers supply only the native JSON. */

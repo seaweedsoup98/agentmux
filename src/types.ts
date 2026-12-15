@@ -423,7 +423,7 @@ export interface UsageWindow {
 
 export interface UsageSnapshot {
   provider: ProviderName;
-  source: 'codex-app-server' | 'claude-stream' | 'claude-statusline' | 'agy-report' | 'agy-json';
+  source: 'codex-app-server' | 'claude-usage' | 'claude-stream' | 'claude-statusline' | 'agy-report' | 'agy-json';
   observedAt: string;
   windows: UsageWindow[];
   ordinaryUsageAllowed?: boolean;

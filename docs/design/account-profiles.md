@@ -18,16 +18,18 @@ AgentMux stores just the selection in `agy-login` under the AgentMux home. It se
 ### Claude Code
 
 ```text
-agentmux accounts saved claude
-agentmux accounts enroll claude
-agentmux accounts saved claude
-agentmux accounts switch claude 2
-agentmux accounts switch claude 1
+agentmux accounts enroll claude            # adds claude-1, claude-2, ...
+agentmux accounts enroll claude work       # or a chosen ID; an existing ID signs in again
+agentmux accounts saved claude             # every login, with its current plan usage
+agentmux accounts switch claude work
+agentmux accounts switch claude default
 ```
 
-The Windows adapter requires [cswap 1.3.0](https://github.com/realiti4/claude-swap/tree/v1.3.0) on PATH. When the current login is unsaved, enrollment first saves it. Repeat enrollment for each additional account. AgentMux opens the provider browser login and checks for a new slot. Use `--email <address>` to accept only a specific unsaved address. The helper uses a temporary directory during authorization and manages the saved credentials. Worker turns always use the original CLI configuration and projects directory.
+`default` is the Claude Code login (`~/.claude`, or `CLAUDE_CONFIG_DIR`), which AgentMux never signs in, out or over. Every other account is a Claude Code config folder of AgentMux's own, `~/.agentmux/claude-logins/<id>`, signed in once with Claude Code's own browser sign-in (`claude auth login` with `CLAUDE_CONFIG_DIR` set to that folder). Claude Code keeps the login there and renews it itself; AgentMux never reads, copies or moves a token, so one login is never kept in two places. It lasts until Claude's own sign-in expiry (`loginExpiresAt` in `claude auth status`), which the list shows; the tray warns 7 days ahead and offers **Sign in again**. `--email <address>` fills in the address on the sign-in page. Each sign-in goes to a folder of its own first. It becomes the login only when it is not an account already here and, for an existing ID, is the same account as before (kept as a salted fingerprint in the folder), so a login that still works is never lost to a wrong choice in the browser. A sign-in that is not kept is signed out again.
 
-Switching changes the shared terminal login. AgentMux reads only the helper's slot index and verifies the actual email and organization with `claude auth status`. It never uses rotation or force. The Windows Store desktop app has its own login. A bundled child is exempt from the busy check only when its path, parent and native session registration identify it as a desktop client. Standalone or unknown clients and an active desktop switcher configured to sync terminal sign-ins block switching.
+Each login folder links, with directory junctions (no Developer Mode needed), to the Claude Code login's `projects`, `file-history`, `todos`, `tasks`, `plans`, `shell-snapshots`, `session-env`, `paste-cache`, `agents`, `commands`, `skills`, `hooks`, `plugins`, `output-styles` and `rules`. It gets a copy of `settings.json`, `CLAUDE.md` and `keybindings.json` at every use, so edit those in `~/.claude`. The sign-in and its `.claude.json` (user-scope MCP servers included) stay per login. Removing a login signs it out and deletes its folder after unlinking; the shared folders stay.
+
+A switch checks that the login is signed in, then writes only the selection (`claude-login`, beside the AgentMux state file). Claude workers on the default profile use it from their next turn and resume the same session, because the conversation is in the shared `projects`; a running turn finishes with the login it started with, so nothing has to close. Limits, cooldowns and sign-in blocks are kept per account. The account list asks Claude Code in every login folder for its plan usage (`get_usage`, as `/usage` does) at the same time. A Claude Code terminal outside AgentMux and the Claude desktop app keep their own login.
 
 ### Codex
 
@@ -62,7 +64,7 @@ After `npm run build`, these opt-in checks use real provider requests in a dispo
 
 ```text
 node scripts/verify-account-switch.mjs antigravity file
-node scripts/verify-account-switch.mjs claude 2 3
+node scripts/verify-account-switch.mjs claude claude-1 claude-2
 node scripts/verify-account-switch.mjs codex
 ```
 
