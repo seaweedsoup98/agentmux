@@ -5,6 +5,12 @@ using System.Linq;
 
 namespace AgentMux.Tray
 {
+    internal sealed class UsageHint
+    {
+        public const string Connect = "Connect", Details = "Details";
+        public string Text, Action, Detail;
+    }
+
     internal static class TrayModel
     {
         public static readonly string[] Kinds = { "codex", "claude", "antigravity" };
@@ -12,6 +18,37 @@ namespace AgentMux.Tray
             J.List(snapshot, "agents").FirstOrDefault(a => J.Str(a, "kind") == kind);
         public static Dictionary<string, object> Provider(object snapshot, string kind) =>
             J.List(snapshot, "providers").FirstOrDefault(p => J.Str(p, "provider") == kind);
+
+        /// <summary>Why Claude's plan percentages are missing or old, and what the user can do about it.
+        /// Null when the card needs no such line. Only 'missing' offers Connect: a status line of the user's own is never replaced.</summary>
+        public static UsageHint ClaudeUsage(object provider)
+        {
+            var usage = J.Obj(provider, "usage");
+            bool percent = J.List(usage, "windows").Any(w => J.Num(w, "usedPercent").HasValue);
+            bool stale = J.Str(usage, "freshness") == "stale";
+            if (percent && !stale) return null;
+            var setup = J.Str(usage, "setup", "status");
+            var note = J.Str(usage, "note");
+            if (percent) return setup == "missing"
+                ? new UsageHint { Text = "Updated " + J.Ago(J.Str(usage, "observedAt")), Action = UsageHint.Connect } : null;
+            switch (setup)
+            {
+                case "missing": return new UsageHint { Text = "Usage % is not connected", Action = UsageHint.Connect };
+                case "installed": return new UsageHint { Text = "Connected · waiting for Claude Code's next reply" };
+                case "conflict": return new UsageHint { Text = "No usage %: you have your own status line", Action = UsageHint.Details,
+                    Detail = OwnStatusLine(usage) };
+                default: return new UsageHint { Text = "Usage % unavailable", Action = string.IsNullOrEmpty(note) ? null : UsageHint.Details, Detail = note };
+            }
+        }
+
+        /// <summary>The snapshot's reason, then how to feed AgentMux from a status line of the user's own.</summary>
+        public static string OwnStatusLine(object usage)
+        {
+            var note = J.Str(usage, "note");
+            return (string.IsNullOrEmpty(note) ? "Claude Code runs your own status line, so AgentMux left it unchanged." : note) +
+                "\n\n" + (J.Str(usage, "setup", "text") ??
+                "To show percentages here, also pipe its stdin JSON to \"agentmux usage capture-claude --quiet\" from that script.");
+        }
 
         public static string AvailableUpdate(Dictionary<string, object> snapshot)
         {

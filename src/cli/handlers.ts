@@ -360,10 +360,7 @@ export async function runUsageCaptureClaudeHandler(args: { quiet: boolean }, io:
       const executable = scope === undefined ? (await discoverExecutable('claude')).executable : undefined;
       const scoped = executable ? await nativeDefaultUsageScope(store,
         selectAccount(await store.load(),'claude','default'),executable,process.env).catch(() => undefined) : undefined;
-      await store.updateUsage(u => {
-        rememberUsage(u,snapshot,scope);
-        if (scoped?.scope) rememberUsage(u,snapshot,scoped.scope);
-      });
+      await store.updateUsage(u => rememberUsage(u,snapshot,scope,scoped?.scope));
     }
   }
   // As a statusline command it must print the line Claude Code shows; --quiet when piped from another script.

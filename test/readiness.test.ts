@@ -461,7 +461,9 @@ test('shared Claude usage wording is used in readiness, doctor --usage, tray sna
       assert.equal(registryHealth.find((p) => p.provider === 'claude')?.usageSetup, CLAUDE_USAGE_SETUP);
 
       const snapshot = await traySnapshot({ usage: false });
-      assert.equal(snapshot.providers.find((p) => p.provider === 'claude')?.usage.setup, CLAUDE_USAGE_SETUP);
+      const traySetup = snapshot.providers.find((p) => p.provider === 'claude')?.usage.setup;
+      assert.equal(traySetup?.status, 'missing');
+      assert.equal(traySetup?.text, CLAUDE_USAGE_SETUP);
 
       const docCap = captureIo();
       const docCode = await runCli(['doctor', '--usage'], docCap.io);

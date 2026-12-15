@@ -280,7 +280,14 @@ namespace AgentMux.Tray
                 using(var form=new AccountsForm(_tray,Kind)) { form.ShowDialog(this); changed=form.Changed; }
             }
             finally { _busy=false; }
-            if(changed && !IsDisposed)await Execute(Agent==null?"probe":"refresh");
+            if(changed)await AccountChanged();
+        }
+
+        /// <summary>Another login has its own models, plan usage and Claude status line state: read them all again.</summary>
+        public async System.Threading.Tasks.Task AccountChanged()
+        {
+            if(!IsDisposed)await Execute(Agent==null?"probe":"refresh");
+            await _tray.RefreshAsync(true);
         }
 
         private async System.Threading.Tasks.Task Execute(string action)

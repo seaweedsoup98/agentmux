@@ -15,6 +15,9 @@ namespace AgentMux.Tray
         private readonly Button _refresh, _agents;
         private readonly Label _heading, _status, _version;
         private int _width, _y;
+        private UsageHint _claudeHint;
+        private Button _claudeAction;
+        private int _claudeRows;
         private int P(int n) => (int)Math.Round(n * DeviceDpi / 96.0);
         private static readonly Color Ink = Color.FromArgb(24,35,53), Muted = Color.FromArgb(84,101,121);
         private static readonly Color Blue = Color.FromArgb(25,85,178), Green = Color.FromArgb(0,132,100);
@@ -152,10 +155,13 @@ namespace AgentMux.Tray
             string name=TrayModel.ShortLabel(kind);
             string info=!installed?"Not installed":a==null?"Register":!active?"Off":J.Bool(p,"loginRequired")?"Sign in":
                 string.Join(" · ",new[]{J.Str(a,"defaults","modelName")??"Default",J.Str(a,"defaults","thoughtLevelName")}.Where(x=>!string.IsNullOrEmpty(x)));
-            var windows=J.List(p,"usage","windows").Where(w=>J.Num(w,"usedPercent").HasValue).ToList();
+            // Claude's stream can report only when a window resets; that row stays, with the reason under it.
+            var windows=J.List(p,"usage","windows").Where(w=>J.Num(w,"usedPercent").HasValue ||
+                (kind=="claude" && TrayModel.FormatReset(J.Str(w,"resetsAt"))!=null)).ToList();
+            var hint=kind=="claude" && active?TrayModel.ClaudeUsage(p):null;
             bool stale=J.Str(p,"usage","freshness")=="stale" || _tray.LastError!=null;
             var button=ActionButton("");
-            button.AccessibleName=name+" "+info;
+            button.AccessibleName=name+" "+info+(hint==null?"":". "+hint.Text);
             button.Click+=(s,e)=>_tray.OpenAgents(kind);
             button.Paint+=(s,e)=>{
                 var g=e.Graphics;
@@ -171,8 +177,9 @@ namespace AgentMux.Tray
                 int y=36;
                 foreach(var w in windows)
                 {
-                    double left=Math.Max(0,Math.Min(100,100-J.Num(w,"usedPercent").Value));
-                    var color=stale?Muted:left<=0?Red:left<=10?Amber:Green;
+                    double? used=J.Num(w,"usedPercent");
+                    double left=used.HasValue?Math.Max(0,Math.Min(100,100-used.Value)):0;
+                    var color=stale||!used.HasValue?Muted:left<=0?Red:left<=10?Amber:Green;
                     string reset=TrayModel.FormatReset(J.Str(w,"resetsAt"));
                     var pool = J.Str(w,"poolLabel");
                     var period = J.Str(w,"label") ?? "Usage";
@@ -183,14 +190,40 @@ namespace AgentMux.Tray
                     using(var track=new SolidBrush(Color.FromArgb(228,234,241)))g.FillRectangle(track,P(barStart),P(y+9),length,P(5));
                     using(var bar=new SolidBrush(color))g.FillRectangle(bar,P(barStart),P(y+9),(int)Math.Round(length*left/100),P(5));
                     int edge=button.Width-P(204);
-                    TextAt(left.ToString("0")+"% left",edge*96/DeviceDpi,y,P(80),color,true,true);
+                    TextAt(used.HasValue?left.ToString("0")+"% left":"—",edge*96/DeviceDpi,y,P(80),color,true,true);
                     TextAt(reset==null?"":"resets "+reset,(button.Width-P(120))*96/DeviceDpi,y,P(105),Muted,false,true);
                     y+=24;
                 }
-                if(windows.Count==0 || stale)
+                if(hint!=null) TextAt(hint.Text,14,y,button.Width-P(hint.Action==null?28:124),Muted);
+                else if(windows.Count==0 || stale)
                     TextAt(windows.Count==0?"Usage unavailable":"Updated "+J.Ago(J.Str(p,"usage","observedAt")),14,y,button.Width-P(28),Muted);
             };
-            Add(button,!active?42:46+windows.Count*24+(windows.Count==0||stale?24:0));
+            Add(button,!active?42:46+windows.Count*24+(hint!=null||windows.Count==0||stale?24:0));
+            if(kind!="claude") return;
+            _claudeHint=hint;
+            _claudeRows=active?windows.Count:0;
+            _claudeAction=null;
+            if(hint?.Action==null) return;
+            bool connect=hint.Action==UsageHint.Connect;
+            var act=_claudeAction=ActionButton(connect && _tray.Connecting?"Connecting…":hint.Action);
+            act.AccessibleName=connect?"Connect Claude usage":"Claude usage details";
+            act.Enabled=!connect || _tray.CanConnect;
+            act.SetBounds(_width-P(106),P(35+windows.Count*24),P(96),P(26));
+            act.Anchor=AnchorStyles.Top|AnchorStyles.Right;
+            act.Click+=(s,e)=>{
+                if(connect) _tray.ConnectClaudeUsage();
+                else { Close(); _tray.Details("Claude usage",hint.Detail); }
+            };
+            button.Controls.Add(act);
+        }
+
+        /// <summary>Reports the Claude usage line. Clicks Connect only when asked to.</summary>
+        public void CheckClaudeUsage(System.Text.StringBuilder report, bool click = false)
+        {
+            report.AppendLine("claude usage rows="+_claudeRows+" action="+(_claudeAction?.Text??"none")+
+                " text="+(_claudeHint?.Text??"none"));
+            if(_claudeHint?.Detail!=null) report.AppendLine("claude usage detail="+_claudeHint.Detail.Replace("\n"," "));
+            if(click) _claudeAction.PerformClick();
         }
         protected override void Dispose(bool disposing)
         {

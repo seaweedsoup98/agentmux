@@ -453,8 +453,7 @@ export class JobRuntime {
         // Quota goes to usage.json, so a line that only reports quota does not rewrite state.json.
         const quota = observed.usage;
         const quotaWrite = quota ? this.store.updateUsage(usage => {
-          rememberUsage(usage,quota,probe.profile);
-          if (probe.quotaProfile) rememberUsage(usage,quota,probe.quotaProfile);
+          rememberUsage(usage,quota,probe.profile,probe.quotaProfile);
         }).catch(() => undefined) : undefined;
         if (!checkpointChanged && updates.length === 0) return quotaWrite;
         const stateWrite = this.store.transaction(state => {

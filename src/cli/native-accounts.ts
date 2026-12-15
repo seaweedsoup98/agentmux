@@ -4,6 +4,8 @@ import lockfile from 'proper-lockfile';
 import { parseAgentKind } from '../agent-catalog.js';
 import { runCommand } from '../command.js';
 import { discoverExecutable } from '../discovery.js';
+import { forgetProfileUsage } from '../provider-health.js';
+import { StateStore } from '../state.js';
 import { agyAccounts } from './agy-accounts.js';
 import { claudeAccounts } from './claude-accounts.js';
 import { codexAccountDeps, runCodexAccounts } from './codex-accounts.js';
@@ -19,6 +21,8 @@ export interface LoginOps {
   switchTo(id: string): Promise<boolean>;
   remove(id: string): Promise<void>;
   enroll(io: CliIo, address?: string): Promise<void>;
+  /** The live login is no longer the one before the switch. */
+  loginChanged?(): Promise<void>;
 }
 
 export function resolveLogin(rows: SavedLogin[], selector: string) {
@@ -41,7 +45,13 @@ export async function switchLogin(selector: string, ops: Omit<LoginOps, 'enroll'
   await ops.assertIdle();
   const ok = await ops.switchTo(target.id).catch(() => false);
   const after = await ops.identity().catch(() => undefined);
-  if (ok && after === target.identity) return { changed: true, id: target.id };
+  // Also when the new login is wrong or unreadable: what was shown for the old one no longer holds.
+  // A failure here must not skip the rollback below.
+  const uncleared = after !== before && await ops.loginChanged?.().then(() => false, () => true);
+  if (ok && after === target.identity) {
+    if (uncleared) throw new Error('Login switched, but the previous login\'s usage could not be cleared. It may show until the next Claude run.');
+    return { changed: true, id: target.id };
+  }
   if (after !== before) {
     // Never write over a newly started client or a reassigned slot.
     const saved = await ops.list();
@@ -107,7 +117,9 @@ async function withSelectionLock<T>(provider: ProviderName, run: (executable: st
 export async function withLoginOps<T>(provider: Exclude<ProviderName, 'codex'>, run: (ops: LoginOps) => Promise<T>): Promise<T> {
   return withSelectionLock(provider, async executable => {
     const idle = () => verifyIdle(provider);
-    return provider === 'antigravity' ? run(agyAccounts(executable, idle)) : run(claudeAccounts(executable, idle));
+    if (provider === 'antigravity') return run(agyAccounts(executable, idle));
+    const loginChanged = () => new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage(usage => forgetProfileUsage(usage, 'claude'));
+    return run({...claudeAccounts(executable, idle), loginChanged});
   });
 }
 

@@ -10,13 +10,15 @@ import { parseCommandArgs } from './cli/parser.js';
 import { formatCommand } from './cli/shell-quote.js';
 import { UsageError, type CommandSpec, type OptionSpec } from './cli/types.js';
 import { hostAgentmuxTarget } from './host-targets.js';
+import { claudeStatuslineStatus, type ClaudeStatuslineStatus } from './claude-statusline.js';
 import { redactDiagnostic } from './compatibility.js';
 import { createInstallContext, trayItem, type InstallContext } from './install/items.js';
 import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } from './install/launch.js';
 import { TRAY_EXE, trayInstallDir } from './install/tray.js';
 import { snapshotUpdate } from './install/update.js';
 import { snapshotAgentUpdates, type AgentUpdateStatus } from './agent-updates.js';
-import { buildAlerts, type AlertInput } from './tray-alerts.js';
+import { buildAlerts, type AlertAction, type AlertInput } from './tray-alerts.js';
+import { claudeUsageSetup } from './usage.js';
 import { poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
@@ -104,7 +106,36 @@ function failuresView(state: AgentmuxState, now: number) {
     });
 }
 
-function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined) {
+/** How Claude's quota feed stands. `action` is what a click runs; it is offered only when no statusline
+ * is set, so it never competes with the user's own. Reading this changes nothing. */
+export interface TrayUsageSetup { status: ClaudeStatuslineStatus; text: string; action: AlertAction | null }
+
+function claudeSetupView(status: ClaudeStatuslineStatus, installed: boolean): TrayUsageSetup {
+  const text = status === 'installed' ? 'Your Claude Code statusline feeds AgentMux. Percentages appear after Claude Code gets a reply on a plan that reports them (Pro or Max).'
+    : status === 'unknown' ? 'Claude Code\'s settings.json cannot be read, so AgentMux cannot tell whether a statusline is set. Nothing was changed.'
+    : claudeUsageSetup({ hasCustomStatusline: status === 'conflict' });
+  // From npx the install is refused (npxSkipReason), so it is not offered.
+  const offer = status === 'missing' && installed && currentLaunch().kind !== 'npx';
+  return { status, text, action: offer ? { label: 'Set up usage', kind: 'agentmux', args: ['usage', 'claude-statusline', 'install'] } : null };
+}
+
+/** Why Claude shows no percentage; null when it shows one. Worker streams often carry only a limit's status. */
+function claudeUsageNote(p: RuntimeProviderHealth, status: ClaudeStatuslineStatus): string | null {
+  const windows = p.usage?.windows ?? [];
+  if (windows.some((w) => typeof w.usedPercent === 'number')) return null;
+  const seen = !windows.length ? 'No Claude usage has been observed yet.'
+    : windows.every((w) => w.status === 'reset') ? 'The last Claude usage observed was for a period that has ended.'
+    : 'Claude reported its plan limits without a percentage.';
+  const next = {
+    missing: 'Set up the Claude Code statusline to get percentages.',
+    installed: 'The statusline is set up; percentages arrive with Claude Code\'s next reply, if your plan reports them.',
+    conflict: 'Your own statusline does not feed AgentMux, and AgentMux leaves it alone.',
+    unknown: 'Claude Code\'s settings could not be read to check the statusline.',
+  }[status];
+  return seen + ' ' + next;
+}
+
+function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined, statusline: ClaudeStatuslineStatus) {
   const loginRequired = p.auth === 'required' || p.state === 'auth_required' ||
     p.blocks.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED');
   return {
@@ -125,8 +156,8 @@ function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | unde
         durationMinutes: w.durationMinutes ?? null, status: w.status ?? null, observedAt: w.observedAt ?? p.usage?.observedAt ?? null,
       })),
       report: p.usage?.report ?? null,
-      note: p.usageNote ?? null,
-      setup: p.usageSetup ?? null,
+      note: p.usageNote ?? (p.provider === 'claude' ? claudeUsageNote(p, statusline) : null),
+      setup: p.provider === 'claude' ? claudeSetupView(statusline, p.installed) : null,
     },
     // Whether a newer version of the agent's CLI is published (src/agent-updates.ts).
     update: update ?? null,
@@ -183,8 +214,10 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
   const now = Date.now();
   const versions = Object.fromEntries(health.map((h) => [h.provider, h.version]));
   const agentUpdates = await snapshotAgentUpdates(versions, options.startAgentUpdateCheck);
+  // Read here, not from the broker's cached health: an account switch or a settings edit shows at once.
+  const statusline = await claudeStatuslineStatus();
   const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p))
-    .map((p) => providerView(p, agentUpdates.find((u) => u.provider === p.provider)));
+    .map((p) => providerView(p, agentUpdates.find((u) => u.provider === p.provider), statusline));
   const sessions = sessionsView(state, now);
   const failures = failuresView(state, now);
 

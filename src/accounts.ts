@@ -124,6 +124,8 @@ export async function nativeDefaultUsageScope(store: StateStore, profile: Accoun
   const login = await readSubscriptionIdentity(profile.provider, executable, env);
   if (!login.identity) return { state: login.state, plan: login.plan };
   const salt = (await store.load()).accountUsageSalt ?? await store.transaction(state => state.accountUsageSalt ??= randomUUID());
-  const fingerprint = createHash('sha256').update(JSON.stringify([salt, profile.provider, login.identity])).digest('hex');
+  // One Claude email can belong to several organizations, each with its own limits.
+  const account = [login.identity, ...(profile.provider === 'claude' ? [login.organization?.toLowerCase() ?? null] : [])];
+  const fingerprint = createHash('sha256').update(JSON.stringify([salt, profile.provider, ...account])).digest('hex');
   return { state: 'verified' as const, plan: login.plan, scope: accountScope(profile, env) + ':native:' + fingerprint };
 }

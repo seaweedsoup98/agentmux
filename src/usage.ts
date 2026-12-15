@@ -216,6 +216,28 @@ export function currentUsage(snapshot: UsageSnapshot | undefined, now = Date.now
     ? {...w, usedPercent:undefined, status:'reset'} : w)};
 }
 
+/** Reset times of one period can differ by a rounding step between Claude's two feeds. */
+const SAME_RESET_MS = 60_000;
+
+/** Whether the period a window describes is over. Without a reset time, it ended at the latest one
+ * full period after it was observed. */
+export function usageWindowEnded(w: UsageWindow, now = Date.now()): boolean {
+  if (w.resetsAt) return Date.parse(w.resetsAt) <= now;
+  const minutes = w.durationMinutes ?? (w.window === 'five_hour' ? 300 : w.window.startsWith('seven_day') ? 10_080 : undefined);
+  return minutes !== undefined && w.observedAt !== undefined && Date.parse(w.observedAt) + minutes * 60_000 <= now;
+}
+
+/** Two observations of one window of one account: the newer wins. If it has no percentage, the older
+ * one's stays, with the time it was observed, as long as both describe the same period. 'rejected'
+ * says the limit is used up, so an earlier percentage is no longer true. */
+export function mergeUsageWindow<T extends UsageWindow & { observedAt: string }>(a: T, b: T): T {
+  const [older, newer] = Date.parse(a.observedAt) > Date.parse(b.observedAt) ? [b, a] : [a, b];
+  if (newer.usedPercent !== undefined || older.usedPercent === undefined || newer.status === 'rejected' || !older.resetsAt) return newer;
+  // Without a reset time in the newer one, the older period is the current one: it has not ended.
+  if (newer.resetsAt && Math.abs(Date.parse(newer.resetsAt) - Date.parse(older.resetsAt)) > SAME_RESET_MS) return newer;
+  return { ...newer, usedPercent: older.usedPercent, resetsAt: newer.resetsAt ?? older.resetsAt, observedAt: older.observedAt };
+}
+
 /** How a provider's quota can be read: windows, a report that could not be parsed, or nothing yet. */
 export function usageStatus(snapshot:UsageSnapshot|undefined):'windows'|'unparsed'|'none'{
   if(snapshot?.windows.length)return 'windows';
