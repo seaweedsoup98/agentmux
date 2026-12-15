@@ -68,7 +68,7 @@ Explicit role pairs use AGY's local stream-json mode and resume by conversation 
 
 Every `agents` subcommand is in the [CLI](#cli) list.
 
-Agent kinds are `antigravity` (`agy`), `codex` and `claude`. Without a registry (`~/.agentmux/agents.json`) AgentMux keeps the v0.2 behaviour: every installed provider is usable through its headless CLI.
+Agent kinds are `antigravity` (`agy`), `codex` and `claude`. Without a registry (`~/.agentmux/agents.json`) installed providers use the same default transports listed below.
 
 ### Informal model names
 
@@ -84,21 +84,15 @@ Version numbers must match. If no model is named, the default chosen at registra
 
 ## Transports and native sessions
 
-| Provider | Transport (registered agents) | Native session |
+| Provider | Transport | Native session |
 | --- | --- | --- |
-| Antigravity | Agent Client Protocol (`agy acp`) | `conversation_id` |
+| Antigravity | ACP (`agy acp`), or local stream-json for explicit Orchestrator role pairs | `conversation_id` |
 | Codex | Codex app-server (official JSON-RPC) | `thread_id` |
 | Claude Code | headless CLI (`claude -p`) | `session_id` |
 
 With the ACP and app-server transports, one agent process per managed session is kept alive across turns and closed after 10 idle minutes; later turns resume the native session. The CLI transport starts a process per turn and resumes the native session by ID. Tool calls, plans, context-window usage and cost are recorded on the job and in the event journal; `wait` shows the current activity.
 
-Without a registry, providers run through their headless CLIs:
-
-| Provider | CLI | Native session ID |
-| --- | --- | --- |
-| Codex | `codex exec --json ... -` | `thread_id` |
-| Claude Code | `claude -p --output-format stream-json --verbose` | `session_id` |
-| Antigravity | `agy --input-format stream-json --output-format stream-json` | `conversation_id` |
+Without a registry, Codex still uses app-server, Claude Code uses its CLI and AGY uses ACP.
 
 Job results include the provider-native session ID. Use the native provider to inspect a completed conversation if supported; do not resume the same active session from two places.
 
