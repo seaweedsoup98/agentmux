@@ -21,6 +21,41 @@ Codex:  AGY's review is back with two findings in refresh(). Fixing both,
         then running the tests.
 ```
 
+## Connect sessions you opened yourself
+
+Workers are sessions AgentMux starts for you. You can also open Codex, Claude Code and AGY yourself and let them message each other. All of them must use the same AgentMux state (the default `~/.agentmux`, or the same `AGENTMUX_HOME`). After the [Quick start](#quick-start), ask each session to register:
+
+```text
+Codex:        Register this session with AgentMux as "api".
+Claude Code:  Register this session with AgentMux as "backend" and listen for messages.
+AGY:          Register this session with AgentMux as "frontend" and listen for messages.
+```
+
+The tool calls behind those requests, one per session:
+
+```text
+session_register(name="api", provider="codex")
+session_register(name="backend", provider="claude")
+session_register(name="frontend", provider="antigravity")
+```
+
+Claude Code and AGY get a `wait_command` back and run it as a background task. It exits when messages arrive or it times out (two hours), so the session must start it again after each notification or timeout. Codex needs no listener when its client supplies a thread ID.
+
+`list` shows each session's name, ID and `receiver`: `codex` or `listening` can receive now, `inbox` means that session must read its mail with `inbox`, and `offline` means it is gone. Then they can talk:
+
+```text
+# Codex (api) sends the API spec to Claude Code
+message_send(to_agent_id="backend", message="API spec: POST /login takes {email, password} and returns {token}. Please implement it.")
+
+# Claude Code (backend) tells AGY
+message_send(to_agent_id="frontend", message="POST /login is ready and returns {token}. Please connect the login form.")
+
+# AGY (frontend) replies
+message_send(to_agent_id="backend", message="Login form connected. What does a 401 response look like?")
+```
+
+A chat has to register itself: AgentMux cannot attach to or message an open chat that has not. More in [Independently opened native hosts](docs/reference.md#independently-opened-native-hosts).
+
 ## Quick start
 
 **Requirements:** Node.js 20+ and at least one supported provider CLI installed (`codex`, `claude`, or `agy`).
@@ -56,9 +91,9 @@ npm uninstall -g "@jiho.ko/agentmux"
 
 If the package is already gone: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
 
-`agentmux status` shows what is installed, the broker and the hosts still to restart. Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have.
+`agentmux status` shows what is installed, the broker and the hosts still to restart. Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have; adding another login is a separate, explicit step ([Accounts and usage](#accounts-and-usage)).
 
-To uninstall, run `agentmux uninstall` first, then `npm uninstall -g '@jiho.ko/agentmux'` ([details](docs/install.md#uninstall)).
+Run `agentmux uninstall` before removing the npm package ([details](docs/install.md#uninstall)).
 
 <details>
 <summary>Setup options and caveats</summary>
@@ -99,24 +134,84 @@ Ask AGY to profile the test suite and tell me what is slow.
 Keep working on the parser meanwhile.
 ```
 
-Handing off returns at once and the result comes back to the host by itself, so the host never polls. The job keeps running if the host closes; ask for it later by job ID.
+Handing off returns at once. The job keeps running if the host closes; ask for it later by job ID.
+
+### Follow up or recover
+
+```text
+Ask the same reviewer to check my fix.
+The Claude worker hit its limit. Hand its remaining work to Codex.
+```
+
+A follow-up (`send`) continues the same native conversation. After a failure nothing is replayed automatically; the host calls `recover` with one of three modes:
+
+- `retry`: the job never started.
+- `resume`: continue the remaining work in the same native session.
+- `handoff`: give it to a provider you name, in a new session.
+
+`resume` and `handoff` need the job's effects checked first. See [recovery](docs/operations.md#provider-compatibility-and-recovery).
 
 ## Hosts and workers
 
-|  | Codex | Claude Code | Antigravity |
-| --- | --- | --- | --- |
-| Native session it keeps | `thread_id` | `session_id` | `conversation_id` |
-| As your host, results arrive as | worker questions and results through `wait(job_ids)` | a background `agentmux wait` command | a background `agentmux wait` command |
+How delegated results reach your host:
 
-Other MCP clients and `codex exec` get the job at once and call `wait` for the result. To approve the background wait once in Claude Code, add the allow rule `Bash(agentmux wait:*)`: the command starts with `agentmux wait` when the `agentmux` on your PATH is the same install as the MCP server. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
+- **Codex:** only through `wait(job_ids)`, which returns worker questions and results. It calls `wait` again until every job ends.
+- **Claude Code and Antigravity:** a background `agentmux wait` command that wakes the host when it exits.
+- **Other MCP clients:** `wait`, like Codex.
 
-**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each provider with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. With explicit Orchestrator roles, AGY runs in local print mode and resumes the conversation each turn. Change defaults from the CLI or the Windows tray.
+This is separate from messages between [sessions you opened yourself](#connect-sessions-you-opened-yourself). To approve the background wait once in Claude Code, add the allow rule `Bash(agentmux wait:*)`: the command starts with `agentmux wait` when the `agentmux` on your PATH is the same install as the MCP server. Workers cannot spawn workers by default; opt in with `agentmux agents worker-spawn on`.
+
+**Models.** Name them informally: "opus", "codex 6 luna high", "gemini 4 neon". Setup registers each provider with a default model and a thought level that model offers; Codex and Antigravity then run over their native protocols (app-server, ACP) with one process kept alive across turns. Change defaults from the CLI or the Windows tray; `role-default` sets the effort for every worker with that role.
 
 ```bash
 agentmux agents set-default codex --model "6 luna" --effort medium
+agentmux agents role-default reviewer --effort high
 ```
 
-An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code, and providers you do not register, run through their headless CLIs and resume the native session each turn. `agentmux agents check` shows whether every provider is ready. See [docs/reference.md](docs/reference.md#agents-and-models).
+An unknown or ambiguous model name, or a level the model does not offer, is asked back before anything starts. Claude Code resumes its native session through the CLI each turn. With no registry, Codex still uses app-server and AGY uses ACP. `agentmux agents check` shows whether every provider is ready. See [docs/reference.md](docs/reference.md#agents-and-models).
+
+**AGY Orchestrator.** It uses one model to plan and another to execute. To set both in the Windows tray:
+
+1. Open **Agents**, select AGY, and choose **Orchestrator** as the default model.
+2. Set **Planner** to Gemini 4 Carbon, **Low**.
+3. Set **Executor** to Gemini 4 Neon, **Medium**.
+4. Click **Save**. This applies to new workers.
+
+![AGY planner and executor settings](docs/images/tray-orchestrator.png)
+
+With explicit roles, AGY runs in its stream-json mode and resumes the same conversation each turn, so a message sent while it is busy waits for the next turn. Other AGY workers use ACP. The CLI equivalent is in the [reference](docs/reference.md#registered-agents).
+
+**Read-only AGY session.** `agentmux agy-host reviewer` opens a new AGY session in your terminal, in the current project folder. It registers as `reviewer` and receives messages by itself. It does not attach to an open AGY chat. See [How results arrive](docs/reference.md#how-results-arrive).
+
+## Accounts and usage
+
+On Windows you can save more than one login per provider and switch between them by hand. AgentMux never rotates accounts.
+
+In the tray, open **Agents**, select a provider and click **Accounts…**. **Add account** saves a login and opens a browser if needed, **Switch** selects a saved login, and **Remove** deletes one that is not in use. The same from the CLI:
+
+```powershell
+agentmux accounts saved claude
+agentmux accounts enroll claude
+agentmux accounts switch claude 2
+agentmux accounts remove claude 3 "inactive@example.com"
+agentmux usage --all
+```
+
+![Windows tray with sample accounts](docs/images/tray-accounts.png)
+
+Removal needs the exact ID and email, and the login must not be the selected one.
+
+| Provider | Logins | Switching and history |
+| --- | --- | --- |
+| Codex | The Codex app login (`default`, never changed or removed) plus extra ChatGPT Plus or Pro sign-ins | No AgentMux Codex turn may be running. Threads continue across the extra logins, but not between `default` and an extra login |
+| Claude Code | Saved by [cswap 1.3.0](https://github.com/realiti4/claude-swap/tree/v1.3.0), which must be on PATH | Close Claude Code terminal clients first. The shared terminal login changes; sessions continue |
+| AGY | The Windows sign-in (never removed) plus one file sign-in | Close the AGY CLI and the Antigravity apps first. Only AgentMux uses the selection; conversations continue |
+
+Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). cswap keeps the Claude logins, and AGY keeps its own file login.
+
+**Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs.
+
+`agentmux usage --all` shows the quota of every supported account; a value the provider does not report stays unknown. See the [account guide](docs/design/account-profiles.md).
 
 ## How it works
 
@@ -133,10 +228,10 @@ An unknown or ambiguous model name, or a level the model does not offer, is aske
 ```
 
 - The MCP server starts with your host. A small local broker owns the jobs, so work continues if the host closes, and it exits when idle.
-- Twelve small tools, about 2k tokens of definitions; replies are compact JSON.
+- Hosts get 13 small tools, about 2k tokens of definitions; replies are compact JSON.
 - A follow-up to a worker continues the same native conversation.
 - By default, workers only see `message_send` and `inbox`. With `agentmux agents worker-spawn on`, they can start their own workers up to 2 levels deep, never with more access than their parent.
-- Jobs, messages and results live in a local state file. AgentMux stores no provider credentials.
+- Jobs, messages and results live in local files under `~/.agentmux`. The only credentials AgentMux stores itself are the extra Codex logins you add, [encrypted](#accounts-and-usage).
 
 ## Access and safety
 
@@ -154,7 +249,7 @@ Writable workers that run in parallel are isolated in Git worktrees; the host re
 
 ## Windows tray
 
-`agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and active sessions. Select an agent to register it or change its defaults. Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
+`agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and active sessions. Select an agent card to open **Agents**, where you register it, change its defaults or manage its [accounts](#accounts-and-usage). Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
 
 When a newer AgentMux is published, the menu shows **Update to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
 
@@ -162,7 +257,8 @@ When a newer AgentMux is published, the menu shows **Update to x.y.z**: after yo
 
 - **A host doesn't show the AgentMux tools.** Fully quit it (the process, not only the window) and reopen it, then run `agentmux status`: it lists what is installed and the hosts still to restart. `agentmux doctor` also checks the provider CLIs and broker state.
 - **An older broker is still running after an upgrade.** Run `agentmux setup` again: it stops an idle broker of an older AgentMux, never a busy one.
-- **Codex worker results.** Call `wait(job_ids)` with unfinished jobs. Answer questions returned in `messages`, then continue waiting. Worker replies stay out of the Codex input queue.
+- **Codex worker results.** Call `wait(job_ids)` with unfinished jobs. Answer questions returned in `messages`, then continue waiting.
+- **A session you opened gets no messages.** Check `receiver` in `list`. If it says `inbox`, start the `wait_command` again (Claude Code, AGY) or call `inbox`.
 - **A worker is stuck.** `agentmux cancel <id>` stops its current turn; the worker stays, so you can send it a follow-up.
 - **Setup says "login needed".** Setup still configures that provider, but its workers need you to sign in with the provider's own CLI.
 
@@ -178,6 +274,7 @@ When a newer AgentMux is published, the menu shows **Update to x.y.z**: after yo
 - [Reference](docs/reference.md): tools, result delivery, models, messaging, CLI, environment variables
 - [Access and safety](docs/access.md): access modes per provider, worker permissions, worktrees
 - [Operations](docs/operations.md): doctor, recovery, limits, upgrades, tray, live validation
+- [Accounts](docs/design/account-profiles.md): saved logins, switching limits, isolated profiles
 - [Changelog](CHANGELOG.md)
 
 AgentMux is early alpha; command surfaces may still change.
