@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -13,7 +13,8 @@ import { usageKey } from '../src/provider-health.js';
 import { writeFakeCommand, writeProtocolCommand } from './helpers.js';
 
 test('account registry: default keeps native home, isolated homes cannot adopt other credentials', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agentmux-profile-test-'));
+  // Windows runners can expose TEMP through a short path. Use its canonical spelling before creating profiles.
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'agentmux-profile-test-'));
   const store = new StateStore(join(root, 'state.json'));
   try {
     assert.equal((await store.load()).accountProfiles, undefined);
@@ -40,7 +41,7 @@ test('account registry: default keeps native home, isolated homes cannot adopt o
 });
 
 test('native Claude boundary keeps parallel accounts, resumes original profile, isolates quota and blocks identity drift', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agentmux-native-account-test-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'agentmux-native-account-test-'));
   const store = new StateStore(join(root, 'state.json'));
   const bin = join(root,'bin'), cwd = join(root,'repo');
   const env = {...process.env};
@@ -105,7 +106,7 @@ test('native Claude boundary keeps parallel accounts, resumes original profile, 
 });
 
 test('manual Claude login change preserves --resume and leaves a weekly limit with its owner',async () => {
-  const root = await mkdtemp(join(tmpdir(),'agentmux-switch-test-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()),'agentmux-switch-test-'));
   const login = join(root,'login');
   const oldPath = process.env.PATH;
   const store = new StateStore(join(root,'state.json'));
@@ -163,7 +164,7 @@ test('AGY JSON keeps independent pools and windows; expired or disabled quotas a
 });
 
 test('Codex catalog, inference and usage stay on each account through the public interfaces', async () => {
-  const root = await mkdtemp(join(tmpdir(),'agentmux-codex-accounts-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()),'agentmux-codex-accounts-'));
   const store = new StateStore(join(root,'state.json'));
   const bin=join(root,'bin'), cwd=join(root,'repo');
   const previous = {...process.env};
@@ -203,7 +204,7 @@ test('Codex catalog, inference and usage stay on each account through the public
 });
 
 test('native default account change does not expose the old quota, and refresh errors keep a labeled snapshot', async () => {
-  const root=await mkdtemp(join(tmpdir(),'agentmux-default-quota-'));
+  const root=await mkdtemp(join(await realpath(tmpdir()),'agentmux-default-quota-'));
   const store=new StateStore(join(root,'state.json'));
   const bin=join(root,'bin'), account=join(root,'identity.txt'), health=join(root,'health.txt');
   const previous={...process.env};
