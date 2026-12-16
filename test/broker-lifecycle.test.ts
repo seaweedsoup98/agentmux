@@ -197,9 +197,11 @@ test('a broker that cannot be used fails spawn before anything is recorded; loca
     await other.close();
   }
 
-  // A broker process that dies at start: the error carries its exit and the end of its log.
-  const previous = process.env.NODE_OPTIONS;
+  // A broker process that dies at start: the error carries its exit and the end of its log. The log is
+  // this test's own, so that no other test's broker writes the last lines.
+  const previous = process.env.NODE_OPTIONS, previousHome = process.env.AGENTMUX_HOME;
   process.env.NODE_OPTIONS = '--require=' + join(root, 'missing-preload.cjs');
+  process.env.AGENTMUX_HOME = root;
   try {
     await assert.rejects(manager.spawn({ provider: 'codex', cwd: root, prompt: 'x', access: 'read-only' }), (error: Error) => {
       assert.ok(error instanceof BrokerUnavailableError);
@@ -209,6 +211,7 @@ test('a broker that cannot be used fails spawn before anything is recorded; loca
     assert.deepEqual(Object.keys((await store.load()).jobs), []);
   } finally {
     if (previous === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previous;
+    if (previousHome === undefined) delete process.env.AGENTMUX_HOME; else process.env.AGENTMUX_HOME = previousHome;
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
