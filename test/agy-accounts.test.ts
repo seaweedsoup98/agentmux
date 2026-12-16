@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {assertProcessListIdle, removeLogin, resolveLogin, switchLogin as switchNativeAgy} from '../src/cli/native-accounts.js';
-import {agyEnvironment, chooseAgyLogin, selectedAgyLogin} from '../src/agy-login.js';
+import {agyEnvironment, chooseAgyLogin, forgetAgyFileLogin, noteAgyFileLogin, selectedAgyLogin} from '../src/agy-login.js';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -22,6 +22,29 @@ test('Antigravity changes only native login storage and keeps the same workspace
     assert.deepEqual(agyEnvironment('windows',file),base);
     await chooseAgyLogin('windows');
     assert.equal(await selectedAgyLogin(),'windows');
+  } finally {
+    if (previous===undefined) delete process.env.AGENTMUX_HOME; else process.env.AGENTMUX_HOME=previous;
+    await rm(root,{recursive:true,force:true});
+  }
+});
+test('a file login that AGY drops stays known, with when that was first noticed, until it is removed',async()=>{
+  const previous=process.env.AGENTMUX_HOME;
+  const root=await mkdtemp(join(tmpdir(),'agentmux-login-'));
+  process.env.AGENTMUX_HOME=root;
+  const at=(h:number)=>new Date(Date.UTC(2026,11,16,h));
+  try {
+    const lost=(h:number)=>({email:b.email,since:at(h).toISOString()});
+    assert.equal(await noteAgyFileLogin('required',undefined,at(1)),undefined,'never seen: nothing to list');
+    assert.equal(await noteAgyFileLogin('ready',b.email,at(2)),undefined);
+    assert.equal(await noteAgyFileLogin('unknown',undefined,at(3)),undefined,'an unknown answer is not a sign-out');
+    assert.deepEqual(await noteAgyFileLogin('required',undefined,at(4)),lost(4));
+    assert.deepEqual(await noteAgyFileLogin('required',undefined,at(5)),lost(4),'first noticed, not last');
+    assert.deepEqual(await noteAgyFileLogin('unknown',undefined,at(6)),lost(4));
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(join(root,'agy-file-login.json'),'utf8'))).sort(),['email','missingSince','seenAt'],'no token');
+    assert.equal(await noteAgyFileLogin('ready',b.email,at(7)),undefined,'signed in again');
+    assert.deepEqual(await noteAgyFileLogin('required',undefined,at(8)),lost(8));
+    await forgetAgyFileLogin();
+    assert.equal(await noteAgyFileLogin('required',undefined,at(9)),undefined,'removed in AgentMux');
   } finally {
     if (previous===undefined) delete process.env.AGENTMUX_HOME; else process.env.AGENTMUX_HOME=previous;
     await rm(root,{recursive:true,force:true});

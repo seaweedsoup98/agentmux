@@ -60,6 +60,7 @@ const install = 'usage claude-statusline install';
 /** `after` is the snapshot once another command ran; `exit` is install's exit code; `answers` is what other calls
  * print. The fake CLI touches only this folder. */
 async function check(name, snapshot, { calls = [first], expect = [], after = snapshot, exit = 0, answers = {} } = {}) {
+  const ownLogins = 'smokeLogins' in snapshot;
   [snapshot, after] = [snapshot, after].map(s => ({ smokeLogins: logins, ...s }));
   await writeFile(cli, `const fs = require('node:fs'), call = process.argv.slice(2).join(' ');
 const ran = /^(?!tray-snapshot)./m.test(fs.readFileSync('calls','utf8'));
@@ -88,7 +89,7 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
   // Claude/GPT is gray only while AGY's defaults are known to use Gemini alone.
   const pools = snapshot.providers.find(p => p.provider === 'antigravity')?.usage?.defaultPools;
   const gray = pools?.length === 1 && pools[0] === 'gemini';
-  assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered.map(l => gray ? l : l.replace(' gray=Claude/GPT Week', '')));
+  if (!ownLogins) assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered.map(l => gray ? l : l.replace(' gray=Claude/GPT Week', '')));
   for (const view of ['dashboard','agents','jobs']) {
     assert.ok(report.includes('window '+view+' ok'));
     assert.ok((await stat(log+'.'+view+'.png')).size>1000);
@@ -160,6 +161,12 @@ try {
   const use = 'accounts switch antigravity file --json', models = 'agents refresh antigravity --json';
   await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'file'}),
     {calls:[first,use,models,first],answers:{[use]:{changed:true,id:'file'}},expect:['login antigravity now file error=none']});
+  // AGY signed its file login out by itself: it stays listed, and signing in again names no ID.
+  const dropped = {antigravity:[logins.antigravity[0],{id:'file',email:'second@example.invalid',selected:false,status:'sign-in required',signedOutSince:at(-2*3600e3)}]};
+  const enroll = 'accounts enroll antigravity';
+  await check('a login AGY dropped stays listed to sign in again', claude('missing',{},{smokeLogins:dropped,smokeSignIn:'file'}),
+    {calls:[first,enroll],answers:{[enroll]:[]},expect:['login antigravity file tag=Signed out · noticed 2h 0m ago usage=Usage unknown offers=Sign in,Remove',
+      'login antigravity signed in file error=none']});
   await check('a login that cannot be used changes nothing', claude('missing',{},{smokeSwitch:'file'}),
     {calls:[first,use],answers:{[use]:{ok:false,error:{message:'Antigravity is running.'}}},
       expect:['login antigravity now windows error=Antigravity is running.']});

@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { agyEnvironment, chooseAgyLogin, selectedAgyLogin, type AgyLogin } from '../agy-login.js';
+import { agyEnvironment, chooseAgyLogin, noteAgyFileLogin, selectedAgyLogin, type AgyLogin } from '../agy-login.js';
 import { runCommand } from '../command.js';
 import { readSubscriptionIdentity } from '../usage.js';
 import type { LoginOps } from './native-accounts.js';
@@ -21,15 +21,21 @@ export function agyAccounts(executable: string, assertIdle: LoginOps['assertIdle
   assertOwnStorage();
   const probe = (id: AgyLogin) => readSubscriptionIdentity('antigravity', executable, agyEnvironment(id));
   const selected = async () => await selectedAgyLogin() ?? 'windows';
+  let file: { state: 'ready' | 'required' | 'unknown'; identity?: string } = { state: 'unknown' };
   return {
     assertIdle,
     async list() {
       const rows = [];
       for (const id of ['windows', 'file'] as const) {
-        const { identity } = await probe(id);
+        const { state, identity } = await probe(id);
+        if (id === 'file') file = { state: identity ? 'ready' : state === 'ready' ? 'unknown' : state, identity };
         if (identity) rows.push({ id, identity, email: identity });
       }
       return rows;
+    },
+    async lost() {
+      const lost = await noteAgyFileLogin(file.state, file.identity);
+      return lost && { id: 'file', ...lost, selected: await selected() === 'file' };
     },
     async identity() { return (await probe(await selected())).identity; },
     async switchTo(id) {

@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import lockfile from 'proper-lockfile';
 import { parseAgentKind } from '../agent-catalog.js';
-import { agyEnvironment, type AgyLogin } from '../agy-login.js';
+import { agyEnvironment, forgetAgyFileLogin, type AgyLogin } from '../agy-login.js';
 import { runCommand } from '../command.js';
 import { discoverExecutable, profileKey } from '../discovery.js';
 import { forgetProfileUsage } from '../provider-health.js';
@@ -28,6 +28,8 @@ export interface LoginOps {
   enroll(io: CliIo, address?: string): Promise<void>;
   /** The live login is no longer the one before the switch. */
   loginChanged?(): Promise<void>;
+  /** A login seen before that the agent signed out or dropped by itself, after list(). */
+  lost?(): Promise<{ id: string; email?: string; since: string; selected: boolean } | undefined>;
 }
 
 export function resolveLogin(rows: SavedLogin[], selector: string) {
@@ -160,7 +162,11 @@ export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 
   if (action === 'enroll' && args[1] !== undefined) throw new Error('An account ID is only accepted for Codex and Claude.');
   return withLoginOps(provider, async ops => {
     if (action === 'remove') {
-      await removeLogin(args[1], args[2], ops);
+      // One that AGY signed out already only leaves the list.
+      const lost = args[1] === 'file' && !(await ops.list()).some(r => r.id === 'file') ? await ops.lost?.() : undefined;
+      if (lost?.selected) throw new Error('Select another login before removing this one.');
+      if (!lost) await removeLogin(args[1], args[2], ops);
+      if (provider === 'antigravity') await forgetAgyFileLogin();
       io.stdout(json ? JSON.stringify({removed:args[1]}) + '\n' : 'Removed saved login.\n');
       return 0;
     }
@@ -177,12 +183,14 @@ export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 
     const rows = await ops.list();
     const current = await ops.identity();
     const usage = json && ops.usage ? await Promise.all(rows.map(row => ops.usage!(row).catch(() => undefined))) : [];
-    const list = rows.map(({id, email, identity}, i) => {
+    const list: Array<{id: string; email?: string; selected: boolean; status?: string; signedOutSince?: string}> = rows.map(({id, email, identity}, i) => {
       const left = loginUsageView(provider, usage[i]);
       return {id, email, selected: identity === current, ...(left ? {usage: left} : {})};
     });
+    const lost = await ops.lost?.();
+    if (lost) list.push({id: lost.id, email: lost.email, selected: lost.selected, status: 'sign-in required', signedOutSince: lost.since});
     io.stdout(json ? JSON.stringify(list, null, 2) + '\n' : list.length ?
-      list.map(r => (r.selected ? '* ' : '  ') + r.id + '  ' + r.email).join('\n') + '\n' :
+      list.map(r => (r.selected ? '* ' : '  ') + r.id + '  ' + (r.email ?? '-') + (r.signedOutSince ? '  [signed out, noticed ' + r.signedOutSince + ']' : '')).join('\n') + '\n' :
       'No saved sign-ins. Run agentmux accounts enroll ' + args[0] + '.\n');
     return 0;
   });
