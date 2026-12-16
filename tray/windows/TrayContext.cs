@@ -198,7 +198,7 @@ namespace AgentMux.Tray
             ExitThread();
         }
 
-        /// <summary>Something is changed only when the snapshot names it (smokeConnect, smokeLogins, smokeCancel), which only
+        /// <summary>Something is changed only when the snapshot names it (smokeConnect, smokeLogins, smokeSwitch, smokeSignIn, smokeCancel), which only
         /// the fake CLI of scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
         private async Task CheckAgents(MainForm main, StringBuilder report)
         {
@@ -220,6 +220,7 @@ namespace AgentMux.Tray
             var logins = J.Obj(Snapshot, "smokeLogins");
             foreach (var kind in TrayModel.Kinds.Where(k => J.Get(logins, k) != null)) main.SmokePage(kind).CheckLogins(report, J.Write(J.Get(logins, kind)));
             if (J.Str(Snapshot, "smokeSwitch") is string id) await main.SmokePage("antigravity").CheckSwitch(report, id);
+            if (J.Str(Snapshot, "smokeSignIn") is string signIn) await main.SmokePage("antigravity").CheckSignIn(report, signIn);
             main.SmokePage(J.Str(Snapshot, "smokeKind") ?? first);
         }
 

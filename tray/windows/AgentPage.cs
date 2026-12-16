@@ -518,7 +518,8 @@ namespace AgentMux.Tray
             try
             {
                 Render();
-                result = await Accounts(TimeSpan.FromMinutes(7), signIn.Token, "enroll", Kind, again?.Id);
+                // AGY has one file login: it takes no ID.
+                result = await Accounts(TimeSpan.FromMinutes(7), signIn.Token, "enroll", Kind, Kind == "antigravity" ? null : again?.Id);
             }
             finally { _signIn = null; }
             if (result.Canceled || _tray.IsExiting) return false;
@@ -714,6 +715,13 @@ namespace AgentMux.Tray
             foreach (var row in _logins.Controls.OfType<LoginRow>()) report.AppendLine("login " + Kind + " " + row.Describe());
         }
 
+        /// <summary>Signs a login in, through the fake CLI of scripts/verify-tray.mjs only.</summary>
+        public async Task CheckSignIn(StringBuilder report, string id)
+        {
+            await SignInAsync(Logins.First(l => l.Id == id));
+            report.AppendLine("login " + Kind + " signed in " + id + " error=" + (_loginError ?? _error ?? "none"));
+        }
+
         /// <summary>Uses another login, through the fake CLI of scripts/verify-tray.mjs only.</summary>
         public async Task CheckSwitch(StringBuilder report, string id)
         {
@@ -741,7 +749,7 @@ namespace AgentMux.Tray
             _login = login;
             _pools = pools;
             var now = DateTime.UtcNow;
-            var warning = login.SignedOut ? "Signed out" : login.ExpiryText(now);
+            var warning = login.SignedOut ? "Signed out" + (login.SignedOutSince == null ? "" : " · noticed " + J.Ago(login.SignedOutSince)) : login.ExpiryText(now);
             bool again = login.CanSignInAgain(kind, now);
             _tag = warning ?? TrayModel.Join(SavedLogin.Tag(kind, login.Id), login.Seen);
             _tagColor = warning == null ? Ui.Muted : Ui.Amber;
