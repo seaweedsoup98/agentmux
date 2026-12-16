@@ -9,7 +9,9 @@ import {
   selectedClaudeLogin,
 } from '../claude-login.js';
 import { terminateTree } from '../process.js';
-import { rememberUsage, usageKey } from '../provider-health.js';
+import { profileKey } from '../discovery.js';
+import { forgetProfileUsage, rememberUsage, usageKey } from '../provider-health.js';
+import { loginProfile } from '../saved-login.js';
 import { StateStore, agentmuxHome } from '../state.js';
 import { readClaudeUsage, readSubscriptionIdentity } from '../usage.js';
 import { loginUsageView } from './native-accounts.js';
@@ -60,6 +62,8 @@ const sameAccount = (a: Login, b: Login) =>
   Boolean(a.identity) && a.identity === b.identity && (a.organization ?? '').toLowerCase() === (b.organization ?? '').toLowerCase();
 const expired = (login: { loginExpiresAt?: string }) => login.loginExpiresAt !== undefined && Date.parse(login.loginExpiresAt) <= Date.now();
 
+const usageProfile = (deps: ClaudeAccountDeps, id: string) => loginProfile(profileKey('claude', deps.env), id);
+
 /** A row with the login's current plan usage, read from Claude Code in that login's folder. What
  * was read is kept per account, so a row whose read fails shows what was last seen. */
 async function readRow(deps: ClaudeAccountDeps, id: string, selected: boolean, withUsage: boolean): Promise<ClaudeAccountRow> {
@@ -84,8 +88,8 @@ async function readRow(deps: ClaudeAccountDeps, id: string, selected: boolean, w
   const again = read?.snapshot ? await scoped() : undefined;
   if (read?.snapshot && again && 'scope' in again && again.scope === scope) {
     const snapshot = read.snapshot;
-    // The Claude Code login's usage is also the profile's, as a usage refresh keeps it.
-    await deps.store.updateUsage((usage) => rememberUsage(usage, snapshot, id === DEFAULT_LOGIN ? undefined : scope, scope));
+    // Kept for the login as a usage refresh keeps it; the Claude Code login's is the profile's.
+    await deps.store.updateUsage((usage) => rememberUsage(usage, snapshot, id === DEFAULT_LOGIN ? undefined : usageProfile(deps, id), scope));
   }
   const usage = loginUsageView('claude', (await deps.store.usage())[usageKey('claude', scope)]);
   return { ...row, ...(usage ? { usage } : {}) };
@@ -96,6 +100,10 @@ export async function claudeRows(deps: ClaudeAccountDeps, withUsage = false): Pr
   const ids = [DEFAULT_LOGIN, ...await claudeLoginIds(deps.home)];
   // Each login answers for itself, at the same time.
   return Promise.all(ids.map((id) => readRow(deps, id, id === selected, withUsage)));
+}
+
+export async function claudeLoginEmail(deps: ClaudeAccountDeps, id = DEFAULT_LOGIN): Promise<string | undefined> {
+  return (await readLogin(deps, await loginEnv(deps, id))).identity;
 }
 
 function printRows(io: CliIo, json: boolean, rows: ClaudeAccountRow[]) {
@@ -146,6 +154,8 @@ export async function enrollClaude(deps: ClaudeAccountDeps, io: CliIo, requested
     if (existing) await deps.assertIdle();
     await installClaudeLogin(id, folder.dir, deps.home);
     kept = true;
+    // A removed account may have had this ID: its usage is not this one's.
+    if (!existing) await deps.store.updateUsage((usage) => forgetProfileUsage(usage, 'claude', usageProfile(deps, id)));
   } finally {
     if (!kept) {
       // A sign-in that is not kept ends here too, not only on this computer.

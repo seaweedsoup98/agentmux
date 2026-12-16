@@ -6,9 +6,12 @@ import test from 'node:test';
 import { DEFAULT_ACCOUNT, nativeDefaultUsageScope, selectAccount } from '../src/accounts.js';
 import { claudeAccountDeps, claudeRows, enrollClaude, removeClaude, switchClaude } from '../src/cli/claude-accounts.js';
 import { claudeBaseDir, claudeLoginDir, claudeLoginEnvironment, createClaudeLogin, removeClaudeLogin, selectedClaudeLogin } from '../src/claude-login.js';
+import { profileKey } from '../src/discovery.js';
 import { AgentManager } from '../src/manager.js';
 import { usageKey } from '../src/provider-health.js';
+import { loginProfile } from '../src/saved-login.js';
 import { StateStore } from '../src/state.js';
+import { traySnapshot } from '../src/tray-cli.js';
 import { writeFakeCommand } from './helpers.js';
 
 const RESET = Math.floor(Date.now() / 1000) + 3600;
@@ -199,6 +202,43 @@ test('Claude accounts sign in once each, and the list reads every account\'s cur
   assert.ok((await lstat(join(base, 'projects'))).isDirectory(), 'the shared conversations stay');
 }));
 
+test('the tray shows the usage of the login the workers use, not the Claude Code login\'s', () => withLogins(async ({ base, home, store, browser, executable }) => {
+  const deps = { ...claudeAccountDeps(executable), store, home, env: process.env };
+  const claude = async (usage: boolean) => {
+    const p = (await traySnapshot({ usage, startUpdateCheck() {}, startAgentUpdateCheck() {} })).providers.find((x) => x.provider === 'claude')!;
+    return { login: p.login.id, own: p.login.own, email: p.login.email, used: p.usage.windows[0]?.usedPercent ?? null, required: p.loginRequired };
+  };
+  // The email starts Claude Code, so it is read with usage only (and only where accounts can be managed).
+  const email = (address: string) => process.platform === 'win32' ? address : null;
+  await browser('b@example.invalid');
+  await enrollClaude(deps, quiet);
+  assert.deepEqual(await claude(true), { login: 'default', own: true, email: email('a@example.invalid'), used: 10, required: false });
+  await switchClaude(deps, 'claude-1');
+  assert.deepEqual(await claude(false), { login: 'claude-1', own: false, email: null, used: null, required: false }, 'nothing is known of it yet');
+  assert.deepEqual(await claude(true), { login: 'claude-1', own: false, email: email('b@example.invalid'), used: 20, required: false });
+  assert.equal((await claude(false)).used, 20, 'kept for the next snapshot');
+  // Workers on claude-1 do not need the Claude Code login; going back to it, they do.
+  await rm(join(base, 'fake-login'));
+  assert.equal((await claude(true)).required, false);
+  const available = async () => (await traySnapshot({ startUpdateCheck() {}, startAgentUpdateCheck() {} })).providers.find((x) => x.provider === 'claude')!.available;
+  assert.equal(await available(), true);
+  await switchClaude(deps, 'default');
+  const own = await claude(false);
+  assert.deepEqual([own.login, own.used, own.required], ['default', 10, true]);
+  assert.equal(await available(), false);
+  await writeFile(join(base, 'fake-login'), 'a@example.invalid');
+
+  // Another account that gets the ID of a removed one starts without its usage.
+  await removeClaude(deps, 'claude-1');
+  await browser('c@example.invalid');
+  assert.equal(await enrollClaude(deps, quiet), 'claude-1');
+  await switchClaude(deps, 'claude-1');
+  assert.equal((await claude(false)).used, null);
+  // What the list reads is what the next snapshot shows.
+  await claudeRows(deps, true);
+  assert.equal((await claude(false)).used, 30);
+}));
+
 test('a Claude worker continues its session under the account switched to, and that account keeps its own limits', () => withLogins(async ({ base, home, store, browser, calls, executable, root }) => {
   const deps = { ...claudeAccountDeps(executable), store, home, env: process.env };
   await browser('b@example.invalid');
@@ -226,6 +266,7 @@ test('a Claude worker continues its session under the account switched to, and t
     assert.equal(usage[usageKey('claude', await scope(process.env))]?.windows[0].usedPercent, 10);
     assert.equal(usage[usageKey('claude', await scope(await claudeLoginEnvironment('claude-1', process.env, home)))]?.windows[0].usedPercent, 20);
     assert.equal(usage[usageKey('claude')]?.windows[0].usedPercent, 10);
+    assert.equal(usage[usageKey('claude', loginProfile(profileKey('claude'), 'claude-1'))]?.windows[0].usedPercent, 20, 'what the tray shows for it');
 
     // A signed-out account blocks only its own turns, with what to do.
     await rm(join(claudeLoginDir('claude-1', home), 'fake-login'));

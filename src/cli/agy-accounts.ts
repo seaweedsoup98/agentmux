@@ -6,10 +6,19 @@ import { runCommand } from '../command.js';
 import { readSubscriptionIdentity } from '../usage.js';
 import type { LoginOps } from './native-accounts.js';
 
-export function agyAccounts(executable: string, assertIdle: LoginOps['assertIdle']): LoginOps {
+function assertOwnStorage() {
   if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE || process.env.SSH_TTY || process.env.SSH_CONNECTION || process.env.SSH_CLIENT) {
     throw new Error('Use a local Windows terminal without a storage override.');
   }
+}
+
+export async function agyLoginEmail(executable: string, id: AgyLogin = 'windows'): Promise<string | undefined> {
+  assertOwnStorage();
+  return (await readSubscriptionIdentity('antigravity', executable, agyEnvironment(id))).identity;
+}
+
+export function agyAccounts(executable: string, assertIdle: LoginOps['assertIdle']): LoginOps {
+  assertOwnStorage();
   const probe = (id: AgyLogin) => readSubscriptionIdentity('antigravity', executable, agyEnvironment(id));
   const selected = async () => await selectedAgyLogin() ?? 'windows';
   return {

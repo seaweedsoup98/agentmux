@@ -11,6 +11,8 @@ namespace AgentMux.Tray
     {
         private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 256 };
 
+        public static string Write(object value) => Serializer.Serialize(value);
+
         public static Dictionary<string, object> Parse(string text)
         {
             return TryParse(text, out var map, out _) ? map : null;

@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { DEFAULT_ACCOUNT, accountEnvironment, accountScope, nativeDefaultUsageScope, selectAccount, verifyAccountIdentity } from './accounts.js';
 import { ProcessRunner } from './process.js';
@@ -8,17 +9,19 @@ import { StateStore } from './state.js';
 import { fullJob } from './job-body.js';
 import { isPendingJob, type AccountProfile } from './types.js';
 import { classifyFailure, isBlockedFailure, makeFailure, mergeCheckpoint, observeProviderLine, redactDiagnostic, recoveryPrompt, replyQuotaFailure } from './compatibility.js';
-import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, type ProviderHealthOptions } from './provider-health.js';
+import { activeBlock, blockAsPreflight, clearAuthBlock, ProviderRegistry, rememberFailure, rememberUsage, usageFreshness, usageKey, type ProviderHealthOptions } from './provider-health.js';
 import { invalidateModelCatalog, inspectProviderModels, resolveProviderModel } from './models.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { acpWorkerMcpServers, claudeWorkerMcpConfig, workerMcpMode, type WorkerMcpConfig } from './worker-mcp.js';
 import { loginHint } from './doctor.js';
-import { readCodexUsage, readClaudeUsage, readAgyUsage, type UsageProbe } from './usage.js';
+import { currentUsage, readCodexUsage, readClaudeUsage, readAgyUsage, type UsageProbe } from './usage.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { CODEX_PLAN_PROVIDER, CodexLoginError, DEFAULT_LOGIN, codexPlanArgs, codexPlanEnvironment, prepareCodexLogin, selectedCodexLogin, type CodexTurnLogin } from './codex-login.js';
 import { claudeLoginEnvironment, selectedClaudeLogin } from './claude-login.js';
+import { agyEnvironment, type AgyLogin } from './agy-login.js';
+import { loginProfile, workerLogin } from './saved-login.js';
 import { agyAcpArgs, agyModeFor, loadRegistry, registryPath, transportFor, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { catalogFromOtherVersion, ensureCurrentCatalogs } from './agent-upkeep.js';
 import { versionNumber } from './native-version.js';
@@ -58,7 +61,7 @@ export class JobRuntime {
   /** Agent processes being closed, by worker: the scheduler and a kill share one close. */
   private readonly closingAgents = new Map<string, Promise<void>>();
   private readonly registry = new ProviderRegistry();
-  private readonly usageProbes = new Map<ProviderName,Promise<UsageProbe & {account?: string}>>();
+  private readonly usageProbes = new Map<string,Promise<UsageProbe & {account?: string}>>();
 
   constructor(
     private readonly store: StateStore,
@@ -99,25 +102,30 @@ export class JobRuntime {
         health=await this.registry.all(state, await this.store.usage(state), {...options,refresh:false}, agentRegistry);
       }
     }
+    health=await this.forWorkerLogins(health);
     if(!options.usage)return health;
     return Promise.all(health.map(async item=>{
-      if(!item.executable||!item.installed||item.auth==='required')return item;
+      const {login}=item;
+      if(!item.executable||!item.installed||(!login&&item.auth==='required'))return item;
       // An API key, Bedrock or Vertex login has no plan limits to read.
-      if(item.provider==='claude'&&item.authMethod==='api')return item;
+      if(item.provider==='claude'&&!login&&item.authMethod==='api')return item;
+      if(item.provider==='codex'&&login)return {...item,usageNote:'Codex reports no plan usage for a login added in AgentMux.'};
       // Claude's other feeds (worker run, statusline) can leave out windows or percentages: only its query is complete.
       const complete=item.provider!=='claude'||item.usage?.source==='claude-usage';
       if(!options.refresh&&complete&&item.usage&&Date.now()-Date.parse(item.usage.observedAt)<60_000)return item;
-      const executable=item.executable;
-      let probe=this.usageProbes.get(item.provider);
+      const executable=item.executable, probeKey=item.provider+':'+(login??'');
+      let probe=this.usageProbes.get(probeKey);
       if(!probe){
-        probe=item.provider==='codex'?readCodexUsage(executable):item.provider==='claude'?this.readClaudeLoginUsage(selectAccount(state,'claude',DEFAULT_ACCOUNT),executable):readAgyUsage(executable);
-        this.usageProbes.set(item.provider,probe);
+        probe=item.provider==='codex'?readCodexUsage(executable)
+          :item.provider==='claude'?this.readClaudeLoginUsage(selectAccount(state,'claude',DEFAULT_ACCOUNT),executable,login)
+          :readAgyUsage(executable,8000,homedir(),login?agyEnvironment(login as AgyLogin):undefined);
+        this.usageProbes.set(probeKey,probe);
       }
       try {
         const result=await probe;
         if(result.snapshot){
           const snapshot=result.snapshot;
-          await this.store.updateUsage(usage=>rememberUsage(usage,snapshot,undefined,result.account));
+          await this.store.updateUsage(usage=>rememberUsage(usage,snapshot,login?loginProfile(item.profile,login):undefined,result.account));
           const {usageSetup:_setup,...rest}=item;
           return {...rest,usage:snapshot,usageFreshness:'observed' as const,...(item.provider==='claude'?{usageQuery:'supported' as const}:{})};
         }
@@ -125,19 +133,36 @@ export class JobRuntime {
       }catch{
         return {...item,usageNote:'Native quota probe failed',usageFreshness:item.usage?'stale' as const:'unknown' as const};
       }finally{
-        if(this.usageProbes.get(item.provider)===probe)this.usageProbes.delete(item.provider);
+        if(this.usageProbes.get(probeKey)===probe)this.usageProbes.delete(probeKey);
       }
+    }));
+  }
+
+  /** Limits belong to the login the workers use: while another one is selected, what is stored for the
+   * agent's own login does not apply, nor whether that one is signed in or blocked (see preflight). */
+  private async forWorkerLogins(health: RuntimeProviderHealth[]): Promise<RuntimeProviderHealth[]> {
+    const quota=await this.store.usage();
+    return Promise.all(health.map(async item=>{
+      const login=await workerLogin(item.provider,this.store.path).catch(()=>undefined);
+      if(!login)return item;
+      const usage=currentUsage(quota[usageKey(item.provider,loginProfile(item.profile,login))]);
+      const blocks=item.blocks.filter(b=>loginBlock(b,item.provider!=='antigravity'));
+      const blocked=blocks.some(b=>b.failure.scope==='provider');
+      return {...item,login,usage,usageFreshness:usageFreshness(usage),blocks,
+        availability:blocked?'blocked' as const:'unknown' as const,
+        available:item.installed&&!blocked&&item.registered!==false&&item.enabled!==false};
     }));
   }
 
   /** A Claude limit belongs to the login it was read for, as in a worker run. A login switched to
    * while it was read is another one: what was read is not kept. */
-  private async readClaudeLoginUsage(profile: AccountProfile, executable: string): Promise<UsageProbe & {account?: string}> {
-    const login=()=>nativeDefaultUsageScope(this.store,profile,executable,process.env).then(s=>s.scope,()=>undefined);
-    const before=await login();
-    const result=await readClaudeUsage(executable);
+  private async readClaudeLoginUsage(profile: AccountProfile, executable: string, login?: string): Promise<UsageProbe & {account?: string}> {
+    const env=login?await claudeLoginEnvironment(login):process.env;
+    const account=()=>nativeDefaultUsageScope(this.store,profile,executable,process.env,env).then(s=>s.scope,()=>undefined);
+    const before=await account();
+    const result=await readClaudeUsage(executable,10_000,homedir(),env);
     if(!result.snapshot)return result;
-    const after=await login();
+    const after=await account();
     return before===after?{...result,account:after}:{note:'The Claude login changed while its usage was read'};
   }
 
@@ -472,7 +497,8 @@ export class JobRuntime {
         // Quota goes to usage.json, so a line that only reports quota does not rewrite state.json.
         const quota = observed.usage;
         // An AgentMux Claude login's quota is its own; the profile's entry is the Claude Code login's.
-        const quotaProfile = probe.claudeLogin ? probe.quotaProfile : probe.profile;
+        const quotaProfile = !probe.claudeLogin ? probe.profile
+          : probe.profile && probe.quotaProfile ? loginProfile(probe.profile, probe.claudeLogin) : undefined;
         const quotaWrite = quota && quotaProfile ? this.store.updateUsage(usage => {
           rememberUsage(usage,quota,quotaProfile,probe.quotaProfile);
         }).catch(() => undefined) : undefined;
@@ -700,7 +726,7 @@ export class JobRuntime {
       try { codexSelection = await selectedCodexLogin(dirname(this.store.path)); }
       catch (error) { return {profile,failure:makeFailure('AUTH_REQUIRED','preflight','runtime',(error as Error).message)}; }
     }
-    const loginScope = codexSelection && codexSelection !== DEFAULT_LOGIN ? profile + ':login:' + codexSelection : undefined;
+    const loginScope = codexSelection && codexSelection !== DEFAULT_LOGIN ? loginProfile(profile, codexSelection) : undefined;
     // An AgentMux Claude login has a config folder of its own, but shares its conversations with the
     // Claude Code login, so the session profile is the same.
     let claudeLogin: string | undefined;
@@ -771,13 +797,13 @@ export class JobRuntime {
     if (claudeLogin) {
       try { turnEnv = await claudeLoginEnvironment(claudeLogin, env); }
       catch (error) {
-        return {profile:profile + ':login:' + claudeLogin,failure:withClaudeLoginAction(claudeLogin,makeFailure('AUTH_REQUIRED','preflight','runtime',
+        return {profile:loginProfile(profile, claudeLogin),failure:withClaudeLoginAction(claudeLogin,makeFailure('AUTH_REQUIRED','preflight','runtime',
           'Claude account ' + claudeLogin + ' could not be used (' + (error as Error).message + ').'))};
       }
     }
     const observed = account.kind==='default' && agent.provider==='claude' && probe.health.executable
       ? await nativeDefaultUsageScope(this.store, account, probe.health.executable, env, turnEnv).catch(() => undefined) : undefined;
-    const claudeScope = claudeLogin ? observed?.scope ?? profile + ':login:' + claudeLogin : undefined;
+    const claudeScope = claudeLogin ? observed?.scope ?? loginProfile(profile, claudeLogin) : undefined;
     if (claudeLogin && observed?.state === 'required') {
       return {profile:claudeScope,failure:withClaudeLoginAction(claudeLogin,makeFailure('AUTH_REQUIRED','preflight','probe',
         'Claude account ' + claudeLogin + ' is signed out.'))};

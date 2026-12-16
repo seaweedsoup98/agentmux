@@ -21,6 +21,7 @@ import {
   TRAY_SNAPSHOT_OPTIONS,
   trayInstallAction,
   traySnapshotAction,
+  trayJobAction,
   trayStartAction,
   trayUninstallAction,
 } from '../tray-cli.js';
@@ -723,6 +724,14 @@ export const CLI_TABLE: CommandTable = {
         runWithCliError(ctx.options.json === true, ctx.io, (out) =>
           traySnapshotAction({ usage: ctx.options.usage === true }, out),
         ),
+    },
+    {
+      path: ['tray', 'job'],
+      summary: 'Show one job with its whole result, as the tray does',
+      positionals: [{ name: 'id', description: 'Job id' }],
+      options: TRAY_JSON_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => trayJobAction(ctx.positionals[0], out)),
     },
     {
       path: ['version'],

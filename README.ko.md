@@ -173,7 +173,7 @@ agentmux agents role-default reviewer --effort high
 
 계획과 실행에 서로 다른 모델을 쓸 수 있습니다. Windows tray에서:
 
-1. **Agents → AGY**를 열고 모델로 **Orchestrator**를 고릅니다.
+1. tray 패널에서 **AGY**를 누르고 모델로 **Orchestrator**를 고릅니다.
 2. **Planner**는 Gemini 4 Carbon, effort Low로 지정합니다.
 3. **Executor**는 Gemini 4 Neon, effort Medium으로 지정합니다.
 4. **Save**를 누릅니다. 이후 새 세션에 적용됩니다.
@@ -222,19 +222,19 @@ agentmux agents role-default reviewer --effort high
 
 ## Windows tray
 
-`agentmux tray install`로 설치한 아이콘을 왼쪽 클릭하면 남은 사용량, 경고, 실행 중인 작업이 보입니다. 에이전트를 선택하면 등록하거나 기본 모델과 Effort를 변경할 수 있습니다. 새로고침과 자동 시작 설정은 오른쪽 클릭 메뉴에 있습니다. [운영 가이드](docs/operations.md#windows-tray)(영문)를 참고하세요.
+`agentmux tray install`로 설치한 아이콘을 왼쪽 클릭하면 남은 사용량, 경고, 실행 중인 작업이 보입니다. 에이전트를 누르면 AgentMux 창이 열립니다. **Agents** 탭에서는 사용량, 기본 모델과 Effort, 로그인을 한 화면에서 보고 바꾸고, **Jobs** 탭에서는 최근 작업과 결과를 봅니다. 새로고침과 자동 시작 설정은 오른쪽 클릭 메뉴에 있습니다. [운영 가이드](docs/operations.md#windows-tray)(영문)를 참고하세요.
 
 새 AgentMux가 나오면 메뉴에 **Update to x.y.z**가 나타납니다. 확인하면 콘솔 창에서 `agentmux update --yes`가 실행되고, 그 setup이 tray를 다시 시작합니다.
 
 ### 계정 관리
 
-Windows tray에서 **Agents**를 열고 provider를 고른 뒤 **Accounts…**를 누릅니다.
+Windows tray에서 provider를 누르면 저장된 로그인과 각각의 남은 사용량이 보입니다.
 
-- **Add account**를 누르면 로그인을 저장합니다. 필요하면 브라우저에서 인증합니다.
-- **Switch**: 저장된 로그인으로 바꿉니다. 실행 중인 turn이 끝난 뒤 바꾸고, 기존 worker에 다음 요청을 보내면 대화가 이어집니다.
+- **Add login**: 로그인을 저장합니다. 필요하면 브라우저에서 인증합니다.
+- **Use**: 저장된 로그인으로 바꿉니다. 실행 중인 turn이 끝난 뒤 바꾸고, 기존 worker에 다음 요청을 보내면 대화가 이어집니다.
 - **Remove**: 사용 중이 아닌 로그인을 지웁니다. Codex 앱 로그인과 AGY Windows 로그인은 지울 수 없습니다.
 
-![예시 계정으로 본 트레이 계정 관리](docs/images/tray-accounts.png)
+![예시 계정으로 본 tray 창의 Claude Code 화면](docs/images/tray-accounts.png)
 
 | Provider | 추가한 로그인의 저장 위치 | 대화 이어가기와 제약 |
 | --- | --- | --- |

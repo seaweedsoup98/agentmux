@@ -20,7 +20,7 @@ namespace AgentMux.Tray
             J.List(snapshot, "providers").FirstOrDefault(p => J.Str(p, "provider") == kind);
 
         /// <summary>Why Claude's plan percentages are missing or old, and what the user can do about it.
-        /// Null when the card needs no such line. Connect is offered only where the snapshot offers the install
+        /// Null when there is nothing to say. Connect is offered only where the snapshot offers the install
         /// (a 'missing' status line, and Claude Code's own usage query not known to work): a status line of the
         /// user's own is never replaced.</summary>
         public static UsageHint ClaudeUsage(object provider)
@@ -72,6 +72,34 @@ namespace AgentMux.Tray
                 default: return kind ?? "";
             }
         }
+
+        /// <summary>"codex-cli 0.177.4" and "2.1.347 (Claude Code)" without the name.</summary>
+        public static string Version(string version)
+        {
+            var number = System.Text.RegularExpressions.Regex.Match(version ?? "", @"\d+\.\d[\w.+-]*");
+            return number.Success ? number.Value : version;
+        }
+
+        /// <summary>"Opus (latest) · High", or "Orchestrator".</summary>
+        public static string Defaults(object agent)
+        {
+            if (J.Obj(agent, "defaults", "orchestrator") != null) return "Orchestrator";
+            return Join(J.Str(agent, "defaults", "modelName") ?? "Agent default", J.Str(agent, "defaults", "thoughtLevelName"));
+        }
+
+        /// <summary>Why an agent takes no jobs now, or null.</summary>
+        public static string Off(object snapshot, string kind)
+        {
+            var provider = Provider(snapshot, kind);
+            var agent = Agent(snapshot, kind);
+            return !J.Bool(provider, "installed") ? J.Str(provider, "installation") == "broken" ? "Fails to start" : "Not installed" :
+                agent == null ? "Not registered" : !J.Bool(agent, "enabled") ? "Off" : null;
+        }
+
+        /// <summary>The smallest share left of any limit.</summary>
+        public static double? Lowest(object provider) => PlanWindow.Read(J.Obj(provider, "usage")).Min(w => w.Left);
+
+        public static string Join(params string[] parts) => string.Join(" · ", parts.Where(p => !string.IsNullOrEmpty(p)));
 
         public static string ShortLabel(string kind) => kind == "antigravity" ? "AGY" : KindLabel(kind);
 

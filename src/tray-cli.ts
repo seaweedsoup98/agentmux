@@ -9,7 +9,9 @@ import { existingBroker } from './broker-client.js';
 import { parseCommandArgs } from './cli/parser.js';
 import { formatCommand } from './cli/shell-quote.js';
 import { UsageError, type CommandSpec, type OptionSpec } from './cli/types.js';
+import { loginEmail } from './cli/native-accounts.js';
 import { hostAgentmuxTarget } from './host-targets.js';
+import { fullJob } from './job-body.js';
 import { claudeStatuslineStatus, type ClaudeStatuslineStatus } from './claude-statusline.js';
 import { redactDiagnostic } from './compatibility.js';
 import { createInstallContext, trayItem, type InstallContext } from './install/items.js';
@@ -23,8 +25,9 @@ import { poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { JobRuntime } from './runtime.js';
+import { workerLogin } from './saved-login.js';
 import { StateStore } from './state.js';
-import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type AgentmuxState } from './types.js';
+import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type AgentmuxState, type ProviderName } from './types.js';
 
 // ---------------------------------------------------------------------------
 // tray-snapshot: one JSON document with everything the tray shows.
@@ -32,6 +35,9 @@ import { PROVIDERS, isPendingJob, type AgentJob, type AgentSession, type Agentmu
 const RECENT_MS = 24 * 60 * 60_000;
 const MAX_SESSIONS = 50;
 const MAX_FAILURES = 20;
+const MAX_JOBS = 100;
+/** A job's text in the list; `tray job` gives the whole of it. */
+const JOB_TEXT = 400;
 
 export const TRAY_SNAPSHOT_OPTIONS: readonly OptionSpec[] = [
   { name: 'json', type: 'boolean', description: 'Output machine-readable JSON' },
@@ -106,6 +112,50 @@ function failuresView(state: AgentmuxState, now: number) {
     });
 }
 
+/** What there is to read about a job: its task while it waits or runs (it is deleted once the job ends),
+ * then its result, or what went wrong and what to do. */
+function jobText(job: AgentJob): { text: string; cut: boolean } {
+  if (isPendingJob(job)) return { text: job.request?.prompt ?? '', cut: false };
+  const failed = job.status !== 'succeeded' && (job.error ?? job.failure?.message);
+  if (!failed) return { text: job.response ?? '', cut: job.body?.chars.response !== undefined };
+  const action = job.failure?.action;
+  return {
+    text: redactDiagnostic(failed, Infinity) + (action ? '\n\n' + redactDiagnostic(action, Infinity) : ''),
+    cut: job.body?.chars[job.error !== undefined ? 'error' : 'failure.message'] !== undefined,
+  };
+}
+
+function jobView(job: AgentJob, agent: AgentSession | undefined, registry: AgentRegistry | undefined, max = Infinity) {
+  const provider = job.provider ?? agent?.provider ?? null;
+  const catalog = provider ? registry?.agents[provider]?.catalog : undefined;
+  const { text, cut } = jobText(job);
+  return {
+    id: job.id, agentId: job.agentId, name: agent?.name ?? null, provider, status: job.status,
+    model: agent?.orchestrator ? 'Orchestrator' : catalog?.models.find((m) => m.value === agent?.model)?.name ?? agent?.model ?? null,
+    effort: agent?.orchestrator || !agent?.effort ? null : catalog?.thoughtLevels.find((l) => l.value === agent.effort)?.name ?? agent.effort,
+    cwd: agent?.baseCwd ?? agent?.cwd ?? null,
+    activity: job.status === 'running' ? job.activity?.label ?? null : null,
+    createdAt: job.createdAt, startedAt: job.startedAt ?? null, finishedAt: job.finishedAt ?? null,
+    text: text.slice(0, max), truncated: cut || text.length > max,
+  };
+}
+
+/** Running and queued jobs, then the finished ones that are still kept, newest first. */
+function jobsView(state: AgentmuxState, registry: AgentRegistry | undefined) {
+  return Object.values(state.jobs)
+    .sort((a, b) => Number(isPendingJob(b)) - Number(isPendingJob(a)) || b.createdAt.localeCompare(a.createdAt))
+    .slice(0, MAX_JOBS).map((job) => jobView(job, state.agents[job.agentId], registry, JOB_TEXT));
+}
+
+/** The login a kind's workers use. Its email starts the agent's CLI, so it is read with usage only; a
+ * worker does not learn it. */
+async function loginView(p: RuntimeProviderHealth, statePath: string, identify: boolean) {
+  const id = await workerLogin(p.provider, statePath).catch(() => undefined);
+  const email = identify && process.platform === 'win32' && !process.env.AGENTMUX_AGENT_ID && p.installed && p.executable
+    ? await loginEmail(p.provider, p.executable, id).catch(() => undefined) : undefined;
+  return { id: id ?? (p.provider === 'antigravity' ? 'windows' : 'default'), own: !id, email: email ?? null };
+}
+
 /** How Claude's quota feed stands. `action` is what a click runs; it is offered only when no statusline
  * is set, so it never competes with the user's own. Reading this changes nothing. */
 export interface TrayUsageSetup { status: ClaudeStatuslineStatus; text: string; action: AlertAction | null }
@@ -145,14 +195,15 @@ function claudeUsageNote(p: RuntimeProviderHealth, status: ClaudeStatuslineStatu
   return seen + ' ' + next;
 }
 
-function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined, statusline: ClaudeStatuslineStatus) {
-  const loginRequired = p.auth === 'required' || p.state === 'auth_required' ||
-    p.blocks.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED');
+function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined, statusline: ClaudeStatuslineStatus, login: Awaited<ReturnType<typeof loginView>>) {
+  // The sign-in state is the agent's own login's: workers on another saved login do not need it.
+  const loginRequired = login.own && (p.auth === 'required' || p.state === 'auth_required' ||
+    p.blocks.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED'));
   return {
     provider: p.provider, label: KIND_LABELS[p.provider], installed: p.installed, installation: p.installation ?? null, state: p.state, auth: p.auth,
     authMethod: p.authMethod ?? null, version: p.version ?? null, executable: p.executable ?? null,
     available: p.available, availability: p.availability ?? 'unknown',
-    loginRequired, loginHint: p.loginHint ?? null, installHint: p.installHint ?? null,
+    login, loginRequired, loginHint: p.loginHint ?? null, installHint: p.installHint ?? null,
     error: p.error ? redactDiagnostic(p.error, 300) : null,
     warnings: (p.warnings ?? []).map((w) => redactDiagnostic(w, 500)),
     blocks: p.blocks.map((b) => ({ code: b.failure.code, model: b.model ?? null, until: b.until, message: redactDiagnostic(b.failure.message, 200) })),
@@ -226,8 +277,13 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
   const agentUpdates = await snapshotAgentUpdates(versions, options.startAgentUpdateCheck);
   // Read here, not from the broker's cached health: an account switch or a settings edit shows at once.
   const statusline = await claudeStatuslineStatus();
-  const providers = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p))
-    .map((p) => providerView(p, agentUpdates.find((u) => u.provider === p.provider), statusline));
+  const found = PROVIDERS.map((kind) => health.find((h) => h.provider === kind)).filter((p): p is RuntimeProviderHealth => Boolean(p));
+  const providers = await Promise.all(found.map(async (p) => {
+    const login = await loginView(p, store.path, options.usage === true);
+    // Switched since the usage was read, or read by a broker that does not know logins: it is another one's.
+    const read = (p.login ?? null) === (login.own ? null : login.id) ? p : { ...p, usage: undefined, usageFreshness: 'unknown' as const };
+    return providerView(read, agentUpdates.find((u) => u.provider === p.provider), statusline, login);
+  }));
   const sessions = sessionsView(state, now);
   const failures = failuresView(state, now);
 
@@ -244,7 +300,7 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     };
   });
 
-  const jobs = Object.values(state.jobs);
+  const all = Object.values(state.jobs);
   // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
   const update = await snapshotUpdate(currentLaunch(), options.startUpdateCheck);
   const inUse = registry ? agents.filter((a) => a.enabled).map((a) => a.kind) : providers.filter((p) => p.installed).map((p) => p.provider);
@@ -256,8 +312,8 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
       registeredAgents: agents.length,
       enabledAgents: agents.filter((a) => a.enabled).length,
       activeSessions: sessions.filter((s) => s.active).length,
-      running: jobs.filter((j) => j.status === 'running').length,
-      queued: jobs.filter((j) => j.status === 'queued').length,
+      running: all.filter((j) => j.status === 'running').length,
+      queued: all.filter((j) => j.status === 'queued').length,
       failedRecent: failures.length,
       loginRequired: providers.filter((p) => p.loginRequired && p.installed).map((p) => p.provider),
     },
@@ -265,6 +321,7 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     agents,
     providers,
     sessions,
+    jobs: jobsView(state, registry),
     failures,
     notes,
     /** What the user needs to do, each with its action (src/tray-alerts.ts). */
@@ -283,6 +340,18 @@ export async function traySnapshotAction(args: { usage: boolean }, out: CliOutpu
       (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n' +
       snapshot.alerts.map((a) => (a.level === 'update' ? '↑ ' : '! ') + a.title + (a.action ? ' [' + a.action.label + ']' : '') + '\n').join(''));
   }
+  return EXIT_OK;
+}
+
+/** One job with the whole text of its result, for the tray's Jobs list. */
+export async function trayJobAction(id: string, out: CliOutput): Promise<number> {
+  const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
+  const state = await store.load();
+  const job = state.jobs[id];
+  if (!job) throw new CliError('not_found', 'Job ' + id + ' is no longer kept. Finished jobs are kept for 7 days, and the newest 200 longer.');
+  const view = jobView(await fullJob(store, job), state.agents[job.agentId], await loadRegistry(registryPath(store.path)).catch(() => undefined));
+  out.write(out.json ? JSON.stringify({ ok: true, job: view }, null, 2) + '\n'
+    : (view.name ?? view.agentId) + ' (' + view.id + ') ' + view.status + '\n' + (view.text ? '\n' + view.text + '\n' : ''));
   return EXIT_OK;
 }
 

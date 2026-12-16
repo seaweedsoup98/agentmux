@@ -4,12 +4,15 @@ import lockfile from 'proper-lockfile';
 import { parseAgentKind } from '../agent-catalog.js';
 import { agyEnvironment, type AgyLogin } from '../agy-login.js';
 import { runCommand } from '../command.js';
-import { discoverExecutable } from '../discovery.js';
+import { discoverExecutable, profileKey } from '../discovery.js';
+import { forgetProfileUsage } from '../provider-health.js';
+import { loginProfile } from '../saved-login.js';
+import { StateStore } from '../state.js';
 import { currentUsage, readAgyUsage } from '../usage.js';
 import { poolLabel, windowLabel } from '../usage-labels.js';
-import { agyAccounts } from './agy-accounts.js';
-import { claudeAccountDeps, runClaudeAccounts } from './claude-accounts.js';
-import { codexAccountDeps, runCodexAccounts } from './codex-accounts.js';
+import { agyAccounts, agyLoginEmail } from './agy-accounts.js';
+import { claudeAccountDeps, claudeLoginEmail, runClaudeAccounts } from './claude-accounts.js';
+import { codexAccountDeps, codexLoginEmail, runCodexAccounts } from './codex-accounts.js';
 import type { ProviderName, UsageSnapshot } from '../types.js';
 import type { CliIo } from './types.js';
 
@@ -108,8 +111,10 @@ async function withSelectionLock<T>(provider: ProviderName, run: (executable: st
   if (process.env.AGENTMUX_AGENT_ID) throw new Error('Manage saved logins locally outside a worker.');
   const {executable} = await discoverExecutable(provider);
   if (!executable) throw new Error('Provider CLI not found.');
+  // The list, a switch or a cancelled sign-in lets go within seconds: a process that was stopped
+  // leaves its lock, which is stale after 10.
   const release = await lockfile.lock(join(homedir(), '.agentmux-login-' + provider), {
-    realpath:false, stale:120000, retries:0,
+    realpath:false, stale:10_000, retries:{retries:12, factor:1, minTimeout:1000, maxTimeout:1000},
   }).catch(() => { throw new Error('Could not lock account selection. Check for another enrollment or switch.'); });
   try { return await run(executable); }
   finally { await release(); }
@@ -138,6 +143,14 @@ export async function withLoginOps<T>(provider: 'antigravity', run: (ops: LoginO
   });
 }
 
+/** The email of a saved login, or of the agent's own one. It starts the agent's CLI (or reads the saved
+ * Codex account), and is only shown, never stored. */
+export async function loginEmail(provider: ProviderName, executable: string, id?: string): Promise<string | undefined> {
+  if (provider === 'antigravity') return agyLoginEmail(executable, id as AgyLogin | undefined);
+  if (provider === 'claude') return claudeLoginEmail(claudeAccountDeps(executable), id);
+  return codexLoginEmail(codexAccountDeps(executable), id);
+}
+
 export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 'remove', args: string[], json: boolean, io: CliIo, address?: string) {
   const provider = parseAgentKind(args[0]);
   if (address && provider !== 'claude') throw new Error('--email is only supported for Claude Code.');
@@ -158,6 +171,8 @@ export async function runNativeAccounts(action: 'saved' | 'enroll' | 'switch' | 
     }
     if (action === 'enroll') {
       await ops.enroll(io, address);
+      // The file login may have been another account's before: its usage is not this one's.
+      await new StateStore(process.env.AGENTMUX_STATE_PATH).updateUsage(usage => forgetProfileUsage(usage, provider, loginProfile(profileKey(provider), 'file')));
     }
     const rows = await ops.list();
     const current = await ops.identity();

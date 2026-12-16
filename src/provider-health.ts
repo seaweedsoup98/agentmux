@@ -8,6 +8,8 @@ import { PROVIDERS, type AgentmuxState, type ProviderBlock, type ProviderFailure
 export interface ProviderHealthOptions { refresh?: boolean; details?: boolean; usage?: boolean }
 export interface RuntimeProviderHealth extends ProviderHealth {
   profile: string;
+  /** The saved login workers use instead of the agent's own (saved-login.ts): the usage is that login's. */
+  login?: string;
   blocks: ProviderBlock[];
   usage?: UsageSnapshot;
   usageHint?: string;
@@ -31,6 +33,9 @@ const HEALTH_TTL = 30_000;
 const MISSING_TTL = 5_000;
 const key = (provider: ProviderName, profile: string, model?: string) => JSON.stringify([provider,profile,model ?? null]);
 export const usageKey = (provider: ProviderName, profile = profileKey(provider)) => key(provider, profile);
+
+export const usageFreshness = (usage: UsageSnapshot | undefined) =>
+  !usage ? 'unknown' as const : Date.now()-Date.parse(usage.observedAt)>10*60_000 ? 'stale' as const : 'observed' as const;
 
 /** One instance per execution owner. No polling, no credentials or inference. */
 export class ProviderRegistry {
@@ -102,7 +107,6 @@ export class ProviderRegistry {
       const profile = profileKey(provider);
       const blocks = Object.values(state.providerBlocks ?? {}).filter(b => b.provider === provider && b.profile === profile && Date.parse(b.until) > Date.now());
       const usage = currentUsage(quota[usageKey(provider)]);
-      const usageFreshness = usage ? (Date.now()-Date.parse(usage.observedAt)>10*60_000?'stale':'observed') : 'unknown';
       const entry = agentRegistry?.agents[provider];
       const blocked = blocks.some(b => b.failure.scope === 'provider');
       return {
@@ -110,7 +114,7 @@ export class ProviderRegistry {
         profile,
         blocks,
         usage,
-        usageFreshness,
+        usageFreshness: usageFreshness(usage),
         defaultModel: agentRegistry ? entry?.defaults.model : state.providerDefaults?.[provider],
         ...(agentRegistry ? registration(entry) : {}),
         ...(provider === 'claude' && !usage?.windows.length ? { usageSetup: CLAUDE_USAGE_SETUP } : {}),

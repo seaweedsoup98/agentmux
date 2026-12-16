@@ -44,17 +44,16 @@ namespace AgentMux.Tray
     /// <summary>One role of the Orchestrator: a model and its effort.</summary>
     internal sealed class OrchestratorRow
     {
-        public readonly Label Label = new Label();
-        public readonly ComboBox Model = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
-        public readonly ComboBox Level = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        public readonly UiText Label = new UiText(Ui.Muted);
+        public readonly UiSelect Model, Level;
         public event Action Changed;
         private object _catalog;
 
         public OrchestratorRow(string role)
         {
             Label.Text = role;
-            Model.AccessibleName = role + " model";
-            Level.AccessibleName = role + " effort";
+            Model = new UiSelect(role + " model");
+            Level = new UiSelect(role + " effort");
             Model.SelectedIndexChanged += (s, e) => { FillLevels(null); Changed?.Invoke(); };
         }
 
@@ -82,7 +81,7 @@ namespace AgentMux.Tray
             var model = SelectedModel;
             var levels = model == null ? null : Choice.LevelsFor(_catalog, model.Value, "antigravity");
             if (levels == null || levels.Count == 0)
-                Level.Items.Add(new Choice(null, levels != null ? AgentsForm.NotSupported : AgentsForm.UnknownLevels));
+                Level.Items.Add(new Choice(null, levels != null ? Choice.NotSupported : Choice.UnknownLevels));
             else Level.Items.AddRange(levels.ToArray());
             int index = levels == null ? -1 : levels.FindIndex(l => Orchestrator.Format(model, l.Value) == saved);
             if (index < 0 && levels != null) index = levels.FindIndex(l => l.Value == "high");

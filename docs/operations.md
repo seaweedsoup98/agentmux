@@ -96,11 +96,16 @@ Claude quota: a usage refresh (the tray, `agentmux doctor --usage`, `providers(u
 agentmux tray install            # add --autostart to start with Windows
 ```
 
-Left-click for alerts, quota remaining by period, and up to five active sessions. Press Esc or click outside to close. A blue dot means work is running, orange indicates an action, and red indicates an error. Open failure details to acknowledge that failure group. Quota is checked at startup, every five minutes and when opening the dashboard if the last check was at least two minutes ago.
+Left-click for alerts, quota remaining by period and running jobs. Press Esc or click outside to close. On an alert about failed jobs, **View** opens the job and **×** only dismisses the alert. Quota is checked at startup, every five minutes and when opening the panel if the last check was at least two minutes ago.
 
-Select a card to open Agents. Enable or disable an agent immediately, or choose a model and effort and click Save for future sessions. For a new agent, choose Load models and then Register. Re-check models requests a fresh catalog. Right-click the tray icon for Refresh, updates, Start with Windows and Quit.
+Click an agent, or the gear, to open the AgentMux window. It has two tabs:
 
-It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through `agentmux agents ... --json` and `agentmux tray-snapshot --json`. It never dispatches work or approves permissions.
+- **Agents**: one page per agent. The switch enables or disables it at once. A changed model or effort shows **Save** and **Revert** and applies to new jobs. For a new agent, choose **Load models**, then **Register**. **Re-check models** requests a fresh catalog. The login list shows what is left of each login's plan and has **Use**, **Add login** and **Remove**; see [Accounts](design/account-profiles.md). Closing the window cancels a sign-in that is still open in the browser.
+- **Jobs**: up to 100 jobs, running and queued ones first, with the task or the whole result of the selected one. **Cancel job** stops a running or queued job.
+
+Right-click the tray icon for Refresh, updates, Start with Windows and Quit.
+
+It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through the CLI (`agents`, `accounts`, `cancel`, `tray snapshot` and `tray job`, with `--json`). It never dispatches work or approves permissions.
 
 ## Real-provider validation
 

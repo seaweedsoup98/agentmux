@@ -51,6 +51,10 @@ export async function codexRows(deps: Pick<CodexAccountDeps, 'store' | 'selectio
   return rows;
 }
 
+export async function codexLoginEmail(deps: Pick<CodexAccountDeps, 'store' | 'defaultIdentity'>, id = DEFAULT_LOGIN): Promise<string | undefined> {
+  return id === DEFAULT_LOGIN ? deps.defaultIdentity() : (await deps.store.read(id)).email;
+}
+
 function printRows(io: CliIo, json: boolean, rows: CodexAccountRow[]) {
   io.stdout(json ? JSON.stringify(rows, null, 2) + '\n'
     : rows.map((r) => (r.selected ? '* ' : '  ') + r.id + '  ' + (r.email ?? '-') + (r.id === DEFAULT_LOGIN ? '  (Codex app login)' : '') +

@@ -172,7 +172,7 @@ An unknown or ambiguous model name, or a level the model does not offer, is aske
 
 **AGY Orchestrator.** It uses one model to plan and another to execute. To set both in the Windows tray:
 
-1. Open **Agents**, select AGY, and choose **Orchestrator** as the default model.
+1. Click **AGY** in the tray panel and choose **Orchestrator** as the model.
 2. Set **Planner** to Gemini 4 Carbon, **Low**.
 3. Set **Executor** to Gemini 4 Neon, **Medium**.
 4. Click **Save**. This applies to new workers.
@@ -187,7 +187,7 @@ With explicit roles, AGY runs in its stream-json mode and resumes the same conve
 
 On Windows you can save more than one login per provider and switch between them by hand. AgentMux never rotates accounts.
 
-In the tray, open **Agents**, select a provider and click **Accounts…**. **Add account** saves a login and opens a browser if needed, **Switch** selects a saved login, and **Remove** deletes one that is not in use. The same from the CLI:
+In the tray, click a provider. Its page lists the saved logins with what is left of their plans. **Add login** saves one and opens a browser if needed, **Use** switches to it, and **Remove** deletes one that is not in use. The same from the CLI:
 
 ```powershell
 agentmux accounts saved claude
@@ -197,7 +197,7 @@ agentmux accounts remove claude claude-2 "inactive@example.com"
 agentmux usage --all
 ```
 
-![Windows tray with sample accounts](docs/images/tray-accounts.png)
+![Claude Code page of the tray window with sample logins](docs/images/tray-accounts.png)
 
 Removal needs the exact ID and email, and the login must not be the selected one.
 
@@ -249,7 +249,7 @@ Writable workers that run in parallel are isolated in Git worktrees; the host re
 
 ## Windows tray
 
-`agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and active sessions. Select an agent card to open **Agents**, where you register it, change its defaults or manage its [accounts](#accounts-and-usage). Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
+`agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and running jobs. Click an agent to open the AgentMux window: **Agents** has its usage, defaults and [logins](#accounts-and-usage) on one page, and **Jobs** lists recent jobs with their results. Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
 
 When a newer AgentMux is published, the menu shows **Update to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
 

@@ -21,38 +21,68 @@ const providers = kinds.map(provider => ({
   usage: { windows: [{ label: 'Week', usedPercent: 100 }, { label: '5h', usedPercent: 0 }] },
 }));
 
+// Every state a login can be in. None of them exists.
+const day = 24 * 3600e3, at = ms => new Date(Date.now() + ms).toISOString();
+const logins = {
+  codex: [
+    { id: 'default', email: 'app@example.invalid', selected: false, status: 'ready' },
+    { id: 'chatgpt-1', email: 'one@example.invalid', selected: true, status: 'ready', usage: { observedAt: at(0), windows: [{ label: '5h', usedPercent: 84 }, { label: 'Week', usedPercent: 97 }] } },
+    { id: 'chatgpt-2', email: 'two@example.invalid', selected: false, status: 'ready', usage: { observedAt: at(-30 * day), windows: [{ label: 'Week', usedPercent: 40 }, { label: '5h', status: 'reset' }] } },
+  ],
+  claude: [
+    { id: 'default', email: 'code@example.invalid', selected: false, status: 'ready', loginExpiresAt: at(2.5 * day) },
+    { id: 'claude-1', email: 'one@example.invalid', selected: true, status: 'ready', loginExpiresAt: at(80 * day) },
+    { id: 'claude-2', email: 'two@example.invalid', selected: false, status: 'ready', loginExpiresAt: at(2.5 * day) },
+    { id: 'claude-3', selected: false, status: 'sign-in required' },
+  ],
+  antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true }, { id: 'file', email: 'alt@example.invalid', selected: false }],
+};
+const offered = [
+  'codex default tag=Codex app login usage=Usage unknown offers=Use',
+  'codex chatgpt-1 [current] tag=Added in AgentMux usage=5h 16% left · Week 3% left offers=',
+  'codex chatgpt-2 tag=Added in AgentMux · seen 30d 0h ago usage=5h reset · Week 60% left · seen 30d 0h ago offers=Use,Remove',
+  // AgentMux signs only its own logins in again, and never removes the agent's own one or the one in use.
+  'claude default tag=Sign-in expires in 3 days usage=Usage unknown offers=Use',
+  'claude claude-1 [current] tag=Added in AgentMux usage=Usage unknown offers=',
+  'claude claude-2 tag=Sign-in expires in 3 days usage=Usage unknown offers=Use,Sign in again,Remove',
+  'claude claude-3 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
+  'antigravity windows [current] tag=Windows login usage=Usage unknown offers=',
+  'antigravity file tag=File login usage=Usage unknown offers=Use,Remove',
+].map(line => 'login ' + line);
+
 const first = 'tray-snapshot --json --usage';
 const install = 'usage claude-statusline install';
 
-/** `after` is the snapshot once install ran; `exit` is install's exit code. The fake CLI touches only this folder. */
-async function check(name, snapshot, { calls = [first], expect = [], after = snapshot, exit = 0 } = {}) {
+/** `after` is the snapshot once another command ran; `exit` is install's exit code; `answers` is what other calls
+ * print. The fake CLI touches only this folder. */
+async function check(name, snapshot, { calls = [first], expect = [], after = snapshot, exit = 0, answers = {} } = {}) {
+  [snapshot, after] = [snapshot, after].map(s => ({ smokeLogins: logins, ...s }));
   await writeFile(cli, `const fs = require('node:fs'), call = process.argv.slice(2).join(' ');
-const ran = fs.readFileSync('calls','utf8').includes(${JSON.stringify(install)});
+const ran = /^(?!tray-snapshot)./m.test(fs.readFileSync('calls','utf8'));
 fs.appendFileSync('calls', call+'\\n');
+const answer = ${JSON.stringify(answers)}[call];
 if (call === ${JSON.stringify(install)}) process.exitCode = ${exit};
+else if (answer) { console.log(JSON.stringify(answer)); process.exitCode = answer.ok === false ? 1 : 0; }
 else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringify(snapshot)}));`);
   await writeFile(join(dir,'calls'), '');
   await rm(log, {force:true});
   await promisify(execFile)(join(dir, exe), ['--smoke', log], { cwd:dir, windowsHide:true, timeout:30000 });
   assert.deepEqual((await readFile(join(dir,'calls'),'utf8')).trim().split('\n'), calls, 'selections must use the cache');
   const report = await readFile(log,'utf8');
-  const usage = report.split(/\r?\n/).filter(line => /^(claude usage|connect result)/.test(line));
-  for (const line of expect) assert.ok(usage.includes(line), name+': expected "'+line+'" in\n'+usage.join('\n'));
-  const menu = report.split(/\r?\n/).filter(line => /^(Open |Agents…|Refresh|Update AgentMux|\[x\]|Start with|Quit)/.test(line));
+  const lines = report.split(/\r?\n/);
+  for (const line of expect) assert.ok(lines.includes(line), name+': expected "'+line+'" in\n'+report);
+  const menu = lines.filter(line => /^(Open |Agents…|Refresh|Update AgentMux|\[x\]|Start with|Quit)/.test(line));
   assert.deepEqual(menu.map(s=>s.replace(/^\[x\] /,'')), ['Open AgentMux','Agents…','Refresh',
     ...(snapshot.update?.available ? ['Update AgentMux to 9.0.0…'] : []),'Start with Windows','Quit']);
   assert.ok(report.includes('alerts='+snapshot.alerts.length));
   for (const kind of kinds) {
     const registered = snapshot.agents.some(a=>a.kind===kind);
     const count = snapshot.agents.find(a=>a.kind===kind)?.defaults.orchestrator ? 3 : 2;
-    assert.ok(report.includes('agent '+kind+(registered?' Save models='+count:' Register models=0')));
+    assert.ok(report.includes('agent '+kind+(registered?' Save models='+count:' Register models=0')), report);
   }
-  // Each saved login shows what is left of its plan windows; an old reading says when it was seen.
-  assert.ok(report.includes('account default usage=Usage unknown'), report);
-  assert.ok(report.includes('account chatgpt-1 usage=5h 16% left · Week 3% left\n') || report.includes('account chatgpt-1 usage=5h 16% left · Week 3% left\r\n'), report);
-  assert.match(report, /account chatgpt-2 usage=5h reset · Week 60% left · seen \S/);
-  assert.ok(report.includes('account claude tags=Claude Code login (default) | AgentMux login claude-1 | AgentMux login claude-2'), report);
-  for (const view of ['dashboard','agents','accounts']) {
+  // Each saved login shows what is left of its plan windows and only what can be done with it.
+  assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered);
+  for (const view of ['dashboard','agents','jobs']) {
     assert.ok(report.includes('window '+view+' ok'));
     assert.ok((await stat(log+'.'+view+'.png')).size>1000);
   }
@@ -74,7 +104,7 @@ try {
   }]});
   await check('busy, disabled, sign-in, failure and update', {
     ok:true, agents:[agents[0],{...agents[1],enabled:false}], summary:{running:8},
-    sessions:Array.from({length:8},(_,i)=>({provider:'codex',name:'Test '+i,active:true})),
+    jobs:Array.from({length:8},(_,i)=>({id:'j'+i,provider:'codex',name:'Test '+i,status:'running',startedAt:at(-60e3),text:'Task'})),
     providers:[{...providers[0],loginRequired:true},providers[1]], update:{available:true,latest:'9.0.0'},
     alerts:[
       {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
@@ -112,6 +142,34 @@ try {
     {calls:[first,install,first],after:claude('conflict'),exit:1,expect:['connect result=Your own status line was left unchanged',conflict]});
   await check('connect fails', claude('missing',{},{smokeConnect:'confirm'}),
     {calls:[first,install,first],exit:1,expect:['connect result=Could not connect Claude usage',missing]});
-  await check('account switch rechecks usage', claude('missing',{},{smokeAccountChanged:true}),
-    {calls:[first,'agents refresh antigravity --json','tray-snapshot --json',first]});
+
+  const use = 'accounts switch antigravity file --json', models = 'agents refresh antigravity --json';
+  await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'file'}),
+    {calls:[first,use,models,first],answers:{[use]:{changed:true,id:'file'}},expect:['login antigravity now file error=none']});
+  await check('a login that cannot be used changes nothing', claude('missing',{},{smokeSwitch:'file'}),
+    {calls:[first,use],answers:{[use]:{ok:false,error:{message:'Antigravity is running.'}}},
+      expect:['login antigravity now windows error=Antigravity is running.']});
+
+  const job = (id, status, extra = {}) => ({id,agentId:'a',name:'worker-'+id,provider:'codex',model:'Alpha',effort:'High',cwd:'C:\\\\code',status,
+    createdAt:at(-3600e3),startedAt:at(-3500e3),finishedAt:status==='running'?null:at(-3400e3),text:'Text of '+id,truncated:false,...extra});
+  const jobs = [job('j1','running',{activity:'Editing files'}),job('j2','queued',{startedAt:null}),job('j3','succeeded',{text:'Start',truncated:true}),
+    job('j4','blocked'),job('j5','failed'),job('j6','canceled')];
+  const whole = 'tray job j3 --json', cancel = 'cancel j1 --json';
+  await check('jobs', {ok:true,agents,providers,alerts:[],summary:{running:1,queued:1},jobs},
+    {expect:['jobs Failed 2 rows=2 detail=j4 Copy','jobs Active 2 rows=2 detail=j1 Cancel job','jobs All 6 rows=6 detail=j1 Cancel job']});
+  await check('no jobs', {ok:true,agents,providers,alerts:[],jobs:[]}, {expect:['jobs Failed 0 rows=0 detail=none empty=No failed jobs.',
+    'jobs Active 0 rows=0 detail=none empty=Nothing is running.',
+    'jobs All 0 rows=0 detail=none empty=No jobs yet. A job appears here when an agent gets work through AgentMux.']});
+  await check('a long result is read whole', {ok:true,agents,providers,alerts:[],jobs:jobs.slice(2)},
+    {calls:[first,whole],answers:{[whole]:{ok:true,job:{id:'j3',status:'succeeded',text:'x'.repeat(5000)}}},expect:['job j3 text=5000']});
+  const task = 'tray job j1 --json';
+  await check('a job that ends while its task is read: the result is not shown as the task',
+    {ok:true,agents,providers,alerts:[],jobs:[job('j1','running',{text:'Task',truncated:true})]},
+    {calls:[first,task,'tray-snapshot --json'],answers:{[task]:{ok:true,job:{id:'j1',status:'succeeded',text:'Result'}}},
+      after:{ok:true,agents,providers,alerts:[],jobs:[job('j1','succeeded',{text:'Result'})]},expect:['job j1 text=6']});
+  await check('cancel a job', {ok:true,agents,providers,alerts:[],jobs,smokeCancel:'j1'},
+    {calls:[first,cancel,'tray-snapshot --json'],answers:{[cancel]:{ok:true,status:'canceled'}}});
+  await check('a job that cannot be canceled says why', {ok:true,agents,providers,alerts:[],jobs,smokeCancel:'j1'},
+    {calls:[first,cancel,'tray-snapshot --json'],answers:{[cancel]:{ok:false,error:'No such job.',next:'Refresh.'}},
+      expect:['job j1 after cancel Cancel job text=Text of j1  Could not cancel: No such job. Refresh.']});
 } finally { await rm(dir,{recursive:true,force:true,maxRetries:3}); }
