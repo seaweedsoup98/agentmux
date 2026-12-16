@@ -32,6 +32,8 @@ namespace AgentMux.Tray
 
         private object _catalog, _probed;
         private List<PlanWindow> _plan = new List<PlanWindow>();
+        private List<string> _pools;
+        private bool _stale;
         private UsageHint _hint;
         /// <summary>What the boxes, the notices and the logins were last filled from; _saved is the choice in the boxes then.</summary>
         private string _shown, _noticesShown, _loginsShown, _saved;
@@ -150,9 +152,14 @@ namespace AgentMux.Tray
         private void RenderUsage(object provider)
         {
             _plan = PlanWindow.Read(J.Obj(provider, "usage"), resets: Kind == "claude");
+            _pools = TrayModel.DefaultPools(provider);
             _hint = Kind == "claude" ? TrayModel.ClaudeUsage(provider) : null;
             bool stale = J.Str(provider, "usage", "freshness") == "stale" || _tray.LastError != null;
-            _seen.Text = _plan.Count > 0 && stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : "";
+            _stale = _plan.Count > 0 && stale;
+            // A pool that new jobs with the defaults do not use is drawn in gray, and named here once.
+            var spare = _plan.Where(w => w.Spare(_pools)).Select(w => w.Pool).Distinct().ToList();
+            _seen.Text = TrayModel.Join(_stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : null,
+                spare.Count > 0 ? string.Join(", ", spare) + " not in defaults" : null);
             _usageNote.Text = _hint?.Text ?? (_plan.Count > 0 ? "" : J.Str(provider, "usage", "note") ?? "Usage is not available yet.");
             _usageNote.Wrap = _hint == null;
             bool connect = _hint?.Action == UsageHint.Connect;
@@ -160,21 +167,23 @@ namespace AgentMux.Tray
             _usageAction.Text = connect && _tray.Connecting ? "Connecting…" : _hint?.Action ?? "";
             _usageAction.AccessibleName = connect ? "Connect Claude usage" : "Claude usage details";
             _usageAction.Enabled = !connect || _tray.CanConnect;
-            _windows.AccessibleName = string.Join(", ", _plan.Select(w => w.LongName + " " + w.Percent + " left"));
+            _windows.AccessibleName = string.Join(", ", _plan.Select(w => LongName(w) + " " + w.Percent + " left"));
             _windows.Invalidate();
         }
+
+        private string LongName(PlanWindow w) => w.LongName + (w.Spare(_pools) ? " · not in defaults" : "");
 
         private void DrawWindows(object sender, PaintEventArgs e)
         {
             var look = _look();
-            bool stale = _seen.Text != "";
+            bool stale = _stale;
             int y = 0;
             foreach (var w in _plan)
             {
                 var line = new Rectangle(0, y, _windows.Width, look.P(20));
                 var reset = TrayModel.FormatReset(w.ResetsAt);
                 var left = w.Left.HasValue ? w.Percent + " left" : reset == null ? "Reset" : "";
-                var color = stale || !w.Left.HasValue ? Ui.Muted : Ui.Level(w.Left.Value);
+                var color = w.Color(stale || w.Spare(_pools));
                 if (reset != null)
                 {
                     Ui.Text(e.Graphics, "resets " + reset, look.Text, line, Ui.Muted, right: true);
@@ -411,7 +420,7 @@ namespace AgentMux.Tray
             foreach (var row in _logins.Controls.OfType<LoginRow>().ToList()) row.Dispose();
             foreach (var login in logins)
             {
-                var row = new LoginRow(_look, Kind, login, _loginBusy == null);
+                var row = new LoginRow(_look, Kind, login, _loginBusy == null, _pools);
                 row.Use += async () => await SwitchAsync(login);
                 row.SignIn += async () => await SignInAsync(login);
                 row.Remove += async () => await RemoveAsync(login);
@@ -721,14 +730,16 @@ namespace AgentMux.Tray
         private readonly string _tag, _state;
         private readonly Color _tagColor;
         private readonly List<PlanWindow> _windows;
+        private readonly ICollection<string> _pools;
         private readonly UiButton _use;
         private readonly List<UiButton> _links = new List<UiButton>();
         public event Action Use, SignIn, Remove;
 
-        public LoginRow(Func<Look> look, string kind, SavedLogin login, bool ready) : base(Color.White)
+        public LoginRow(Func<Look> look, string kind, SavedLogin login, bool ready, ICollection<string> pools) : base(Color.White)
         {
             _look = look;
             _login = login;
+            _pools = pools;
             var now = DateTime.UtcNow;
             var warning = login.SignedOut ? "Signed out" : login.ExpiryText(now);
             bool again = login.CanSignInAgain(kind, now);
@@ -754,6 +765,7 @@ namespace AgentMux.Tray
         }
 
         public string Describe() => _login.Id + (_login.Selected ? " [current]" : "") + " tag=" + _tag + " usage=" + _login.Usage +
+            (_login.Windows.Any(w => w.Spare(_pools)) ? " gray=" + string.Join(",", _login.Windows.Where(w => w.Spare(_pools)).Select(w => w.Name)) : "") +
             " offers=" + string.Join(",", new[] { _use }.Concat(_links).Where(b => b != null).Select(b => b.Text));
 
         // The row is inside the card's 1 px edge.
@@ -795,7 +807,7 @@ namespace AgentMux.Tray
                 bool alone = w.Pool != null && _windows.Count(o => o.Pool == w.Pool) == 1;
                 var name = w.Pool == null ? w.LongName : alone ? w.Pool : w.Pool + " " + (w.Label == "Week" ? "wk" : w.Label);
                 var percent = w.Left.HasValue ? w.Percent : "reset";
-                var color = _login.Seen != null || !w.Left.HasValue ? Ui.Muted : Ui.Level(w.Left.Value);
+                var color = w.Color(_login.Seen != null || w.Spare(_pools));
                 Ui.Text(g, name, look.Small, new Rectangle(x, P(13), each - look.Width(percent, look.Small) - P(4), P(18)), Ui.Muted);
                 Ui.Text(g, percent, look.Small, new Rectangle(x, P(13), each, P(18)), color, right: true);
                 Ui.Bar(g, new Rectangle(x, P(37), each, P(6)), w.Left, color);

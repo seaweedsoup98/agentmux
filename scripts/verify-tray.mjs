@@ -18,8 +18,11 @@ const catalog = {
 const agents = kinds.map(kind => ({ kind, enabled: true, catalog, defaults: { model: 'alpha', thoughtLevel: 'high' } }));
 const providers = kinds.map(provider => ({
   provider, installed: true, available: true,
-  usage: { windows: [{ label: 'Week', usedPercent: 100 }, { label: '5h', usedPercent: 0 }] },
+  usage: { windows: [{ label: 'Week', usedPercent: 100 }, { label: '5h', usedPercent: 0 }], ...(provider === 'antigravity' ? { defaultPools: ['gemini'] } : {}) },
 }));
+// AGY counts Gemini apart from Claude and GPT: a pool its defaults do not use is shown in gray.
+const pool = (id, label, window, usedPercent) => ({ pool: id, poolLabel: label, label: window, usedPercent });
+const agyPools = [pool('gemini', 'Gemini', '5h', 15), pool('gemini', 'Gemini', 'Week', 13), pool('claude-gpt', 'Claude/GPT', 'Week', 100)];
 
 // Every state a login can be in. None of them exists.
 const day = 24 * 3600e3, at = ms => new Date(Date.now() + ms).toISOString();
@@ -35,7 +38,8 @@ const logins = {
     { id: 'claude-2', email: 'two@example.invalid', selected: false, status: 'ready', loginExpiresAt: at(2.5 * day) },
     { id: 'claude-3', selected: false, status: 'sign-in required' },
   ],
-  antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true }, { id: 'file', email: 'alt@example.invalid', selected: false }],
+  antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true },
+    { id: 'file', email: 'alt@example.invalid', selected: false, usage: { observedAt: at(0), windows: agyPools } }],
 };
 const offered = [
   'codex default tag=Codex app login usage=Usage unknown offers=Use',
@@ -47,7 +51,7 @@ const offered = [
   'claude claude-2 tag=Sign-in expires in 3 days usage=Usage unknown offers=Use,Sign in again,Remove',
   'claude claude-3 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
   'antigravity windows [current] tag=Windows login usage=Usage unknown offers=',
-  'antigravity file tag=File login usage=Usage unknown offers=Use,Remove',
+  'antigravity file tag=File login usage=Gemini 5h 85% left · Gemini Week 87% left · Claude/GPT Week 0% left gray=Claude/GPT Week offers=Use,Remove',
 ].map(line => 'login ' + line);
 
 const first = 'tray-snapshot --json --usage';
@@ -81,7 +85,10 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
     assert.ok(report.includes('agent '+kind+(registered?' Save models='+count:' Register models=0')), report);
   }
   // Each saved login shows what is left of its plan windows and only what can be done with it.
-  assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered);
+  // Claude/GPT is gray only while AGY's defaults are known to use Gemini alone.
+  const pools = snapshot.providers.find(p => p.provider === 'antigravity')?.usage?.defaultPools;
+  const gray = pools?.length === 1 && pools[0] === 'gemini';
+  assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered.map(l => gray ? l : l.replace(' gray=Claude/GPT Week', '')));
   for (const view of ['dashboard','agents','jobs']) {
     assert.ok(report.includes('window '+view+' ok'));
     assert.ok((await stat(log+'.'+view+'.png')).size>1000);
@@ -94,6 +101,13 @@ try {
   await writeFile(join(dir,'agentmux-tray.json'),JSON.stringify({command:process.execPath,args:[cli],cwd:dir}));
   await check('idle with informational notes', {ok:true,agents,providers,notes:['Old effort cleared'],alerts:[]});
   await check('first run', {ok:true,agents:[],providers:[],alerts:[]});
+  const agy = defaultPools => providers.map(p => p.provider === 'antigravity' ? {...p, usage:{windows:agyPools, defaultPools}} : p);
+  await check('AGY sums up only the pools its defaults use', {ok:true,agents,providers:agy(['gemini']),alerts:[]},
+    {expect:['tile AGY 85% left','tile Codex 0% left']});
+  await check('AGY defaults that use Claude count its pool', {ok:true,agents,providers:agy(['gemini','claude-gpt']),alerts:[]},
+    {expect:['tile AGY 0% left']});
+  await check('AGY defaults AgentMux cannot place count every pool', {ok:true,agents,providers:agy(null),alerts:[]},
+    {expect:['tile AGY 0% left']});
   const roles = {planner:'Gemini 4 Carbon (Low)',executor:'Gemini 4 Neon (XHigh)'};
   await check('independent AGY roles', {ok:true,providers,alerts:[],agents:[{
     kind:'antigravity',enabled:true,defaults:{model:'gemini-pro-orchestrator',orchestrator:roles},

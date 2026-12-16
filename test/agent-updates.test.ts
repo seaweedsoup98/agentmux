@@ -15,7 +15,7 @@ import { runAgentsUpdateHandler } from '../src/cli/agents-update.js';
 import { EXIT_FAILED, EXIT_OK } from '../src/cli/index.js';
 import { versionNumber } from '../src/native-version.js';
 import { buildAlerts, type AlertInput } from '../src/tray-alerts.js';
-import { poolLabel, windowLabel } from '../src/usage-labels.js';
+import { defaultPools, poolLabel, windowLabel } from '../src/usage-labels.js';
 import { writeFakeCommand } from './helpers.js';
 import { captureIo } from './install-machine.js';
 
@@ -194,6 +194,20 @@ test('quota windows and pools get names a person reads', () => {
   assert.equal(poolLabel('antigravity', 'claude-gpt'), 'Claude/GPT');
   assert.equal(poolLabel('antigravity', 'flash'), 'Flash');
   assert.equal(poolLabel('codex', null), null);
+});
+
+test('an agent\'s usage is summed up by the pools its defaults for new jobs use', () => {
+  const orchestrator = (planner: string, executor: string) => ({ model: 'gemini-pro-orchestrator-neon', orchestrator: { planner, executor } });
+  assert.deepEqual(defaultPools('antigravity', orchestrator('Gemini 4 Neon (High)', 'Gemini 4 Hydrogen (High)')), ['gemini']);
+  assert.deepEqual(defaultPools('antigravity', orchestrator('Gemini 4 Neon (High)', 'Claude Sonnet 5.5')), ['gemini', 'claude-gpt']);
+  assert.deepEqual(defaultPools('antigravity', { model: 'gemini-pro-orchestrator' }), ['gemini']);
+  assert.deepEqual(defaultPools('antigravity', { model: 'claude-opus-5-5' }), ['claude-gpt']);
+  assert.deepEqual(defaultPools('antigravity', { model: 'gpt-oss-120b' }), ['claude-gpt']);
+  // Not known: every pool counts, as before.
+  assert.equal(defaultPools('antigravity', { model: 'something-new' }), null);
+  assert.equal(defaultPools('antigravity', {}), null);
+  assert.equal(defaultPools('antigravity', undefined), null);
+  assert.equal(defaultPools('codex', { model: 'gpt-5.5' }), null);
 });
 
 test('every effort has a display name and a place in the order', () => {

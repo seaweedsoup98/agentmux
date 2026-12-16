@@ -1,5 +1,6 @@
 /** Names a person reads for quota windows and pools, instead of the ids the agents report
  * ("primary", "seven_day", "claude-gpt"). The tray shows these; the ids stay in the data. */
+import type { OrchestratorConfig } from './orchestrator.js';
 import type { ProviderName } from './types.js';
 
 const WINDOW_NAMES: Record<string, string> = {
@@ -30,6 +31,17 @@ export function windowLabel(window: string, durationMinutes?: number | null): st
 }
 
 const POOL_NAMES: Record<string, string> = { gemini: 'Gemini', 'claude-gpt': 'Claude/GPT' };
+
+/** The pools that new jobs with the agent's defaults draw on, or null when that is not known: an agent with
+ * one pool, no default, or a model AgentMux cannot place. Antigravity counts Gemini models apart from
+ * Claude and GPT ones; an Orchestrator draws on the pools of its planner and executor. */
+export function defaultPools(provider: ProviderName, defaults: { model?: string; orchestrator?: OrchestratorConfig } | undefined): string[] | null {
+  if (provider !== 'antigravity' || !defaults?.model) return null;
+  const roles = defaults.orchestrator ? [defaults.orchestrator.planner, defaults.orchestrator.executor].filter(Boolean) : [];
+  const models = /orchestrator/i.test(defaults.model) && roles.length ? roles : [defaults.model];
+  const pools = models.map((m) => /gemini/i.test(m) ? 'gemini' : /claude|gpt/i.test(m) ? 'claude-gpt' : null);
+  return pools.every((p) => p !== null) ? [...new Set(pools as string[])] : null;
+}
 
 /** The pool's name when an agent has more than one (Antigravity: Gemini, Claude/GPT); null for the
  * agent's own single pool. */

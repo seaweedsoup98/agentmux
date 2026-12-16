@@ -204,6 +204,7 @@ namespace AgentMux.Tray
         {
             var first = main.SmokePage(null).Kind;
             foreach (var kind in TrayModel.Kinds) main.SmokePage(kind).CheckSelections(report);
+            foreach (var kind in TrayModel.Kinds) report.AppendLine("tile " + main.SmokeTile(kind));
 
             var claude = main.SmokePage("claude");
             var connect = J.Str(Snapshot, "smokeConnect") != null;

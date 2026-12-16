@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using System.Text.RegularExpressions;
 
@@ -94,8 +95,14 @@ namespace AgentMux.Tray
     /// <summary>One limit of a plan: what is left of it and when it starts again.</summary>
     internal sealed class PlanWindow
     {
-        public string Pool, Label, ResetsAt;
+        public string Pool, PoolId, Label, ResetsAt;
         public double? Left;
+
+        /// <summary>A pool that the agent's defaults for new jobs do not use. `pools` is null when that is not known.</summary>
+        public bool Spare(ICollection<string> pools) => pools != null && PoolId != null && !pools.Contains(PoolId);
+
+        /// <summary>How much is left, in the color of how little; a spare pool or an old reading stays gray.</summary>
+        public Color Color(bool muted = false) => muted || !Left.HasValue ? Ui.Muted : Ui.Level(Left.Value);
 
         public string Name => Pool == null ? Label : Pool + " " + Label;
         /// <summary>"Gemini, 5 hours".</summary>
@@ -113,7 +120,7 @@ namespace AgentMux.Tray
                 .OrderBy(w => pools.IndexOf(J.Str(w, "poolLabel"))).ThenBy(w => J.Str(w, "label") == "5h" ? 0 : 1)
                 .Select(w => new PlanWindow
                 {
-                    Pool = J.Str(w, "poolLabel"), Label = J.Str(w, "label") ?? "Usage", ResetsAt = J.Str(w, "resetsAt"),
+                    Pool = J.Str(w, "poolLabel"), PoolId = J.Str(w, "pool"), Label = J.Str(w, "label") ?? "Usage", ResetsAt = J.Str(w, "resetsAt"),
                     Left = J.Num(w, "usedPercent") is double used ? Math.Max(0, Math.Min(100, 100 - used)) : (double?)null,
                 }).ToList();
         }

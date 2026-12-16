@@ -129,7 +129,7 @@ export function loginUsageView(provider: ProviderName, snapshot: UsageSnapshot |
   return {
     observedAt: seen ?? usage.observedAt,
     windows: usage.windows.map(w => ({
-      label: windowLabel(w.window, w.durationMinutes), poolLabel: poolLabel(provider, w.pool),
+      pool: w.pool, label: windowLabel(w.window, w.durationMinutes), poolLabel: poolLabel(provider, w.pool),
       usedPercent: w.usedPercent ?? null, resetsAt: w.resetsAt ?? null, status: w.status ?? null,
     })),
   };
