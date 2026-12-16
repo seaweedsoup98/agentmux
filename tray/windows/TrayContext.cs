@@ -45,11 +45,15 @@ namespace AgentMux.Tray
 
         public Dictionary<string, object> Snapshot { get; private set; }
         public string LastError { get; private set; }
-        /// <summary>The saved logins of each agent as last read, and the emails of logins seen in use. Only in memory.</summary>
+        /// <summary>The saved logins of each agent as last read, and the emails of logins seen in use. The names are kept
+        /// in a file beside the tray, so that the next start shows them at once.</summary>
         public readonly Dictionary<string, List<SavedLogin>> Logins = new Dictionary<string, List<SavedLogin>>();
         private readonly Dictionary<string, string> _emails = new Dictionary<string, string>();
         private readonly Dictionary<string, Task> _loginReads = new Dictionary<string, Task>();
+        private readonly string _namesFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logins.json");
         public bool Smoke => _smokeLog != null;
+        public bool ReadingUsage { get; private set; }
+        public bool ReadingLogins(string kind) => _loginReads.TryGetValue(kind, out var read) && !read.IsCompleted;
         public AgentMuxCli Cli => _cli;
         public bool IsExiting => _exiting;
         public int ExitCode { get; private set; }
@@ -58,6 +62,7 @@ namespace AgentMux.Tray
         {
             _smokeLog = smokeLog;
             _cli = AgentMuxCli.Locate(out _cliProblem, out _configWarning);
+            LoadNames();
 
             _dialogs = new DialogHost();
             _dialogs.ActiveDialogChanged += (s, e) => SyncView();
@@ -142,6 +147,7 @@ namespace AgentMux.Tray
         private async Task StartAsync()
         {
             if (_exiting) return;
+            string known = null;
             if (_cli == null)
             {
                 _firstSnapshotPending = false;
@@ -153,16 +159,17 @@ namespace AgentMux.Tray
             {
                 if (!string.IsNullOrEmpty(_configWarning))
                     Balloon("AgentMux configuration problem", _configWarning, ToolTipIcon.Warning);
+                if (_smokeLog != null) using (var form = new MainForm(this, null)) known = form.SmokeLogins();
+                // What is known already comes first, within a second. Usage and logins take the agents' own CLIs.
+                _lastUsageProbe = DateTime.UtcNow;
+                await RefreshAsync(false);
+                var logins = _smokeLog == null ? ReadAllLoginsAsync() : Task.CompletedTask;
                 await RefreshAsync(true);
+                await logins;
             }
 
-            if (_exiting) return;
-            if (_smokeLog == null)
-            {
-                await ReadAllLoginsAsync();
-                return;
-            }
-            var report = new StringBuilder(DescribeForSmoke());
+            if (_exiting || _smokeLog == null) return;
+            var report = new StringBuilder(DescribeForSmoke() + known);
             var windowsOk = true;
             foreach (var (name, create) in new (string, Func<Form>)[] {
                 ("dashboard", () => new Dashboard(this)),
@@ -227,7 +234,7 @@ namespace AgentMux.Tray
             {
                 // A page that opens meanwhile waits for the same read.
                 await Task.WhenAll(ReadAllLoginsAsync(), ReadLoginsAsync("claude"));
-                report.AppendLine("logins read " + string.Join(" ", Logins.Select(l => l.Key + "=" + l.Value.Count)));
+                report.AppendLine("logins read " + string.Join(" ", TrayModel.Kinds.Where(Logins.ContainsKey).Select(k => k + "=" + Logins[k].Count)));
             }
             var logins = J.Obj(Snapshot, "smokeLogins");
             foreach (var kind in TrayModel.Kinds.Where(k => J.Get(logins, k) != null)) main.SmokePage(kind).CheckLogins(report, J.Write(J.Get(logins, kind)));
@@ -316,7 +323,7 @@ namespace AgentMux.Tray
                     _activeRefreshHasUsage = usage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
                     try
                     {
-                        await ExecuteSingleSnapshotAsync(usage);
+                        await ExecuteSingleSnapshotAsync(_activeRefreshHasUsage);
                     }
                     finally
                     {
@@ -344,16 +351,22 @@ namespace AgentMux.Tray
             }
         }
 
-        private async Task ExecuteSingleSnapshotAsync(bool forceUsage)
+        private async Task ExecuteSingleSnapshotAsync(bool usage)
         {
             if (_exiting) return;
-            var usage = forceUsage || DateTime.UtcNow - _lastUsageProbe >= PeriodicUsageInterval;
-            if (usage) _lastUsageProbe = DateTime.UtcNow;
+            if (usage)
+            {
+                _lastUsageProbe = DateTime.UtcNow;
+                ReadingUsage = true;
+                SyncView();
+            }
             var result = await _cli.RunAsync(TimeSpan.FromSeconds(usage ? 120 : 60), "tray-snapshot", "--json", usage ? "--usage" : null);
             if (_exiting) return;
+            if (usage) ReadingUsage = false;
 
+            // What was wrong before the tray started is shown, not announced.
             var isFirstAttempt = _firstSnapshotPending;
-            _firstSnapshotPending = false;
+            if (usage) _firstSnapshotPending = false;
             if (result.Ok)
             {
                 Snapshot = result.Json;
@@ -417,33 +430,52 @@ namespace AgentMux.Tray
             SetLogins(kind, SavedLogin.Parse(result.Stdout));
         }
 
-        /// <summary>Reads the logins of every agent in use once the tray has started: they take seconds, and the
-        /// window shows them at once when it opens.</summary>
-        private async Task ReadAllLoginsAsync()
+        /// <summary>Reads the logins of every agent in use once the tray has started, so that the window has their usage
+        /// when it opens.</summary>
+        private Task ReadAllLoginsAsync() => Task.WhenAll(TrayModel.Kinds.Where(kind => TrayModel.Off(Snapshot, kind) == null).Select(async kind =>
         {
-            foreach (var kind in TrayModel.Kinds)
-            {
-                if (_exiting) return;
-                if (Logins.ContainsKey(kind) || TrayModel.Off(Snapshot, kind) != null) continue;
-                try
-                {
-                    await ReadLoginsAsync(kind);
-                    SyncView();
-                }
-                catch (Exception) { /* The agent's page reads them again and says what is wrong. */ }
-            }
-        }
+            try { await ReadLoginsAsync(kind); }
+            catch (Exception) { /* The agent's page reads them again and says what is wrong. */ }
+            SyncView();
+        }));
 
         /// <summary>An ID can be another account's than before, so what was known of this agent's logins is replaced.</summary>
         private void SetLogins(string kind, List<SavedLogin> logins)
         {
-            Logins[kind] = logins;
+            string Known(string id) => Logins.TryGetValue(kind, out var before) ? before.FirstOrDefault(l => l.Id == id)?.Email ?? "" : "";
+            Logins[kind] = logins = logins.Select(l => l.Email == "" ? l.WithEmail(Known(l.Id)) : l).ToList();
+            SaveNames();
             foreach (var key in _emails.Keys.Where(k => k.StartsWith(kind + ":", StringComparison.Ordinal)).ToList()) _emails.Remove(key);
             foreach (var login in logins.Where(l => l.Email != "")) _emails[kind + ":" + login.Id] = login.Email;
         }
 
+        private void LoadNames()
+        {
+            try
+            {
+                if (!File.Exists(_namesFile) || !J.TryParse(File.ReadAllText(_namesFile, Encoding.UTF8), out var names, out _)) return;
+                foreach (var kind in TrayModel.Kinds.Where(k => J.Get(names, k) != null))
+                {
+                    Logins[kind] = J.List(names, kind).Select(l => new SavedLogin(new Dictionary<string, object>(l) { ["kept"] = true })).Where(l => l.Id != "").ToList();
+                    foreach (var login in Logins[kind].Where(l => l.Email != "")) _emails[kind + ":" + login.Id] = login.Email;
+                }
+            }
+            catch (Exception) { /* They are read again. */ }
+        }
+
+        private void SaveNames()
+        {
+            try
+            {
+                File.WriteAllText(_namesFile, J.Write(Logins.ToDictionary(p => p.Key, p => (object)p.Value.Select(l =>
+                    new Dictionary<string, object> { ["id"] = l.Id, ["email"] = l.Email, ["selected"] = l.Selected }).ToList())), new UTF8Encoding(false));
+            }
+            catch (Exception) { /* The next start waits for them. */ }
+        }
+
         public string LoginName(string kind)
         {
+            if (Snapshot == null) return Logins.TryGetValue(kind, out var known) ? known.FirstOrDefault(l => l.Selected)?.Name(kind) ?? "" : "";
             var id = J.Str(TrayModel.Provider(Snapshot, kind), "login", "id");
             return id == null ? "" : LoginEmail(kind) ?? SavedLogin.Tag(kind, id);
         }

@@ -59,7 +59,7 @@ namespace AgentMux.Tray
             DpiChanged += (s, e) => BeginInvoke((Action)ApplyDpi);
             Resize += (s, e) => Arrange();
 
-            ClientSize = new Size(_look.P(840), _look.P(570));
+            ClientSize = new Size(_look.P(840), _look.P(606));
             _agents.Select(kind ?? TrayModel.Kinds[0]);
             _agentsTab.Checked = true;
             ApplyDpi();
@@ -190,6 +190,8 @@ namespace AgentMux.Tray
         public AgentPage SmokePage(string kind) { ShowAgent(kind); return _agents.Current; }
         public JobsView SmokeJobs() { ShowJob(null); return _jobs; }
         public string SmokeTile(string kind) => _agents.Tile(kind);
+        /// <summary>The logins as the window shows them before anything is read.</summary>
+        public string SmokeLogins() => string.Concat(TrayModel.Kinds.SelectMany(kind => SmokePage(kind).Rows.Select(row => "kept " + kind + " " + row + Environment.NewLine)));
     }
 
     /// <summary>The Agents tab: which agent, and its page under it.</summary>
@@ -262,7 +264,7 @@ namespace AgentMux.Tray
             var provider = TrayModel.Provider(_tray.Snapshot, kind);
             var lowest = TrayModel.Lowest(provider);
             return new[] { TrayModel.ShortLabel(kind), lowest.HasValue ? lowest.Value.ToString("0") + "% left" : "",
-                _tray.Snapshot == null ? "" : TrayModel.Off(_tray.Snapshot, kind) ?? _tray.LoginName(kind) };
+                (_tray.Snapshot == null ? null : TrayModel.Off(_tray.Snapshot, kind)) ?? _tray.LoginName(kind) };
         }
 
         private void DrawKind(Graphics g, UiPick pick, string kind)

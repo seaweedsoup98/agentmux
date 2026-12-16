@@ -102,12 +102,12 @@ Left-click for alerts, quota remaining by period and running jobs. Press Esc or 
 
 Click an agent, or the gear, to open the AgentMux window. It has two tabs:
 
-- **Agents**: one page per agent. The switch enables or disables it at once. A changed model or effort shows **Save** and **Revert** and applies to new jobs. For a new agent, choose **Load models**, then **Register**. **Re-check models** requests a fresh catalog. The login list shows what is left of each login's plan and has **Use**, **Add login** and **Remove**; see [Accounts](design/account-profiles.md). Closing the window cancels a sign-in that is still open in the browser.
+- **Agents**: one page per agent. The switch enables or disables it at once. A changed model or effort shows **Save** and **Revert** and applies to new jobs. For a new agent, choose **Load models**, then **Register**. **Re-check models** requests a fresh catalog. The login list shows what is left of each login's plan, with a loading circle while it is read, and has **Use**, **Add login** and **Remove**; see [Accounts](design/account-profiles.md). Closing the window cancels a sign-in that is still open in the browser.
 - **Jobs**: up to 100 jobs, running and queued ones first, with the task or the whole result of the selected one. **Cancel job** stops a running or queued job.
 
 Right-click the tray icon for Refresh, updates, Start with Windows and Quit.
 
-It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through the CLI (`agents`, `accounts`, `cancel`, `tray snapshot` and `tray job`, with `--json`). It never dispatches work or approves permissions.
+It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through the CLI (`agents`, `accounts`, `cancel`, `tray snapshot` and `tray job`, with `--json`). It never dispatches work or approves permissions. To show the logins at once when it starts, it keeps their account names (email addresses, no tokens) in `~/.agentmux/tray/logins.json`; `agentmux tray uninstall` deletes that file.
 
 ## Real-provider validation
 
