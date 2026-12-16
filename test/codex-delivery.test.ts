@@ -253,7 +253,13 @@ test('the scheduler of the owner delivers on its own, and a broker with somethin
     for (let i = 0; i < 100 && !(await message(store, 'msg_done_j_1')).readAt; i++) await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(sent.length, 1);
     assert.ok((await message(store, 'msg_done_j_1')).readAt);
-    assert.notEqual(await runtime.prepareIdleStop(), false, 'nothing is left to deliver');
+    // The saved result can be read shortly before the pass that wrote it has ended.
+    let stopped = await runtime.prepareIdleStop();
+    for (let i = 0; i < 100 && stopped === false; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      stopped = await runtime.prepareIdleStop();
+    }
+    assert.notEqual(stopped, false, 'nothing is left to deliver');
   } finally { await runtime.shutdown('test over'); await cleanup(); }
 });
 
