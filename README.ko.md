@@ -231,16 +231,16 @@ agentmux agents role-default reviewer --effort high
 Windows tray에서 provider를 누르면 저장된 로그인과 각각의 남은 사용량이 보입니다.
 
 - **Add login**: 로그인을 저장합니다. 필요하면 브라우저에서 인증합니다.
-- **Use**: 저장된 로그인으로 바꿉니다. 실행 중인 turn이 끝난 뒤 바꾸고, 기존 worker에 다음 요청을 보내면 대화가 이어집니다.
-- **Remove**: 사용 중이 아닌 로그인을 지웁니다. Codex 앱 로그인과 AGY Windows 로그인은 지울 수 없습니다.
+- **Use**: 저장된 로그인으로 바꿉니다. 언제든 바꿀 수 있습니다. 실행 중인 turn은 원래 로그인으로 끝나고, worker는 다음 turn부터 새 로그인으로 대화를 이어 갑니다.
+- **Remove**: 사용 중이 아닌 로그인을 지웁니다. 각 에이전트의 원래 로그인(Codex 앱, Claude Code, AGY Windows)은 지울 수 없습니다.
 
 ![예시 계정으로 본 tray 창의 Claude Code 화면](docs/images/tray-accounts.png)
 
 | Provider | 추가한 로그인의 저장 위치 | 대화 이어가기와 제약 |
 | --- | --- | --- |
-| Codex | Windows DPAPI(CurrentUser)로 암호화해 `~/.agentmux/codex-logins`에 저장 | ChatGPT Plus 또는 Pro 필요. 전환 전에 AgentMux의 Codex 작업이 끝날 때까지 기다리세요. 추가한 계정끼리는 같은 thread를 이어 가지만, Codex 앱 로그인(`default`)과 추가한 계정 사이에서는 이어 갈 수 없음 |
+| Codex | `~/.agentmux/codex-logins`의 계정별 폴더에 Codex 자체 로그인으로 저장(암호화됨) | 계정마다 처음 한 번 브라우저로 로그인. 언제든 전환할 수 있고, Codex 앱 로그인(`default`)을 포함한 모든 계정이 같은 thread를 이어 감. 목록에 모든 계정의 현재 사용량이 보임. Codex 앱과 터미널의 codex는 원래 로그인 그대로 |
 | Claude Code | `~/.agentmux/claude-logins`의 계정별 폴더에 Claude Code 자체 로그인으로 저장 | 계정마다 처음 한 번 브라우저로 로그인. 언제든 전환할 수 있고, AgentMux의 Claude worker는 다음 turn부터 새 로그인으로 같은 대화를 이어 감. 목록에 모든 계정의 현재 사용량과 로그인 만료일이 보임. Claude Code 로그인(`default`)과 터미널의 claude는 그대로 |
-| AGY | `~/.gemini/antigravity-cli`의 AGY 자체 파일 | Windows 로그인과 추가 Google 계정 하나까지. 전환 전에 AGY CLI와 Antigravity 앱을 종료. 대화 기록은 공유되며, AgentMux 밖의 AGY는 원래 로그인을 유지 |
+| AGY | `~/.agentmux/agy-logins`의 계정별 폴더에 AGY 자체 로그인으로 저장 | 계정마다 처음 한 번 브라우저로 로그인. 개수 제한 없이 추가하고 언제든 전환할 수 있으며, 대화 기록은 공유됨. AgentMux 밖의 AGY는 Windows 로그인을 유지 |
 
 CLI로도 할 수 있습니다. `agy`, `claude`, `codex`를 쓸 수 있으며, ID는 `saved`에서 확인합니다.
 

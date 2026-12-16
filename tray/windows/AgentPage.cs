@@ -389,7 +389,7 @@ namespace AgentMux.Tray
 
         private string LoginNote => Kind == "claude" ? "Running jobs keep their login. Claude Code keeps its own." :
             Kind == "antigravity" ? "Running jobs keep their login. AGY and Antigravity keep the Windows login." :
-            "Switch when no Codex job is running. The Codex app keeps its own login.";
+            "Running jobs keep their login. The Codex app keeps its own.";
 
         /// <summary>The saved logins; until they are read, the one in use. Its usage is the one shown above.</summary>
         private List<SavedLogin> ShownLogins()
@@ -750,7 +750,7 @@ namespace AgentMux.Tray
             bool again = login.CanSignInAgain(kind, now);
             _tag = warning ?? TrayModel.Join(SavedLogin.Tag(kind, login.Id), login.Seen);
             _tagColor = warning == null ? Ui.Muted : Ui.Amber;
-            _state = login.SignedOut ? "Sign in to see usage" : kind == "codex" && !login.IsOwn ? "Usage not reported" : "Usage not available";
+            _state = login.SignedOut ? "Sign in to see usage" : "Usage not available";
             // More than fit: the one of each pool that runs out first.
             _windows = login.Windows.Count <= 3 ? login.Windows :
                 login.Windows.GroupBy(w => w.Pool).Select(g => g.OrderBy(w => w.Left ?? 101).First()).Take(3).ToList();
@@ -765,7 +765,7 @@ namespace AgentMux.Tray
             if (login.SignedOut && again) _use = Button("Sign in", ButtonStyle.Soft, () => SignIn?.Invoke());
             else if (!login.Selected) _use = Button("Use", ButtonStyle.Soft, () => Use?.Invoke());
             if (again && !login.SignedOut) _links.Add(Button("Sign in again", ButtonStyle.Link, () => SignIn?.Invoke()));
-            if (login.CanRemove(kind)) _links.Add(Button("Remove", ButtonStyle.Link, () => Remove?.Invoke()));
+            if (login.CanRemove) _links.Add(Button("Remove", ButtonStyle.Link, () => Remove?.Invoke()));
             AccessibleName = login.DisplayName + ", " + _tag + ", " + login.Usage + (login.Selected ? ", current" : "");
         }
 

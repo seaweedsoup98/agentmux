@@ -3,10 +3,9 @@ import {
   LEGACY_FILE_LOGIN, WINDOWS_LOGIN, agyEnvironment, agyLoginDir, agyLoginEnvironment, agyLoginIds, chooseAgyLogin,
   createAgySignInFolder, installAgyLogin, isAgyFolderLogin, removeAgyLogin, removeAgySignInFolder, removeAgySignInLeftovers, selectedAgyLogin,
 } from '../agy-login.js';
-// The salted account fingerprint is the same for every agent's login folder.
-import { isPinnedClaudeAccount as isPinnedAccount, pinClaudeAccount as pinAccount } from '../claude-login.js';
 import { runCommand } from '../command.js';
 import { profileKey } from '../discovery.js';
+import { isPinnedAccount, pinAccount } from '../login-folder.js';
 import { forgetProfileUsage } from '../provider-health.js';
 import { loginProfile } from '../saved-login.js';
 import { StateStore, agentmuxHome } from '../state.js';

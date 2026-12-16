@@ -10,7 +10,9 @@ import { discoverExecutable } from '../dist/discovery.js';
 import { readSubscriptionIdentity } from '../dist/usage.js';
 import { agyAccountDeps, switchAgy } from '../dist/cli/agy-accounts.js';
 import { claudeAccountDeps, switchClaude } from '../dist/cli/claude-accounts.js';
+import { codexAccountDeps, switchCodex } from '../dist/cli/codex-accounts.js';
 import { claudeLoginEnvironment } from '../dist/claude-login.js';
+import { codexLoginEnvironment } from '../dist/codex-login.js';
 import { agyLoginEnvironment, selectedAgyEnvironment, selectedAgyLogin } from '../dist/agy-login.js';
 
 const [provider, ...args] = process.argv.slice(2);
@@ -114,13 +116,15 @@ try {
     await turn(original);
   } else {
     stage = 'preflight';
-    // Codex accounts have a check of their own: scripts/verify-codex-account-switch.mjs.
-    if (provider === 'codex') throw Error();
     // Every login shares the agent's own conversations, continued under each login in turn. The Claude
-    // selection is this test's (beside its state file); AGY's is the real one, put back at the end.
+    // and Codex selections are this test's (beside its state file); AGY's is the real one, put back at
+    // the end.
     const { start, deps, use, envOf } = provider === 'claude' ? {
       start: 'default', deps: { ...claudeAccountDeps(executable), store }, use: switchClaude,
       envOf: async id => id === 'default' ? process.env : claudeLoginEnvironment(id, process.env),
+    } : provider === 'codex' ? {
+      start: 'default', deps: { ...codexAccountDeps(executable), store }, use: switchCodex,
+      envOf: async id => id === 'default' ? process.env : codexLoginEnvironment(id, process.env),
     } : {
       start: await selectedAgyLogin() ?? 'windows', deps: agyAccountDeps(executable), use: switchAgy, envOf: id => agyLoginEnvironment(id),
     };

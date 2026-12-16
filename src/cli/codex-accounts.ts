@@ -1,58 +1,101 @@
-import { spawn } from 'node:child_process';
-import { dirname, join } from 'node:path';
-import { authorizeInBrowser, listPlanModels, OAuthError, revokeRefreshToken, type Authorized } from '../codex-oauth.js';
+import spawn from 'cross-spawn';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DEFAULT_ACCOUNT, nativeLoginScope, selectAccount } from '../accounts.js';
 import {
-  CodexLoginError, CodexLoginStore, DEFAULT_LOGIN, LOGIN_ID, chooseCodexLogin, selectedCodexLogin, type PlanCredential,
+  CODEX_LOGIN_ID, DEFAULT_LOGIN, chooseCodexLogin, codexLoginArgs, codexLoginDir, codexLoginEnvironment, codexLoginIds, createCodexSignInFolder,
+  installCodexLogin, oldCodexLoginIds, removeCodexLeftovers, removeCodexLogin, removeCodexSignInFolder, selectedCodexLogin,
 } from '../codex-login.js';
 import { profileKey } from '../discovery.js';
-import { usageKey } from '../provider-health.js';
-import { StateStore } from '../state.js';
-import { readSubscriptionIdentity } from '../usage.js';
+import { isPinnedAccount, pinAccount } from '../login-folder.js';
+import { terminateTree } from '../process.js';
+import { forgetProfileUsage, rememberUsage, usageKey } from '../provider-health.js';
+import { loginProfile } from '../saved-login.js';
+import { StateStore, agentmuxHome } from '../state.js';
+import type { UsageSnapshot } from '../types.js';
+import { readCodexLoginUsage, readSubscriptionIdentity } from '../usage.js';
 import { loginUsageView } from './native-accounts.js';
 import type { CliIo } from './types.js';
 
-/** `accounts enroll|saved|switch codex`. The default account is the Codex Desktop/CLI login in
- * CODEX_HOME, which AgentMux never signs in, out or over. Other accounts come from AgentMux's own
- * browser sign-in (Sign in with ChatGPT for open-source apps) and are stored with Windows DPAPI.
- * A switch only changes which login AgentMux's Codex workers use for their next turn. */
+/** `accounts saved|enroll|switch|remove codex`. The default account is the Codex app's own login
+ * (~/.codex), which AgentMux never signs in, out or over. Other accounts are Codex homes of
+ * AgentMux's own, each signed in once with Codex's own browser sign-in and kept signed in by Codex
+ * there. A switch only changes which login AgentMux's Codex workers use from their next turn; their
+ * threads are shared, so a thread continues. */
 
 export interface CodexAccountRow { id: string; email?: string; selected: boolean; status: string; usage?: ReturnType<typeof loginUsageView> }
 
 export interface CodexAccountDeps {
-  store: CodexLoginStore;
-  /** The folder of the AgentMux state the selection applies to. */
-  selectionDir: string;
-  /** The Codex Desktop/CLI login's identity (email), if any. Read-only. */
-  defaultIdentity(): Promise<string | undefined>;
+  executable: string;
+  store: StateStore;
+  /** Where the login folders are (per Windows user). */
+  home: string;
+  /** The environment of the Codex app login, as AgentMux workers have it. */
+  env: NodeJS.ProcessEnv;
   /** Throws when AgentMux has a Codex turn running. */
   assertIdle(): Promise<void>;
-  openBrowser(url: string): Promise<void>;
-  authorize?: typeof authorizeInBrowser;
-  /** The Codex app login's plan usage as the last usage refresh read it. An AgentMux-signed-in
-   * account has no usage query, and its turns do not report one. */
-  appUsage?(): Promise<ReturnType<typeof loginUsageView>>;
+  /** Codex's own sign-in, in the login's folder. Resolves with its exit code. */
+  signIn(env: NodeJS.ProcessEnv, io: CliIo): Promise<number>;
+  signOut(env: NodeJS.ProcessEnv): Promise<void>;
 }
 
-const VERIFY_VALIDITY_MS = 10 * 60_000;
+const SIGN_IN_MS = 6 * 60_000 + 30_000;
+/** The browser signs in with whichever ChatGPT account it is already signed in to. */
+const BROWSER_HINT = ' If your browser is signed in to ChatGPT with that account, sign out of ChatGPT there (or switch accounts) first, then try again.';
 
-function status(c: PlanCredential | undefined, error?: string): string {
-  if (!c) return error ? 'unreadable' : 'unknown';
-  if (c.reauth || !c.refresh_token) return 'sign-in required';
-  return 'ready';
+const selectionDir = (deps: CodexAccountDeps) => dirname(deps.store.path);
+const selectedId = async (deps: CodexAccountDeps) => await selectedCodexLogin(selectionDir(deps)) ?? DEFAULT_LOGIN;
+
+async function loginEnv(deps: CodexAccountDeps, id: string) {
+  return id === DEFAULT_LOGIN ? deps.env : codexLoginEnvironment(id, deps.env, deps.home);
 }
 
-export async function codexRows(deps: Pick<CodexAccountDeps, 'store' | 'selectionDir' | 'defaultIdentity'>): Promise<CodexAccountRow[]> {
-  const selected = await selectedCodexLogin(deps.selectionDir) ?? DEFAULT_LOGIN;
-  const email = await deps.defaultIdentity().catch(() => undefined);
-  const rows: CodexAccountRow[] = [{ id: DEFAULT_LOGIN, ...(email ? { email } : {}), selected: selected === DEFAULT_LOGIN, status: email ? 'ready' : 'Codex login not confirmed' }];
-  for (const { id, credential, error } of await deps.store.readAll()) {
-    rows.push({ id, ...(credential?.email ? { email: credential.email } : {}), selected: selected === id, status: status(credential, error) });
+interface Login { state: 'ready' | 'required' | 'unknown'; identity?: string }
+
+/** One login, as Codex reports it there. */
+async function readLogin(deps: CodexAccountDeps, env: NodeJS.ProcessEnv): Promise<Login> {
+  return readSubscriptionIdentity('codex', deps.executable, env).catch((): Login => ({ state: 'unknown' }));
+}
+
+const usageProfile = (deps: CodexAccountDeps, id: string) => loginProfile(profileKey('codex', deps.env), id);
+
+/** A row with the login's current plan usage, read from Codex in that login's folder. What was read is
+ * kept per account, so a row whose read fails shows what was last seen. */
+async function readRow(deps: CodexAccountDeps, id: string, selected: boolean, withUsage: boolean): Promise<CodexAccountRow> {
+  let env: NodeJS.ProcessEnv;
+  try { env = await loginEnv(deps, id); }
+  catch (error) { return { id, selected, status: 'unreadable: ' + (error as Error).message }; }
+  const login: Login & { snapshot?: UsageSnapshot } = withUsage ? await readCodexLoginUsage(deps.executable, env) : await readLogin(deps, env);
+  const row: CodexAccountRow = {
+    id, selected, ...(login.identity ? { email: login.identity } : {}),
+    status: login.state === 'ready' ? 'ready' : login.state === 'required' ? 'sign-in required'
+      : id === DEFAULT_LOGIN ? 'Codex app login not confirmed' : 'unknown',
+  };
+  if (!withUsage || !login.identity) return row;
+  const state = await deps.store.load();
+  const salt = state.accountUsageSalt ?? await deps.store.transaction((s) => s.accountUsageSalt ??= randomUUID());
+  const scope = nativeLoginScope(salt, selectAccount(state, 'codex', DEFAULT_ACCOUNT), deps.env, login.identity);
+  const { snapshot } = login;
+  if (snapshot) {
+    // Kept for the login as a usage refresh keeps it; the Codex app login's is the profile's.
+    await deps.store.updateUsage((usage) => rememberUsage(usage, snapshot, id === DEFAULT_LOGIN ? undefined : usageProfile(deps, id), scope));
   }
-  return rows;
+  const usage = loginUsageView('codex', (await deps.store.usage())[usageKey('codex', scope)]);
+  return { ...row, ...(usage ? { usage } : {}) };
 }
 
-export async function codexLoginEmail(deps: Pick<CodexAccountDeps, 'store' | 'defaultIdentity'>, id = DEFAULT_LOGIN): Promise<string | undefined> {
-  return id === DEFAULT_LOGIN ? deps.defaultIdentity() : (await deps.store.read(id)).email;
+export async function codexRows(deps: CodexAccountDeps, withUsage = false): Promise<CodexAccountRow[]> {
+  const selected = await selectedId(deps);
+  const old = await oldCodexLoginIds(deps.home);
+  // Each login answers for itself, at the same time.
+  const rows = await Promise.all([DEFAULT_LOGIN, ...await codexLoginIds(deps.home)].map((id) => readRow(deps, id, id === selected, withUsage)));
+  return [...rows, ...old.map((id) => ({ id, selected: id === selected, status: 'sign-in required' }))];
+}
+
+export async function codexLoginEmail(deps: CodexAccountDeps, id = DEFAULT_LOGIN): Promise<string | undefined> {
+  return (await readLogin(deps, await loginEnv(deps, id))).identity;
 }
 
 function printRows(io: CliIo, json: boolean, rows: CodexAccountRow[]) {
@@ -61,154 +104,144 @@ function printRows(io: CliIo, json: boolean, rows: CodexAccountRow[]) {
       (r.status === 'ready' ? '' : '  [' + r.status + ']')).join('\n') + '\n');
 }
 
-async function nextId(store: CodexLoginStore): Promise<string> {
-  const taken = new Set(await store.ids());
-  for (let n = 1; ; n++) if (!taken.has('chatgpt-' + n)) return 'chatgpt-' + n;
+function nextId(ids: string[]): string {
+  for (let n = 1; ; n++) if (!ids.includes('chatgpt-' + n)) return 'chatgpt-' + n;
 }
 
-/** Sign in a new account, or sign an existing one in again with its own registration. */
+/** Add an account, or sign an existing one in again. The sign-in goes to a folder of its own, which
+ * becomes the login only when it is the account wanted: a login that still works is never lost. */
 export async function enrollCodex(deps: CodexAccountDeps, io: CliIo, requested?: string): Promise<string> {
-  if (requested !== undefined && (!LOGIN_ID.test(requested) || requested === DEFAULT_LOGIN)) {
+  if (requested !== undefined && (!CODEX_LOGIN_ID.test(requested) || requested === DEFAULT_LOGIN)) {
     throw new Error('Choose an account ID that starts with a lowercase letter and is not "default". The default account is your Codex app login.');
   }
-  const { store } = deps;
-  const authorize = deps.authorize ?? authorizeInBrowser;
-  const before = await deps.defaultIdentity().catch(() => undefined);
-  const existing = requested && (await store.ids()).includes(requested) ? requested : undefined;
-  const id = existing ?? requested ?? await nextId(store);
-  const hostId = await store.hostId();
-  const previous = existing ? await store.read(existing) : undefined;
-  io.stdout('AgentMux · Continue with ChatGPT in your browser to ' + (previous ? 'sign in to Codex account ' + id + ' again' : 'add Codex account ' + id) + '.\n');
-  let auth: Authorized;
+  await removeCodexLeftovers(deps.home);
+  const ids = await codexLoginIds(deps.home), old = await oldCodexLoginIds(deps.home);
+  const existing = requested && ids.includes(requested) ? requested : undefined;
+  const id = existing ?? requested ?? nextId([...ids, ...old]);
+  const others = await Promise.all([DEFAULT_LOGIN, ...ids.filter((i) => i !== id)].map(async (i): Promise<Login & { id: string }> => {
+    try { return { id: i, ...await readLogin(deps, await loginEnv(deps, i)) }; }
+    catch { return { id: i, state: 'unknown' }; }
+  }));
+  const original = others[0];
+  const folder = await createCodexSignInFolder(id, deps.env, deps.home);
+  let attempted = false, kept = false;
   try {
-    auth = await authorize({
-      endpoints: store.endpoints, hostId,
-      ...(previous ? { clientId: previous.client_id, idTokenHint: previous.id_token, ...(previous.email ? { loginHint: previous.email } : {}) } : {}),
-      open: async (url) => {
-        io.stdout('If no browser opened, visit ' + url + '\n');
-        await deps.openBrowser(url).catch(() => undefined);
-      },
-    });
-  } catch (error) {
-    if (error instanceof OAuthError) throw new Error(error.message + ' Nothing was saved.');
-    throw error;
-  }
-  const revoke = () => auth.tokens.refresh_token
-    ? revokeRefreshToken({ endpoints: store.endpoints, clientId: auth.clientId, refreshToken: auth.tokens.refresh_token }) : Promise.resolve(false);
-  try {
-    if (previous && auth.claims.sub !== previous.subject) {
-      throw new CodexLoginError('The browser signed in to a different ChatGPT account than ' + id + '. Nothing was replaced.', 'identity');
+    const again = existing || old.includes(id);
+    io.stdout('AgentMux · Sign in with ChatGPT in your browser to ' + (again ? 'sign in to Codex account ' + id + ' again' : 'add Codex account ' + id) + '.\n');
+    const code = await deps.signIn(folder.env, io);
+    attempted = true;
+    // Codex asks OpenAI about the account: a sign-in is not given up for one answer that did not come.
+    let after = await readLogin(deps, folder.env);
+    if (code === 0 && after.state === 'unknown') after = await readLogin(deps, folder.env);
+    const unchanged = again ? ' Account ' + id + ' was not changed.' : ' Nothing was added.';
+    if (code !== 0 || after.state !== 'ready' || !after.identity) throw new Error('Codex did not confirm a ChatGPT sign-in.' + unchanged);
+    if (existing && await isPinnedAccount(await codexLoginDir(id, deps.home), after.identity) === false) {
+      throw new Error('The browser signed in to a different ChatGPT account than ' + id + '.' + unchanged + BROWSER_HINT);
     }
-    const credential = store.credentialFrom(auth, previous?.ext_agent_host_id ?? hostId);
-    // The access token must work for this account's own model list before it is saved.
-    try {
-      const models = await listPlanModels({ endpoints: store.endpoints, accessToken: credential.access_token! });
-      if (!models.length) throw new CodexLoginError('This ChatGPT account returned no models for plan usage. Nothing was saved.', 'permission');
-    } catch (error) {
-      if (error instanceof OAuthError && error.kind !== 'temporary') {
-        throw new CodexLoginError('This ChatGPT account cannot use its plan in AgentMux (' + error.message + '). ChatGPT Plus or Pro is required. Nothing was saved.', 'permission');
-      }
-      if (!(error instanceof OAuthError)) throw error;
-      io.stdout('Could not check the model list now (' + error.message + '). The account is saved; the first turn will confirm access.\n');
+    const duplicate = others.find((o) => o.identity === after.identity);
+    if (duplicate) {
+      throw new Error('That ChatGPT account is already ' + (duplicate.id === DEFAULT_LOGIN ? 'your Codex app login' : 'account ' + duplicate.id) + '.' + unchanged + BROWSER_HINT);
     }
-    if (previous) await store.withLock(id, () => store.write(id, credential));
-    else await store.write(id, credential, { create: true });
-  } catch (error) {
-    // Do not leave a renewable session behind for a sign-in AgentMux did not keep.
-    await revoke();
-    throw error;
+    await pinAccount(folder.dir, after.identity);
+    // The folder it replaces may be the one a turn runs in.
+    if (existing) await deps.assertIdle();
+    await installCodexLogin(id, folder.dir, deps.home);
+    kept = true;
+    // A removed account may have had this ID: its usage is not this one's.
+    if (!existing) await deps.store.updateUsage((usage) => forgetProfileUsage(usage, 'codex', usageProfile(deps, id)));
+  } finally {
+    if (!kept) {
+      // A sign-in that is not kept ends here too, not only on this computer.
+      if (attempted) await deps.signOut(folder.env).catch(() => undefined);
+      await removeCodexSignInFolder(folder.dir).catch(() => undefined);
+    }
   }
-  const after = await deps.defaultIdentity().catch(() => undefined);
-  if (after !== before) throw new Error('Saved Codex account ' + id + ', but the Codex app login could not be confirmed unchanged. Check it before continuing.');
-  io.stdout('Saved Codex account ' + id + '. Codex app login unchanged' + ((await selectedCodexLogin(deps.selectionDir) ?? DEFAULT_LOGIN) === id ? '.' : '; selection unchanged.') + '\n');
+  if (original.identity && (await readLogin(deps, deps.env)).identity !== original.identity) {
+    throw new Error('Saved Codex account ' + id + ', but the Codex app login could not be confirmed unchanged. Check it before continuing.');
+  }
+  io.stdout('Saved Codex account ' + id + '. Codex app login unchanged' + (await selectedId(deps) === id ? '.' : '; selection unchanged.') + '\n');
   return id;
 }
 
+/** Choose the login AgentMux's Codex workers use from their next turn. A running turn finishes with
+ * the login it started with, so nothing has to stop. */
 export async function switchCodex(deps: CodexAccountDeps, selector: string): Promise<{ changed: boolean; id: string }> {
-  const rows = await codexRows(deps);
-  const key = selector.trim().toLowerCase();
-  const matches = rows.filter((r) => r.id === selector || (r.email !== undefined && r.email === key));
-  if (matches.length !== 1) throw new Error('Select one distinct account by ID from agentmux accounts saved codex.');
-  const target = matches[0];
-  const before = await selectedCodexLogin(deps.selectionDir) ?? DEFAULT_LOGIN;
-  if (before === target.id) return { changed: false, id: target.id };
-  await deps.assertIdle();
-  if (target.id !== DEFAULT_LOGIN) {
-    // Renew if needed and confirm the token is still accepted. On any failure the selection stays.
-    const fresh = await deps.store.freshAccess(target.id, VERIFY_VALIDITY_MS);
-    try { await listPlanModels({ endpoints: deps.store.endpoints, accessToken: fresh.accessToken }); }
-    catch (error) {
-      if (!(error instanceof OAuthError) || error.kind !== 'temporary') {
-        throw new Error('Codex account ' + target.id + ' was not accepted (' + (error as Error).message + '). Selection unchanged: ' + before + '.');
-      }
+  const ids = [DEFAULT_LOGIN, ...await codexLoginIds(deps.home), ...await oldCodexLoginIds(deps.home)];
+  if (!ids.includes(selector)) throw new Error('Select one account by ID from agentmux accounts saved codex.');
+  const before = await selectedId(deps);
+  if (before === selector) return { changed: false, id: selector };
+  // Back to the Codex app login is always possible: it is how workers ran before any of this.
+  if (selector !== DEFAULT_LOGIN) {
+    const { state } = await loginEnv(deps, selector).then((env) => readLogin(deps, env), (): Login => ({ state: 'required' }));
+    if (state !== 'ready') {
+      throw new Error('Codex account ' + selector + ' is not signed in' + (state === 'unknown' ? ' or could not be checked' : '') + '. Selection unchanged: ' + before + '.');
     }
-  } else if (!(await deps.defaultIdentity().catch(() => undefined))) {
-    throw new Error('The Codex app login could not be confirmed. Selection unchanged: ' + before + '.');
   }
-  await deps.assertIdle();
-  await chooseCodexLogin(target.id, deps.selectionDir);
-  if ((await selectedCodexLogin(deps.selectionDir)) !== target.id) throw new Error('Could not confirm the new selection. Check agentmux accounts saved codex.');
-  return { changed: true, id: target.id };
+  await chooseCodexLogin(selector, selectionDir(deps));
+  if (await selectedId(deps) !== selector) throw new Error('Could not confirm the new selection. Check agentmux accounts saved codex.');
+  return { changed: true, id: selector };
 }
 
-/** No AgentMux Codex turn may be running while the selection changes. */
-export async function assertNoCodexTurn(store = new StateStore(process.env.AGENTMUX_STATE_PATH)) {
+export async function removeCodex(deps: CodexAccountDeps, id: string, email?: string): Promise<void> {
+  if (id === DEFAULT_LOGIN) throw new Error('AgentMux does not remove the Codex app login. Sign out in Codex itself.');
+  const signedIn = (await codexLoginIds(deps.home)).includes(id);
+  if (!signedIn && !(await oldCodexLoginIds(deps.home)).includes(id)) throw new Error('No Codex account ' + id + '. Refresh the account list.');
+  if (await selectedId(deps) === id) throw new Error('Select another account before removing ' + id + '.');
+  await deps.assertIdle();
+  if (signedIn) {
+    const env = await loginEnv(deps, id);
+    if (email) {
+      const login = await readLogin(deps, env);
+      if (login.identity && login.identity !== email.trim().toLowerCase()) throw new Error('Account ' + id + ' changed. Refresh the account list.');
+    }
+    // End this folder's own sign-in where Codex can, then delete it.
+    await deps.signOut(env).catch(() => undefined);
+  }
+  await removeCodexLogin(id, deps.home);
+}
+
+/** No AgentMux Codex turn may be running while a login's folder goes. */
+export async function assertNoCodexTurn(store: StateStore) {
   const state = await store.load();
   const busy = Object.values(state.jobs ?? {}).filter((job) => job.status === 'running' && job.provider === 'codex');
-  if (busy.length) throw new Error(busy.length + ' AgentMux Codex turn(s) running. Wait for them to finish, or cancel them, before switching. Selection unchanged.');
+  if (busy.length) throw new Error(busy.length + ' AgentMux Codex turn(s) running. Wait for them to finish, or cancel them, before removing an account.');
 }
 
-export function openWindowsBrowser(url: string): Promise<void> {
-  // Only AgentMux's own loopback start URL is opened this way; it carries no token or hint.
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/start\/[A-Za-z0-9_-]+$/.test(url) || !process.env.SystemRoot) return Promise.resolve();
-  return new Promise((resolve) => {
-    const child = spawn(join(process.env.SystemRoot!, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url], { stdio: 'ignore', windowsHide: true, detached: true });
-    child.once('error', () => resolve());
-    child.once('spawn', () => { child.unref(); resolve(); });
+/** Run Codex's own command in a login's folder, its output passed on line by line. */
+function runCodex(executable: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, io?: CliIo): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, [...args, ...codexLoginArgs(env)], { cwd: homedir(), env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
+    const timer = setTimeout(() => { terminateTree(child); resolve(124); }, timeoutMs);
+    for (const stream of [child.stdout, child.stderr]) {
+      if (stream) createInterface({ input: stream, crlfDelay: Infinity }).on('line', (line) => io?.stdout(line + '\n'));
+    }
+    child.once('error', (error) => { clearTimeout(timer); reject(error); });
+    child.once('exit', (status) => { clearTimeout(timer); resolve(status ?? 1); });
   });
 }
 
-/** The Desktop/CLI login itself, never an override. */
-function codexAppEnvironment(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const name of Object.keys(env)) if (/^(CODEX_HOME|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY)$/i.test(name)) delete env[name];
-  return env;
-}
-
 export function codexAccountDeps(executable: string): CodexAccountDeps {
+  const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
   return {
-    store: new CodexLoginStore(),
-    selectionDir: dirname(new StateStore(process.env.AGENTMUX_STATE_PATH).path),
-    async defaultIdentity() {
-      const r = await readSubscriptionIdentity('codex', executable, codexAppEnvironment());
-      return r.identity;
-    },
-    assertIdle: () => assertNoCodexTurn(),
-    openBrowser: openWindowsBrowser,
-    // Only what was read with that same login: a refresh under another CODEX_HOME is kept apart.
-    async appUsage() { return loginUsageView('codex', (await new StateStore(process.env.AGENTMUX_STATE_PATH).usage())[usageKey('codex', profileKey('codex', codexAppEnvironment()))]); },
+    executable, store, home: agentmuxHome(), env: process.env,
+    assertIdle: () => assertNoCodexTurn(store),
+    signIn: (env, io) => runCodex(executable, ['login'], env, SIGN_IN_MS, io),
+    signOut: async (env) => { await runCodex(executable, ['logout'], env, 30_000); },
   };
 }
 
 export async function runCodexAccounts(action: 'saved' | 'enroll' | 'switch' | 'remove', args: string[], json: boolean, io: CliIo, deps: CodexAccountDeps) {
   if (action === 'remove') {
-    const id = args[1];
-    await deps.assertIdle();
-    if (id === DEFAULT_LOGIN || id === await selectedCodexLogin(deps.selectionDir))
-      throw new Error('Cannot remove the Codex app login or the selected account.');
-    await deps.store.remove(id, args[2]);
-    io.stdout(json ? JSON.stringify({removed:id}) + '\n' : 'Removed local Codex login.\n');
+    await removeCodex(deps, args[1], args[2]);
+    io.stdout(json ? JSON.stringify({ removed: args[1] }) + '\n' : 'Removed Codex account ' + args[1] + '.\n');
     return 0;
   }
   if (action === 'switch') {
     const result = await switchCodex(deps, args[1]);
-    io.stdout(json ? JSON.stringify(result) + '\n' : 'Verified login ' + result.id + (result.changed ? ' (switched).\n' : ' (already selected).\n'));
+    io.stdout(json ? JSON.stringify(result) + '\n' : 'Codex workers use ' + result.id + (result.changed ? ' from their next turn.\n' : ' (already selected).\n'));
     return 0;
   }
   if (action === 'enroll') await enrollCodex(deps, io, args[1]);
-  const rows = await codexRows(deps);
-  const app = json ? await deps.appUsage?.().catch(() => undefined) : undefined;
-  if (app) rows[0].usage = app;
-  printRows(io, json, rows);
+  printRows(io, json, await codexRows(deps, json));
   return 0;
 }

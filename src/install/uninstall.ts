@@ -4,11 +4,12 @@
  * changes. What is not AgentMux's (the user's statusline, other MCP servers, other env_vars, Run
  * values and shortcuts) is never touched: each item's `remove` takes out only its own part. */
 import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { BrokerBusyError, pendingWork, stopBroker } from '../broker-client.js';
 import { formatCommand } from '../cli/shell-quote.js';
+import { codexLoginsDir, retireCodexLogins } from '../codex-login.js';
 import { appendEvent } from '../events.js';
 import { agentHasPending } from '../manager/context.js';
 import { agentmuxHome, StateStore } from '../state.js';
@@ -292,8 +293,12 @@ async function purgeHome(home: string, homeDir: string, broker: Awaited<ReturnTy
     : purgeRefusal(home, homeDir, false, worktrees.kept.length, force);
   if (refused.refused) return { path: home, status: 'refused', detail: 'not deleted: ' + refused.refused };
   if (!existsSync(home)) return { path: home, status: 'absent', detail: 'nothing to delete at ' + home };
+  // Codex finds a thread started under an added login by that login's folder: its links stay.
+  let links = false;
   try {
-    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    links = await retireCodexLogins(home);
+    const paths = links ? (await readdir(home)).filter((name) => name !== basename(codexLoginsDir(home))).map((name) => join(home, name)) : [home];
+    for (const path of paths) await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch (error) {
     return { path: home, status: 'failed', detail: message(error) };
   }
@@ -302,7 +307,8 @@ async function purgeHome(home: string, homeDir: string, broker: Awaited<ReturnTy
   for (const entry of [...worktrees.kept, ...worktrees.failed]) {
     if (!existsSync(entry.path)) await cleanupWorktree(entry.path, entry.gitRoot).catch(() => undefined);
   }
-  return { path: home, status: 'removed', detail: 'deleted ' + home };
+  return { path: home, status: 'removed', detail: 'deleted ' + home +
+    (links ? ', except the folder links in ' + codexLoginsDir(home) + ' by which Codex finds threads started under an added login' : '') };
 }
 
 // ---------------------------------------------------------------------------
