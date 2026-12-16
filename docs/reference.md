@@ -58,7 +58,7 @@ agentmux agents disable claude
 agentmux agents list
 ```
 
-In the Windows tray, choose **Agents → AGY → Orchestrator** to set each role's model and effort. For Windows PowerShell 5.1 use the npm command shim with stop-parsing to preserve JSON quotes.
+In the Windows tray, open **AGY** and choose **Orchestrator** as the model to set each role's model and effort. For Windows PowerShell 5.1 use the npm command shim with stop-parsing to preserve JSON quotes.
 
 ```powershell
 agentmux.cmd --% agents set-default agy --model gemini-pro-orchestrator --orchestrator "{\"planner\":\"Gemini 4 Carbon (Low)\",\"executor\":\"Gemini 4 Neon (Medium)\"}"
@@ -216,6 +216,7 @@ agentmux usage claude-statusline status|install|remove   Show, set or remove the
 agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows tray
 agentmux tray uninstall|start   Remove or launch the Windows tray
 agentmux tray snapshot --json [--usage]   Tray status document (also `agentmux tray-snapshot`)
+agentmux tray job <job> [--json]   One job with its whole result, as the tray's Jobs tab shows it
 agentmux version         Print the version
 agentmux help [command...]   Help for AgentMux or one command
 ```

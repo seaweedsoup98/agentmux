@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AgentMux.Tray
@@ -14,6 +15,7 @@ namespace AgentMux.Tray
         public string Stdout = "";
         public string Stderr = "";
         public bool TimedOut;
+        public bool Canceled;
         public Dictionary<string, object> Json;
 
         public bool Ok => Json != null && J.Bool(Json, "ok");
@@ -127,14 +129,16 @@ namespace AgentMux.Tray
 
         public Task<CliResult> RunAsync(params string[] args) => RunAsync(TimeSpan.FromSeconds(90), args);
 
-        public Task<CliResult> RunAsync(TimeSpan timeout, params string[] args)
+        public Task<CliResult> RunAsync(TimeSpan timeout, params string[] args) => RunAsync(timeout, CancellationToken.None, args);
+
+        public Task<CliResult> RunAsync(TimeSpan timeout, CancellationToken cancel, params string[] args)
         {
             if (_stopped) return Task.FromResult(new CliResult { ExitCode = -1, Stderr = "AgentMux tray is exiting." });
             var all = _baseArgs.Concat(args.Where(a => a != null)).ToList();
-            return Task.Run(() => Run(all, timeout));
+            return Task.Run(() => Run(all, timeout, cancel));
         }
 
-        private CliResult Run(List<string> args, TimeSpan timeout)
+        private CliResult Run(List<string> args, TimeSpan timeout, CancellationToken cancel)
         {
             var result = new CliResult();
             if (_stopped)
@@ -159,6 +163,7 @@ namespace AgentMux.Tray
             try
             {
                 using (var process = Process.Start(psi))
+                using (cancel.Register(KillLater, process.Id))
                 {
                     process.StandardInput.Close();
                     var stdout = process.StandardOutput.ReadToEndAsync();
@@ -173,7 +178,8 @@ namespace AgentMux.Tray
                     Task.WaitAll(new Task[] { stdout, stderr }, 5000);
                     result.Stdout = stdout.IsCompleted ? stdout.Result : "";
                     result.Stderr = stderr.IsCompleted ? stderr.Result : "";
-                    result.ExitCode = result.TimedOut ? -1 : process.ExitCode;
+                    result.Canceled = cancel.IsCancellationRequested;
+                    result.ExitCode = result.TimedOut || result.Canceled ? -1 : process.ExitCode;
                 }
             }
             catch (Exception error)
@@ -214,6 +220,8 @@ namespace AgentMux.Tray
                 return false;
             }
         }
+
+        private static void KillLater(object pid) => Task.Run(() => KillTree((int)pid));
 
         private static void KillTree(int pid)
         {

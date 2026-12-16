@@ -16,7 +16,7 @@ namespace AgentMux.Tray
         private static readonly TimeSpan PeriodicUsageInterval = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan MenuUsageInterval = TimeSpan.FromMinutes(2);
         private Dashboard _panel;
-        private AgentsForm _agents;
+        private MainForm _main;
         private string _acknowledged;
         private readonly ContextMenuStrip _menu = new ContextMenuStrip();
         private readonly ToolStripMenuItem _startup = new ToolStripMenuItem("Start with Windows");
@@ -45,6 +45,10 @@ namespace AgentMux.Tray
 
         public Dictionary<string, object> Snapshot { get; private set; }
         public string LastError { get; private set; }
+        /// <summary>The saved logins of each agent as last read, and the emails of logins seen in use. Only in memory.</summary>
+        public readonly Dictionary<string, List<SavedLogin>> Logins = new Dictionary<string, List<SavedLogin>>();
+        private readonly Dictionary<string, string> _emails = new Dictionary<string, string>();
+        public bool Smoke => _smokeLog != null;
         public AgentMuxCli Cli => _cli;
         public bool IsExiting => _exiting;
         public int ExitCode { get; private set; }
@@ -113,13 +117,25 @@ namespace AgentMux.Tray
             _ = RefreshAsync(DateTime.UtcNow - _lastUsageProbe >= MenuUsageInterval, true);
         }
 
-        public void OpenAgents(string kind)
+        public void OpenAgents(string kind) => OpenMain(main => main.ShowAgent(kind));
+        public void OpenJobs(string id) => OpenMain(main => main.ShowJob(id));
+
+        private void OpenMain(Action<MainForm> show)
         {
             _panel?.Close();
             if (_cli == null || _exiting) return;
-            if (_agents != null && !_agents.IsDisposed && kind != null) _agents.SelectKind(kind);
-            _dialogs.OpenDialog("agents", "Agents", () => _agents = new AgentsForm(this, kind),
-                () => _exiting ? Task.CompletedTask : RefreshAsync());
+            if (_main == null) _dialogs.OpenDialog("agentmux", "AgentMux", () =>
+            {
+                var main = _main = new MainForm(this, null);
+                main.FormClosed += (s, e) => { _main = null; UpdateTimer(); };
+                show(main); // Before it is visible: only the page that is shown reads its logins.
+                return main;
+            });
+            else _dialogs.OpenDialog("agentmux", "AgentMux", () => _main);
+            if (_main == null) return; // Another dialog waits for an answer first.
+            show(_main);
+            UpdateTimer();
+            _ = RefreshAsync(false, true);
         }
 
         private async Task StartAsync()
@@ -143,9 +159,9 @@ namespace AgentMux.Tray
             var report = new StringBuilder(DescribeForSmoke());
             var windowsOk = true;
             foreach (var (name, create) in new (string, Func<Form>)[] {
-                ("dashboard", () => new Dashboard(this, true)),
-                ("agents", () => new AgentsForm(this, J.Obj(TrayModel.Agent(Snapshot,"antigravity"),"defaults","orchestrator") != null ? "antigravity" : null)),
-                ("accounts", () => new AccountsForm(this, "codex", true)) })
+                ("dashboard", () => new Dashboard(this)),
+                ("agents", () => new MainForm(this, J.Obj(TrayModel.Agent(Snapshot,"antigravity"),"defaults","orchestrator") != null ? "antigravity" : null)),
+                ("jobs", () => new MainForm(this, null)) })
             {
                 try
                 {
@@ -155,6 +171,11 @@ namespace AgentMux.Tray
                         form.Location = new Point(-32000, -32000);
                         form.ShowInTaskbar = false;
                         form.Show();
+                        if (form is MainForm main)
+                        {
+                            if (name == "jobs") await main.SmokeJobs().Check(report, J.Str(Snapshot, "smokeCancel"));
+                            else await CheckAgents(main, report);
+                        }
                         await Task.Delay(250);
                         using (var bitmap = new Bitmap(form.Width, form.Height))
                         {
@@ -162,13 +183,6 @@ namespace AgentMux.Tray
                             bitmap.Save(_smokeLog + "." + name + ".png", System.Drawing.Imaging.ImageFormat.Png);
                         }
                         report.AppendLine("window " + name + " ok " + form.ClientSize.Width + "x" + form.ClientSize.Height);
-                        if (form is Dashboard dashboard) await CheckClaudeUsage(dashboard, report);
-                        if (form is AgentsForm agents)
-                        {
-                            agents.CheckSelections(report);
-                            if (J.Bool(Snapshot, "smokeAccountChanged")) await agents.AccountChanged();
-                        }
-                        if (form is AccountsForm accounts) accounts.CheckSmoke(report);
                         form.Close();
                     }
                 }
@@ -184,17 +198,28 @@ namespace AgentMux.Tray
             ExitThread();
         }
 
-        /// <summary>Connect is clicked only when the snapshot says smokeConnect, which only the fake CLI of
-        /// scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
-        private async Task CheckClaudeUsage(Dashboard dashboard, StringBuilder report)
+        /// <summary>Something is changed only when the snapshot names it (smokeConnect, smokeLogins, smokeCancel), which only
+        /// the fake CLI of scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
+        private async Task CheckAgents(MainForm main, StringBuilder report)
         {
-            var click = J.Str(Snapshot, "smokeConnect") != null;
-            dashboard.CheckClaudeUsage(report, click);
-            if (!click) return;
-            await _connect;
-            dashboard.Render();
-            report.AppendLine("connect result=" + (_connectResult ?? "cancelled"));
-            dashboard.CheckClaudeUsage(report);
+            var first = main.SmokePage(null).Kind;
+            foreach (var kind in TrayModel.Kinds) main.SmokePage(kind).CheckSelections(report);
+
+            var claude = main.SmokePage("claude");
+            var connect = J.Str(Snapshot, "smokeConnect") != null;
+            claude.CheckUsage(report, connect);
+            if (connect)
+            {
+                await _connect;
+                main.Render();
+                report.AppendLine("connect result=" + (_connectResult ?? "cancelled"));
+                claude.CheckUsage(report);
+            }
+
+            var logins = J.Obj(Snapshot, "smokeLogins");
+            foreach (var kind in TrayModel.Kinds.Where(k => J.Get(logins, k) != null)) main.SmokePage(kind).CheckLogins(report, J.Write(J.Get(logins, kind)));
+            if (J.Str(Snapshot, "smokeSwitch") is string id) await main.SmokePage("antigravity").CheckSwitch(report, id);
+            main.SmokePage(J.Str(Snapshot, "smokeKind") ?? first);
         }
 
         private string DescribeForSmoke()
@@ -319,6 +344,14 @@ namespace AgentMux.Tray
             {
                 Snapshot = result.Json;
                 LastError = null;
+                foreach (var provider in J.List(Snapshot, "providers"))
+                {
+                    string kind = J.Str(provider, "provider"), id = J.Str(provider, "login", "id");
+                    if (id == null) continue;
+                    if (J.Str(provider, "login", "email") is string email) _emails[kind + ":" + id] = email;
+                    // Switched from a terminal since the logins were read.
+                    if (Logins.TryGetValue(kind, out var logins)) foreach (var login in logins) login.Selected = login.Id == id;
+                }
                 Notify(suppressBalloons: isFirstAttempt);
             }
             else
@@ -343,9 +376,36 @@ namespace AgentMux.Tray
             _update.Available = version != null;
             _update.Text = "Update AgentMux to " + version + "…";
             _panel?.Render();
+            _main?.Render();
             UpdateTimer();
         }
 
+        /// <summary>The email of the login an agent's workers use, once it was seen. The snapshot has it only with usage.</summary>
+        public string LoginEmail(string kind)
+        {
+            var id = J.Str(TrayModel.Provider(Snapshot, kind), "login", "id");
+            return _emails.TryGetValue(kind + ":" + id, out var email) ? email : null;
+        }
+
+        /// <summary>An ID can be another account's than before, so what was known of this agent's logins is replaced.</summary>
+        public void SetLogins(string kind, List<SavedLogin> logins)
+        {
+            Logins[kind] = logins;
+            foreach (var key in _emails.Keys.Where(k => k.StartsWith(kind + ":", StringComparison.Ordinal)).ToList()) _emails.Remove(key);
+            foreach (var login in logins.Where(l => l.Email != "")) _emails[kind + ":" + login.Id] = login.Email;
+        }
+
+        public string LoginName(string kind)
+        {
+            var id = J.Str(TrayModel.Provider(Snapshot, kind), "login", "id");
+            return id == null ? "" : LoginEmail(kind) ?? SavedLogin.Tag(kind, id);
+        }
+
+        public Color StateColor(string kind) => Snapshot == null || TrayModel.Off(Snapshot, kind) != null ? Ui.Off :
+            J.Bool(TrayModel.Provider(Snapshot, kind), "loginRequired") ||
+            Alerts.Any(a => J.Str(a, "agent") == kind && J.Str(a, "level") != "update") ? Ui.Amber : Ui.Green;
+
+        public bool Refreshing => _refreshAllRunning;
         public bool CanRefresh => _cli != null && !_refreshAllRunning;
         private Icon StatusIcon()
         {
@@ -359,6 +419,15 @@ namespace AgentMux.Tray
             .Where(a => _acknowledged == null || J.Str(a,"id") != _acknowledged)
             .OrderBy(a => J.Str(a,"level") == "error" ? 0 : J.Str(a,"level") == "action" ? 1 : 2).ToList();
 
+        public static bool IsFailure(object alert) => J.Str(alert, "id")?.StartsWith("failures:") == true;
+
+        /// <summary>The user has seen this one: it does not come back until another job fails.</summary>
+        public void Acknowledge(object alert)
+        {
+            _acknowledged = J.Str(alert, "id");
+            SyncView();
+        }
+
         public void Details(string title, string text) =>
             _dialogs.ShowDetails("AgentMux", title, text, MessageBoxIcon.Information);
 
@@ -371,6 +440,15 @@ namespace AgentMux.Tray
             try
             {
                 if (action == "agents") { OpenAgents(kind); return; }
+                if (IsFailure(alert))
+                {
+                    var job = J.Str(alert, "id").Substring("failures:".Length);
+                    Acknowledge(alert);
+                    // The list has the newest jobs only.
+                    if (J.List(Snapshot, "jobs").Any(j => J.Str(j, "id") == job)) OpenJobs(job);
+                    else Details(J.Str(alert, "title"), J.Str(alert, "detail") ?? J.Str(alert, "title"));
+                    return;
+                }
                 if (action == "agentmux" && _cli != null)
                 {
                     if (args.SequenceEqual(new[]{"update"})) { await UpdateAsync(); return; }
@@ -388,9 +466,7 @@ namespace AgentMux.Tray
                     using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(args[0],login) { UseShellExecute = true })) { }
                     return;
                 }
-                var id = J.Str(alert,"id");
                 Details(J.Str(alert,"title"), J.Str(alert,"detail") ?? J.Str(alert,"title"));
-                if (id != null && id.StartsWith("failures:")) { _acknowledged = id; SyncView(); }
             }
             catch (Exception ex) { Details("Could not open action", ex.Message); }
         }
@@ -398,7 +474,7 @@ namespace AgentMux.Tray
         private void UpdateTimer()
         {
             if (_exiting) return;
-            var interval = _panel != null ? FastMs : SlowMs;
+            var interval = _panel != null || _main != null ? FastMs : SlowMs;
             if (_timer.Interval != interval) _timer.Interval = interval;
         }
 

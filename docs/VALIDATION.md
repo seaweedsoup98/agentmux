@@ -40,7 +40,7 @@ Live, with minimal quota (one short read-only turn per provider):
 3. From a host, spawn with an unknown and an ambiguous model name; confirm `needs_input` with candidates and no job created.
 4. Permissions (no worker waits for an approval): a read-only AGY worker asked to review named files and call an AgentMux tool finishes with a full answer; a workspace-write AGY worker edits a file and runs a command in its workspace without asking; a read-only Codex worker asked to write a file is refused, keeps going and can call an AgentMux tool. `npx tsx src/e2e-permissions.ts <new folder> agy|codex` creates a scratch repo there and runs these against a disposable AgentMux home and state.
 5. Claude Code: dispatch a short job, end the turn, and confirm the background `agentmux wait --host <id>` wakes the conversation with the result and `inbox` does not show it again.
-6. `agentmux tray install`, open the tray: register, change a default, disable and remove an agent; compare usage and sessions with `agentmux tray snapshot --json`. `agentmux tray uninstall` removes the Run key and files.
+6. `agentmux tray install`, open the tray: register, change a default, disable and remove an agent; compare usage and jobs with `agentmux tray snapshot --json`. `agentmux tray uninstall` removes the Run key and files.
 
 ## Compatibility and recovery validation
 
