@@ -269,7 +269,8 @@ test('a Claude worker started where the desktop app set the official endpoint st
     try {
       const cwd = join(root, 'home');
       const { agent, job } = await manager.spawn({ provider: 'claude', cwd, prompt: 'first', access: 'read-only', workspace: 'shared' });
-      assert.equal((await manager.wait([job.id], 20_000)).jobs[0].status, 'succeeded');
+      const first = (await manager.wait([job.id], 20_000)).jobs[0];
+      assert.equal(first.status, 'succeeded', first.error);
       const keyAs = async (key: string) => store.transaction((state) => { state.agents[agent.id].executionProfile = key; });
       const send = async () => (await manager.wait([(await manager.send(agent.id, 'again')).id], 20_000)).jobs[0];
 

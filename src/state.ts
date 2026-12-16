@@ -1,9 +1,10 @@
-import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { bodyFileContent, deleteJobBodies, jobBodyPath, longFields, readBodyText, summarize, sweepJobBodies } from './job-body.js';
 import { pruneState } from './state-prune.js';
+import { replaceFile } from './replace-file.js';
 import type {
   AgentDelegation,
   AgentEvent,
@@ -385,30 +386,6 @@ async function readEventLog(path: string): Promise<AgentEvent[]> {
     }
   }
   return events;
-}
-
-
-async function replaceFile(source: string, destination: string): Promise<void> {
-  const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
-  const attempts = process.platform === 'win32' ? 9 : 1;
-
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      await rename(source, destination);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (
-        attempt + 1 >= attempts ||
-        !code ||
-        !retryable.has(code)
-      ) {
-        throw error;
-      }
-      const delayMs = Math.min(250, 10 * 2 ** attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
 }
 
 /** AgentMux 0.5 and earlier sent workers' permission requests to the parent. Their pending
