@@ -39,7 +39,7 @@ const logins = {
     { id: 'claude-3', selected: false, status: 'sign-in required' },
   ],
   antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true },
-    { id: 'file', email: 'alt@example.invalid', selected: false, usage: { observedAt: at(0), windows: agyPools } }],
+    { id: 'agy-1', email: 'alt@example.invalid', selected: false, usage: { observedAt: at(0), windows: agyPools } }],
 };
 const offered = [
   'codex default tag=Codex app login usage=Usage unknown offers=Use',
@@ -51,7 +51,7 @@ const offered = [
   'claude claude-2 tag=Sign-in expires in 3 days usage=Usage unknown offers=Use,Sign in again,Remove',
   'claude claude-3 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
   'antigravity windows [current] tag=Windows login usage=Usage unknown offers=',
-  'antigravity file tag=File login usage=Gemini 5h 85% left · Gemini Week 87% left · Claude/GPT Week 0% left gray=Claude/GPT Week offers=Use,Remove',
+  'antigravity agy-1 tag=Added in AgentMux usage=Gemini 5h 85% left · Gemini Week 87% left · Claude/GPT Week 0% left gray=Claude/GPT Week offers=Use,Remove',
 ].map(line => 'login ' + line);
 
 const first = 'tray-snapshot --json --usage';
@@ -158,18 +158,19 @@ try {
   await check('connect fails', claude('missing',{},{smokeConnect:'confirm'}),
     {calls:[first,install,first],exit:1,expect:['connect result=Could not connect Claude usage',missing]});
 
-  const use = 'accounts switch antigravity file --json', models = 'agents refresh antigravity --json';
-  await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'file'}),
-    {calls:[first,use,models,first],answers:{[use]:{changed:true,id:'file'}},expect:['login antigravity now file error=none']});
-  // AGY signed its file login out by itself: it stays listed, and signing in again names no ID.
-  const dropped = {antigravity:[logins.antigravity[0],{id:'file',email:'second@example.invalid',selected:false,status:'sign-in required',signedOutSince:at(-2*3600e3)}]};
-  const enroll = 'accounts enroll antigravity';
-  await check('a login AGY dropped stays listed to sign in again', claude('missing',{},{smokeLogins:dropped,smokeSignIn:'file'}),
-    {calls:[first,enroll],answers:{[enroll]:[]},expect:['login antigravity file tag=Signed out · noticed 2h 0m ago usage=Usage unknown offers=Sign in,Remove',
-      'login antigravity signed in file error=none']});
-  await check('a login that cannot be used changes nothing', claude('missing',{},{smokeSwitch:'file'}),
-    {calls:[first,use],answers:{[use]:{ok:false,error:{message:'Antigravity is running.'}}},
-      expect:['login antigravity now windows error=Antigravity is running.']});
+  const use = 'accounts switch antigravity agy-1 --json', models = 'agents refresh antigravity --json';
+  await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'agy-1'}),
+    {calls:[first,use,models,first],answers:{[use]:{changed:true,id:'agy-1'}},expect:['login antigravity now agy-1 error=none']});
+  // A signed-out AGY login stays listed and signs in again under its ID. The file login of 0.8.0 only goes.
+  const signedOut = {antigravity:[logins.antigravity[0],{id:'agy-1',selected:false,status:'sign-in required'},
+    {id:'file',email:'old@example.invalid',selected:false}]};
+  const enroll = 'accounts enroll antigravity agy-1';
+  await check('a signed-out AGY login stays listed to sign in again', claude('missing',{},{smokeLogins:signedOut,smokeSignIn:'agy-1'}),
+    {calls:[first,enroll],answers:{[enroll]:[]},expect:['login antigravity agy-1 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
+      'login antigravity file tag=File login usage=Usage unknown offers=Use,Remove','login antigravity signed in agy-1 error=none']});
+  await check('a login that cannot be used changes nothing', claude('missing',{},{smokeSwitch:'agy-1'}),
+    {calls:[first,use],answers:{[use]:{ok:false,error:{message:'AGY account agy-1 is not signed in. Selection unchanged: windows.'}}},
+      expect:['login antigravity now windows error=AGY account agy-1 is not signed in. Selection unchanged: windows.']});
 
   const job = (id, status, extra = {}) => ({id,agentId:'a',name:'worker-'+id,provider:'codex',model:'Alpha',effort:'High',cwd:'C:\\\\code',status,
     createdAt:at(-3600e3),startedAt:at(-3500e3),finishedAt:status==='running'?null:at(-3400e3),text:'Text of '+id,truncated:false,...extra});

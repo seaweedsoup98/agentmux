@@ -8,10 +8,10 @@ import { StateStore } from '../dist/state.js';
 import { initializeE2EWorkspace } from '../dist/e2e-workspace.js';
 import { discoverExecutable } from '../dist/discovery.js';
 import { readSubscriptionIdentity } from '../dist/usage.js';
-import { withLoginOps, resolveLogin, switchLogin } from '../dist/cli/native-accounts.js';
+import { agyAccountDeps, switchAgy } from '../dist/cli/agy-accounts.js';
 import { claudeAccountDeps, switchClaude } from '../dist/cli/claude-accounts.js';
 import { claudeLoginEnvironment } from '../dist/claude-login.js';
-import { selectedAgyEnvironment } from '../dist/agy-login.js';
+import { agyLoginEnvironment, selectedAgyEnvironment, selectedAgyLogin } from '../dist/agy-login.js';
 
 const [provider, ...args] = process.argv.slice(2);
 // An explicit diagnostic option for an account already known to have no
@@ -112,24 +112,30 @@ try {
     const original = await login();
     await turn(original);
     await turn(original);
-  } else if (provider === 'claude') {
-    // AgentMux's own Claude logins: the selection is this test's (beside its state file), and the
-    // conversation is the one in ~/.claude/projects, continued under each login in turn.
+  } else {
     stage = 'preflight';
-    const deps = { ...claudeAccountDeps(executable), store };
-    const envOf = id => id === 'default' ? Promise.resolve(process.env) : claudeLoginEnvironment(id, process.env);
-    const identityOf = async id => (await readSubscriptionIdentity('claude', executable, await envOf(id))).identity;
-    let current = 'default';
+    // Codex accounts have a check of their own: scripts/verify-codex-account-switch.mjs.
+    if (provider === 'codex') throw Error();
+    // Every login shares the agent's own conversations, continued under each login in turn. The Claude
+    // selection is this test's (beside its state file); AGY's is the real one, put back at the end.
+    const { start, deps, use, envOf } = provider === 'claude' ? {
+      start: 'default', deps: { ...claudeAccountDeps(executable), store }, use: switchClaude,
+      envOf: async id => id === 'default' ? process.env : claudeLoginEnvironment(id, process.env),
+    } : {
+      start: await selectedAgyLogin() ?? 'windows', deps: agyAccountDeps(executable), use: switchAgy, envOf: id => agyLoginEnvironment(id),
+    };
+    const identityOf = async id => (await readSubscriptionIdentity(provider, executable, await envOf(id))).identity;
+    let current = start;
     login = () => identityOf(current);
-    const ids = ['default', ...selectors];
+    const ids = [start, ...selectors];
     const identities = await Promise.all(ids.map(identityOf));
     if (identities.some(i => !i) || new Set(identities).size !== ids.length) throw Error();
     await turn(identities[0]);
     report.switches = [];
     try {
-      for (const target of [...selectors, 'default']) {
+      for (const target of [...selectors, start]) {
         stage = 'switch';
-        if (!(await switchClaude(deps, target)).changed) throw Error();
+        if (!(await use(deps, target)).changed) throw Error();
         current = target;
         const step = { loginVerified: true, resumed: false };
         report.switches.push(step);
@@ -143,49 +149,10 @@ try {
         step.resumed = true;
       }
     } finally {
-      if (current !== 'default') await switchClaude(deps, 'default');
+      if (current !== start) await use(deps, start);
       report.restored = true;
     }
-  } else await withLoginOps(provider, async ops => {
-    stage = 'preflight';
-    login = ops.identity;
-    const original = await login();
-    const rows = await ops.list();
-    const targets = selectors.map(id => resolveLogin(rows, id));
-    const start = rows.find(row => row.identity === original);
-    if (!start || targets.length !== 1 ||
-        new Set([original, ...targets.map(t => t.identity)]).size !== targets.length + 1) throw Error();
-    stage = 'provider idle check';
-    await ops.assertIdle();
-    await turn(original);
-    report.switches = [];
-    let previous = original;
-    try {
-      for (const target of [...targets, start]) {
-        stage = 'switch';
-        if (await login() !== previous || resolveLogin(await ops.list(), target.id).identity !== target.identity) throw Error();
-        if (!(await switchLogin(target.id, ops)).changed || await login() !== target.identity) throw Error();
-        const step = { loginVerified: true, resumed: false };
-        report.switches.push(step);
-        previous = target.identity;
-        if (target.id === loginOnly) {
-          step.skipped = true;
-          report.incomplete = true;
-          process.exitCode = 2;
-          continue;
-        }
-        await turn(previous);
-        step.resumed = true;
-      }
-    } finally {
-      report.restored = false;
-      if (await login() !== original && resolveLogin(await ops.list(), start.id).identity === original) {
-        await switchLogin(start.id, ops);
-      }
-      report.restored = await login() === original;
-      if (!report.restored) throw Error();
-    }
-  });
+  }
   stage = 'settings';
   report.settingsUnchanged = before === await settings();
   if (!report.settingsUnchanged) throw Error();

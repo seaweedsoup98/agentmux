@@ -37,7 +37,7 @@ namespace AgentMux.Tray
         private UsageHint _hint;
         /// <summary>What the boxes, the notices and the logins were last filled from; _saved is the choice in the boxes then.</summary>
         private string _shown, _noticesShown, _loginsShown, _saved;
-        private bool _filling, _loginsAsked, _canAdd;
+        private bool _filling, _loginsAsked;
         /// <summary>What runs for the agent itself, and what went wrong with it.</summary>
         private string _busy, _error;
         /// <summary>What runs for its logins, and what went wrong with them.</summary>
@@ -388,7 +388,7 @@ namespace AgentMux.Tray
         // ------------------------------------------------------------------ logins
 
         private string LoginNote => Kind == "claude" ? "Running jobs keep their login. Claude Code keeps its own." :
-            Kind == "antigravity" ? "Close Antigravity and let AGY jobs finish before you switch." :
+            Kind == "antigravity" ? "Running jobs keep their login. AGY and Antigravity keep the Windows login." :
             "Switch when no Codex job is running. The Codex app keeps its own login.";
 
         /// <summary>The saved logins; until they are read, the one in use. Its usage is the one shown above.</summary>
@@ -410,8 +410,6 @@ namespace AgentMux.Tray
             _loginNote.ForeColor = _loginError != null ? Ui.Red : Ui.Muted;
             _loginDetails.Visible = _loginError != null;
             _add.Text = adding ? "Cancel" : "Add login";
-            // AGY keeps one login in Windows and one in a file.
-            _add.Visible = _canAdd = adding || Kind != "antigravity" || Logins?.Count < 2;
             _add.Enabled = adding || _loginBusy == null;
 
             var shown = _loginBusy + "\n" + string.Join("\n", logins.Select(l => string.Join("|", l.Id, l.Email, l.Selected, l.SignedOut, l.Usage, l.LoginExpiresAt)));
@@ -518,8 +516,7 @@ namespace AgentMux.Tray
             try
             {
                 Render();
-                // AGY has one file login: it takes no ID.
-                result = await Accounts(TimeSpan.FromMinutes(7), signIn.Token, "enroll", Kind, Kind == "antigravity" ? null : again?.Id);
+                result = await Accounts(TimeSpan.FromMinutes(7), signIn.Token, "enroll", Kind, again?.Id);
             }
             finally { _signIn = null; }
             if (result.Canceled || _tray.IsExiting) return false;
@@ -627,7 +624,7 @@ namespace AgentMux.Tray
 
             int edge = width - pad, start = pad + _logins.TitleWidth + P(12);
             Put(_add, edge - _add.Fit(), P(5), _add.Fit(), P(28));
-            if (_canAdd) edge = _add.Left - pad;
+            edge = _add.Left - pad;
             Put(_loginDetails, edge - _loginDetails.Fit(), P(5), _loginDetails.Fit(), P(28));
             if (_loginError != null) edge = _loginDetails.Left - pad;
             Put(_loginNote, start, P(4), edge - start, P(30));
@@ -749,7 +746,7 @@ namespace AgentMux.Tray
             _login = login;
             _pools = pools;
             var now = DateTime.UtcNow;
-            var warning = login.SignedOut ? "Signed out" + (login.SignedOutSince == null ? "" : " · noticed " + J.Ago(login.SignedOutSince)) : login.ExpiryText(now);
+            var warning = login.SignedOut ? "Signed out" : login.ExpiryText(now);
             bool again = login.CanSignInAgain(kind, now);
             _tag = warning ?? TrayModel.Join(SavedLogin.Tag(kind, login.Id), login.Seen);
             _tagColor = warning == null ? Ui.Muted : Ui.Amber;

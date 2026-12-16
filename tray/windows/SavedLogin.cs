@@ -24,8 +24,6 @@ namespace AgentMux.Tray
         public readonly string Seen;
         /// <summary>When the sign-in itself lapses (Claude), in UTC.</summary>
         public readonly DateTime? LoginExpiresAt;
-        /// <summary>When AgentMux first found that AGY had signed this login out by itself.</summary>
-        public readonly string SignedOutSince;
 
         public SavedLogin(Dictionary<string, object> row)
         {
@@ -35,7 +33,6 @@ namespace AgentMux.Tray
             Selected = J.Bool(row, "selected");
             SignedOut = J.Str(row, "status") == "sign-in required";
             LoginExpiresAt = TrayModel.ParseUtc(J.Str(row, "loginExpiresAt"));
-            SignedOutSince = J.Str(row, "signedOutSince");
             var seen = J.Str(row, "usage", "observedAt");
             if (DateTime.UtcNow - TrayModel.ParseUtc(seen) > TimeSpan.FromMinutes(15)) Seen = "seen " + J.Ago(seen);
             Windows = PlanWindow.Read(J.Obj(row, "usage"));
@@ -46,18 +43,20 @@ namespace AgentMux.Tray
         /// <summary>The same login with another reading of its usage.</summary>
         public SavedLogin WithUsage(object usage) => new SavedLogin(new Dictionary<string, object>(_row) { ["usage"] = usage, ["selected"] = Selected });
 
-        public string DisplayName => Email != "" ? Email : Id == "file" ? "Second login" : Id;
+        public string DisplayName => Email != "" ? Email : Id;
         /// <summary>The agent's own login (the Codex app, Claude Code or AGY's Windows login). AgentMux never signs it out.</summary>
         public bool IsOwn => Id == "default" || Id == "windows";
-        public bool CanRemove(string kind) => !Selected && !IsOwn && (Email != "" || kind == "claude" || SignedOut);
+        /// <summary>The file login of AgentMux 0.8.0, in AGY's own user folder: it can only be removed.</summary>
+        private bool IsLegacy(string kind) => kind == "antigravity" && Id == "file";
+        public bool CanRemove(string kind) => !Selected && !IsOwn && (Email != "" || kind != "codex" || SignedOut);
 
         public static string Tag(string kind, string id) =>
-            id == "windows" ? "Windows login" : kind == "antigravity" ? "File login" :
+            id == "windows" ? "Windows login" : kind == "antigravity" && id == "file" ? "File login" :
             id != "default" ? "Added in AgentMux" : kind == "claude" ? "Claude Code login" : "Codex app login";
 
-        /// <summary>AgentMux signs in only its own logins again, never the app's own. AGY's file login only once it is signed out.</summary>
+        /// <summary>AgentMux signs in only its own logins again, never the app's own.</summary>
         public bool CanSignInAgain(string kind, DateTime utcNow) =>
-            !IsOwn && (SignedOut || kind != "antigravity" && ExpiryText(utcNow) != null);
+            !IsOwn && !IsLegacy(kind) && (SignedOut || ExpiryText(utcNow) != null);
 
         /// <summary>"Sign-in expires in 3 days", or null while it is far off or unknown.</summary>
         public string ExpiryText(DateTime utcNow)
@@ -80,8 +79,8 @@ namespace AgentMux.Tray
 
         public string RemoveMessage(string kind) => "Remove " + DisplayName + "?" + Environment.NewLine + Environment.NewLine +
             (kind == "claude" ? "Signs out and deletes this AgentMux login. Conversations and your Claude Code login stay." :
-             kind == "antigravity" ? SignedOut ? "AGY has signed this login out already: it only leaves the list." :
-                "Runs AGY logout to clear the saved file login. Your Windows login is unaffected." :
+             IsLegacy(kind) ? "Runs AGY logout to clear this file login. Your Windows login is unaffected." :
+             kind == "antigravity" ? "Signs out and deletes this AgentMux login. Conversations and your AGY Windows login stay." :
              "Deletes this local AgentMux credential only. Your Codex app login and ChatGPT account are unaffected.");
 
         /// <summary>Why an accounts command failed. A sign-in prints its link, which is not shown.</summary>

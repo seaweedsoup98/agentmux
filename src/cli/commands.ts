@@ -363,7 +363,7 @@ export const CLI_TABLE: CommandTable = {
         switch:'Select and verify a login for subsequent turns (agy, claude, codex)'}[action],
       positionals:[KIND_POSITIONAL,...(action==='remove' ? [{name:'account',description:'Saved account ID'}, {name:'email',required:false,description:'Confirm the saved email (a signed-out Claude login has none)'}]
         : action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}]
-        : action==='enroll' ? [{name:'account',required:false,description:'Codex and Claude: ID for a new account, or an existing one to sign in again'}] : [])],
+        : action==='enroll' ? [{name:'account',required:false,description:'ID for a new account, or an existing one to sign in again'}] : [])],
       options:action==='enroll' ? [{name:'email',type:'string',description:'Claude: fill in this email on the sign-in page'}] : [JSON_OPTION],
       run:ctx=>runNativeAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io,ctx.options.email as string | undefined),
     })),

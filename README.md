@@ -205,9 +205,9 @@ Removal needs the exact ID and email, and the login must not be the selected one
 | --- | --- | --- |
 | Codex | The Codex app login (`default`, never changed or removed) plus extra ChatGPT Plus or Pro sign-ins | No AgentMux Codex turn may be running. Threads continue across the extra logins, but not between `default` and an extra login |
 | Claude Code | The Claude Code login (`default`, never changed or removed) plus extra logins, each signed in once with Claude Code's own browser sign-in | Switch at any time: AgentMux's Claude workers use the new login from their next turn and continue their conversations. The list shows every login's current usage and sign-in expiry. The terminal `claude` keeps its own login |
-| AGY | The Windows sign-in (never removed) plus one file sign-in | Close the AGY CLI and the Antigravity apps first. Only AgentMux uses the selection; conversations continue |
+| AGY | The Windows sign-in (never removed) plus any number of logins added in AgentMux | Switch between turns. Only AgentMux uses the selection; conversations continue |
 
-Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). Each extra Claude login is Claude Code's own, in its folder under `~/.agentmux/claude-logins`, and AGY keeps its own file login.
+Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). Each extra Claude login is Claude Code's own, in its folder under `~/.agentmux/claude-logins`, and each extra AGY login is AGY's own file login, in its folder under `~/.agentmux/agy-logins`. AGY runs in that folder as your Windows user folder, with your conversations and AGY setup linked in. Programs that an AGY job on such a login starts see that folder as the user folder, except Git (`HOME`).
 
 **Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs.
 
