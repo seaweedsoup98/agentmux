@@ -38,28 +38,30 @@ const logins = {
     { id: 'claude-2', email: 'two@example.invalid', selected: false, status: 'ready', loginExpiresAt: at(2.5 * day) },
     { id: 'claude-3', selected: false, status: 'sign-in required' },
   ],
-  antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true },
+  antigravity: [{ id: 'windows', email: 'win@example.invalid', selected: true, usage: { observedAt: at(0), windows: [pool('gemini', 'Gemini', '5h', 30), pool('claude-gpt', 'Claude/GPT', 'Week', 50)] } },
     { id: 'agy-1', email: 'alt@example.invalid', selected: false, usage: { observedAt: at(0), windows: agyPools } }],
 };
 const offered = [
-  'codex default tag=Codex app login usage=Usage unknown offers=Use',
-  'codex chatgpt-1 [current] tag=Added in AgentMux usage=5h 16% left · Week 3% left offers=',
-  'codex chatgpt-2 tag=Added in AgentMux · seen 30d 0h ago usage=5h reset · Week 60% left · seen 30d 0h ago offers=Use,Remove',
+  // Every login of an agent shows the same limits. One that a login did not report is shown as missing.
+  'codex default name=app@example.invalid note= usage=Usage unknown columns= offers=Use',
+  'codex chatgpt-1 [current] name=one@example.invalid note= usage=5h 16% left · Week 3% left columns=5h,Week offers=',
+  'codex chatgpt-2 name=two@example.invalid note=seen 30d 0h ago usage=5h reset · Week 60% left · seen 30d 0h ago columns=5h,Week offers=Use,Remove',
   // AgentMux signs only its own logins in again, and never removes the agent's own one or the one in use.
-  'claude default tag=Sign-in expires in 3 days usage=Usage unknown offers=Use',
-  'claude claude-1 [current] tag=Added in AgentMux usage=Usage unknown offers=',
-  'claude claude-2 tag=Sign-in expires in 3 days usage=Usage unknown offers=Use,Sign in again,Remove',
-  'claude claude-3 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
-  'antigravity windows [current] tag=Windows login usage=Usage unknown offers=',
-  'antigravity agy-1 tag=Added in AgentMux usage=Gemini 5h 85% left · Gemini Week 87% left · Claude/GPT Week 0% left gray=Claude/GPT Week offers=Use,Remove',
+  'claude default name=code@example.invalid note=Sign-in expires in 3 days usage=Usage unknown columns= offers=Use',
+  'claude claude-1 [current] name=one@example.invalid note= usage=Usage unknown columns= offers=',
+  'claude claude-2 name=two@example.invalid note=Sign-in expires in 3 days usage=Usage unknown columns= offers=Use,Sign in again,Remove',
+  'claude claude-3 name=claude-3 note=Signed out usage=Usage unknown columns= offers=Sign in,Remove',
+  'antigravity windows [current] name=win@example.invalid note= usage=Gemini 5h 70% left · Claude/GPT Week 50% left columns=Gemini 5h,Gemini Week,Claude/GPT Week gray=Claude/GPT Week offers=',
+  'antigravity agy-1 name=alt@example.invalid note= usage=Gemini 5h 85% left · Gemini Week 87% left · Claude/GPT Week 0% left columns=Gemini 5h,Gemini Week,Claude/GPT Week gray=Claude/GPT Week offers=Use,Remove',
 ].map(line => 'login ' + line);
 
+// Every start reads what is known already before this.
 const first = 'tray-snapshot --json --usage';
 const install = 'usage claude-statusline install';
 
 /** `after` is the snapshot once another command ran; `exit` is install's exit code; `answers` is what other calls
- * print. The fake CLI touches only this folder. */
-async function check(name, snapshot, { calls = [first], expect = [], after = snapshot, exit = 0, answers = {} } = {}) {
+ * print; `together` says that the calls after the first two run at the same time. The fake CLI touches only this folder. */
+async function check(name, snapshot, { calls = [first], expect = [], after = snapshot, exit = 0, answers = {}, together = false } = {}) {
   const ownLogins = 'smokeLogins' in snapshot;
   [snapshot, after] = [snapshot, after].map(s => ({ smokeLogins: logins, ...s }));
   await writeFile(cli, `const fs = require('node:fs'), call = process.argv.slice(2).join(' ');
@@ -72,7 +74,8 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
   await writeFile(join(dir,'calls'), '');
   await rm(log, {force:true});
   await promisify(execFile)(join(dir, exe), ['--smoke', log], { cwd:dir, windowsHide:true, timeout:30000 });
-  assert.deepEqual((await readFile(join(dir,'calls'),'utf8')).trim().split('\n'), calls, 'selections must use the cache');
+  const order = list => together ? [...list.slice(0, 2), ...list.slice(2).sort()] : list;
+  assert.deepEqual(order((await readFile(join(dir,'calls'),'utf8')).trim().split('\n')), order(['tray-snapshot --json', ...calls]), 'selections must use the cache');
   const report = await readFile(log,'utf8');
   const lines = report.split(/\r?\n/);
   for (const line of expect) assert.ok(lines.includes(line), name+': expected "'+line+'" in\n'+report);
@@ -89,7 +92,7 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
   // Claude/GPT is gray only while AGY's defaults are known to use Gemini alone.
   const pools = snapshot.providers.find(p => p.provider === 'antigravity')?.usage?.defaultPools;
   const gray = pools?.length === 1 && pools[0] === 'gemini';
-  if (!ownLogins) assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?tag=/.test(line)), offered.map(l => gray ? l : l.replace(' gray=Claude/GPT Week', '')));
+  if (!ownLogins) assert.deepEqual(lines.filter(line => /^login \S+ \S+ (\[current\] )?name=/.test(line)), offered.map(l => gray ? l : l.replace(' gray=Claude/GPT Week', '')));
   for (const view of ['dashboard','agents','jobs']) {
     assert.ok(report.includes('window '+view+' ok'));
     assert.ok((await stat(log+'.'+view+'.png')).size>1000);
@@ -161,8 +164,15 @@ try {
   // Read ahead once the tray has started: each agent in use once, also when a page asks meanwhile.
   const saved = kind => `accounts saved ${kind} --json`;
   await check('logins are read ahead', {...claude('missing',{},{smokeRead:true,smokeLogins:{}}),agents:agents.map(a => ({...a,enabled:a.kind!=='codex'}))},
-    {calls:[first,saved('claude'),saved('antigravity')],answers:Object.fromEntries(kinds.map(k => [saved(k),logins[k]])),
+    {calls:[first,saved('claude'),saved('antigravity')],together:true,answers:Object.fromEntries(kinds.map(k => [saved(k),logins[k]])),
       expect:['logins read claude=4 antigravity=2']});
+  // The next start shows those names before anything is read, with a circle for their usage.
+  await check('the names of the logins are kept', claude('missing'), {expect:[
+    'kept claude default name=code@example.invalid note= usage=reading columns= offers=Use',
+    'kept claude claude-1 [current] name=one@example.invalid note= usage=reading columns= offers=',
+    'kept claude claude-3 name=claude-3 note= usage=reading columns= offers=Use,Remove',
+    'kept antigravity agy-1 name=alt@example.invalid note= usage=reading columns= offers=Use,Remove']});
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(dir,'logins.json'),'utf8')).claude[0]).sort(), ['email','id','selected'], 'only names are kept');
 
   const use = 'accounts switch antigravity agy-1 --json', models = 'agents refresh antigravity --json';
   await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'agy-1'}),
@@ -172,8 +182,8 @@ try {
     {id:'file',email:'old@example.invalid',selected:false}]};
   const enroll = 'accounts enroll antigravity agy-1';
   await check('a signed-out AGY login stays listed to sign in again', claude('missing',{},{smokeLogins:signedOut,smokeSignIn:'agy-1'}),
-    {calls:[first,enroll],answers:{[enroll]:[]},expect:['login antigravity agy-1 tag=Signed out usage=Usage unknown offers=Sign in,Remove',
-      'login antigravity file tag=File login usage=Usage unknown offers=Use,Remove','login antigravity signed in agy-1 error=none']});
+    {calls:[first,enroll],answers:{[enroll]:[]},expect:['login antigravity agy-1 name=agy-1 note=Signed out usage=Usage unknown columns= offers=Sign in,Remove',
+      'login antigravity file name=old@example.invalid note= usage=Usage unknown columns= offers=Use,Remove','login antigravity signed in agy-1 error=none']});
   await check('a login that cannot be used changes nothing', claude('missing',{},{smokeSwitch:'agy-1'}),
     {calls:[first,use],answers:{[use]:{ok:false,error:{message:'AGY account agy-1 is not signed in. Selection unchanged: windows.'}}},
       expect:['login antigravity now windows error=AGY account agy-1 is not signed in. Selection unchanged: windows.']});

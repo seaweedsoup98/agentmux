@@ -17,6 +17,8 @@ namespace AgentMux.Tray
         public readonly string Id, Email;
         public bool Selected;
         public readonly bool SignedOut;
+        /// <summary>Only its name is known, from the last time: the login itself was not read yet.</summary>
+        public readonly bool Kept;
         public readonly List<PlanWindow> Windows;
         /// <summary>What is left of every plan window, as last seen for this login.</summary>
         public readonly string Usage;
@@ -32,6 +34,7 @@ namespace AgentMux.Tray
             Email = J.Str(row, "email") ?? "";
             Selected = J.Bool(row, "selected");
             SignedOut = J.Str(row, "status") == "sign-in required";
+            Kept = J.Bool(row, "kept");
             LoginExpiresAt = TrayModel.ParseUtc(J.Str(row, "loginExpiresAt"));
             var seen = J.Str(row, "usage", "observedAt");
             if (DateTime.UtcNow - TrayModel.ParseUtc(seen) > TimeSpan.FromMinutes(15)) Seen = "seen " + J.Ago(seen);
@@ -40,10 +43,14 @@ namespace AgentMux.Tray
                 string.Join(" · ", Windows.Select(w => w.Name + (w.Left.HasValue ? " " + w.Percent + " left" : " reset"))) + (Seen == null ? "" : " · " + Seen);
         }
 
+        /// <summary>The same login under the name it had: a signed-out one does not say its own.</summary>
+        public SavedLogin WithEmail(string email) => new SavedLogin(new Dictionary<string, object>(_row) { ["email"] = email });
+
         /// <summary>The same login with another reading of its usage.</summary>
         public SavedLogin WithUsage(object usage) => new SavedLogin(new Dictionary<string, object>(_row) { ["usage"] = usage, ["selected"] = Selected });
 
         public string DisplayName => Email != "" ? Email : Id;
+        public string Name(string kind) => Email != "" || !IsOwn ? DisplayName : Tag(kind, Id);
         /// <summary>The agent's own login (the Codex app, Claude Code or AGY's Windows login). AgentMux never signs it out.</summary>
         public bool IsOwn => Id == "default" || Id == "windows";
         /// <summary>The file login of AgentMux 0.8.0, in AGY's own user folder: it can only be removed.</summary>
@@ -100,6 +107,8 @@ namespace AgentMux.Tray
     {
         public string Pool, PoolId, Label, ResetsAt;
         public double? Left;
+        /// <summary>Other logins have this limit, and this one did not report it.</summary>
+        public bool Missing;
 
         /// <summary>A pool that the agent's defaults for new jobs do not use. `pools` is null when that is not known.</summary>
         public bool Spare(ICollection<string> pools) => pools != null && PoolId != null && !pools.Contains(PoolId);
@@ -111,6 +120,16 @@ namespace AgentMux.Tray
         /// <summary>"Gemini, 5 hours".</summary>
         public string LongName => (Pool == null ? "" : Pool + ", ") + (Label == "5h" ? "5 hours" : Pool == null ? Label : char.ToLowerInvariant(Label[0]) + Label.Substring(1));
         public string Percent => Left.HasValue ? Left.Value.ToString("0") + "%" : "—";
+        public bool Same(PlanWindow other) => Pool == other.Pool && Label == other.Label;
+
+        /// <summary>Every limit that one of the logins has, in one order: each login shows the same ones.</summary>
+        public static List<PlanWindow> Columns(IEnumerable<SavedLogin> logins)
+        {
+            var all = new List<PlanWindow>();
+            foreach (var w in logins.SelectMany(l => l.Windows)) if (!all.Any(w.Same)) all.Add(w);
+            var pools = all.Select(w => w.Pool).Distinct().ToList();
+            return all.OrderBy(w => pools.IndexOf(w.Pool)).ThenBy(w => w.Label == "5h" ? 0 : 1).ToList();
+        }
 
         /// <summary>The limits that say something: a share, or that their period ended since. Each pool's short one
         /// first. Claude's stream can report only when a window resets: `resets` keeps those too.</summary>

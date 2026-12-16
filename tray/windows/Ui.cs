@@ -318,6 +318,42 @@ namespace AgentMux.Tray
         }
     }
 
+    /// <summary>A turning circle: something is being read.</summary>
+    internal sealed class UiSpinner : Control
+    {
+        private readonly Timer _timer = new Timer { Interval = 40 };
+
+        public UiSpinner()
+        {
+            TabStop = false;
+            AccessibleName = "Loading";
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            _timer.Tick += (s, e) => { if (Visible) Invalidate(); };
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); _timer.Start(); }
+        protected override void OnHandleDestroyed(EventArgs e) { _timer.Stop(); base.OnHandleDestroyed(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float size = Math.Min(Width, Height), line = Math.Max(1.5f, size / 8);
+            var circle = new RectangleF(line / 2 + .5f, line / 2 + .5f, size - line - 1, size - line - 1);
+            using (var track = new Pen(Ui.Track, line)) g.DrawEllipse(track, circle);
+            using (var arc = new Pen(Ui.Blue, line) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                g.DrawArc(arc, circle, (Environment.TickCount & int.MaxValue) % 900 * .4f, 90);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _timer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     /// <summary>A panel that is painted in one go.</summary>
     internal class UiPanel : Panel
     {

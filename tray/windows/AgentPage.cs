@@ -13,7 +13,7 @@ namespace AgentMux.Tray
     /// Each agent keeps its own page, so a change that is not saved yet and a running sign-in stay with it.</summary>
     internal sealed class AgentPage : UiPanel
     {
-        private const int Row = 34, RowGap = 14, LoginHeight = 59;
+        private const int Row = 34, RowGap = 14, LoginHeight = 52;
         private readonly TrayContext _tray;
         private readonly Func<Look> _look;
         private readonly Action _arrange;
@@ -28,6 +28,8 @@ namespace AgentMux.Tray
         private readonly UiPanel _windows = new UiPanel(Color.White);
         private readonly UiSelect _models = new UiSelect("Default model"), _levels = new UiSelect("Effort");
         private readonly OrchestratorRow _planner = new OrchestratorRow("Planner"), _executor = new OrchestratorRow("Executor");
+        private readonly UiSpinner _checking = new UiSpinner { BackColor = Color.White }, _usageWait = new UiSpinner { BackColor = Color.White },
+            _loginsWait = new UiSpinner { BackColor = Ui.Strip };
         private readonly ToolTip _tip = new ToolTip();
 
         private object _catalog, _probed;
@@ -76,11 +78,11 @@ namespace AgentMux.Tray
             _add = new UiButton(look, "Add login", ButtonStyle.Link) { BackColor = Ui.Strip };
             _loginDetails = new UiButton(look, "Details", ButtonStyle.Link) { BackColor = Ui.Strip, AccessibleName = "Login error details" };
 
-            _state.Controls.AddRange(new Control[] { _name, _info, _update, _on, _enabled });
-            _usage.Controls.AddRange(new Control[] { _seen, _windows, _usageNote, _usageAction });
+            _state.Controls.AddRange(new Control[] { _name, _info, _checking, _update, _on, _enabled });
+            _usage.Controls.AddRange(new Control[] { _seen, _windows, _usageNote, _usageWait, _usageAction });
             _defaults.Controls.AddRange(new Control[] { _busyText, _check, _revert, _save, _modelLabel, _models, _levelLabel, _levels,
                 _planner.Label, _planner.Model, _planner.Level, _executor.Label, _executor.Model, _executor.Level });
-            _logins.Controls.AddRange(new Control[] { _loginNote, _loginDetails, _add });
+            _logins.Controls.AddRange(new Control[] { _loginNote, _loginsWait, _loginDetails, _add });
             Controls.AddRange(new Control[] { _state, _notices, _usage, _defaults, _logins });
 
             _windows.Paint += DrawWindows;
@@ -135,7 +137,9 @@ namespace AgentMux.Tray
             _update.Visible = UpdateAlert != null;
             _update.Text = latest == null ? "Update" : "Update to " + latest;
 
-            _usage.Visible = _defaults.Visible = _logins.Visible = !checking && Installed;
+            _checking.Visible = checking && _tray.Problem == null;
+            _usage.Visible = _defaults.Visible = !checking && Installed;
+            _logins.Visible = checking ? Logins != null : Installed;
             RenderUsage(provider);
             // The same defaults again leave the boxes alone; so does a choice that is not saved yet.
             var shown = J.Write(new[] { J.Get(agent, "defaults"), J.Get(agent, "catalog"), agent == null ? _probed : null });
@@ -160,7 +164,8 @@ namespace AgentMux.Tray
             var spare = _plan.Where(w => w.Spare(_pools)).Select(w => w.Pool).Distinct().ToList();
             _seen.Text = TrayModel.Join(_stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : null,
                 spare.Count > 0 ? string.Join(", ", spare) + " not in defaults" : null);
-            _usageNote.Text = _hint?.Text ?? (_plan.Count > 0 ? "" : J.Str(provider, "usage", "note") ?? "Usage is not available yet.");
+            _usageWait.Visible = _plan.Count == 0 && _tray.ReadingUsage;
+            _usageNote.Text = _usageWait.Visible ? "Reading usage…" : _hint?.Text ?? (_plan.Count > 0 ? "" : J.Str(provider, "usage", "note") ?? "Usage is not available yet.");
             _usageNote.Wrap = _hint == null;
             bool connect = _hint?.Action == UsageHint.Connect;
             _usageAction.Visible = _hint?.Action != null;
@@ -406,23 +411,29 @@ namespace AgentMux.Tray
         {
             var logins = ShownLogins();
             bool adding = _signIn != null;
-            _loginNote.Text = _loginError?.Split('\n')[0] ?? _loginBusy ?? (Logins == null && _loading != null ? "Reading the saved logins…" : LoginNote);
+            _loginsWait.Visible = _loginError == null && _loginBusy == null && Logins == null && _tray.ReadingLogins(Kind);
+            _loginNote.Text = _loginError?.Split('\n')[0] ?? _loginBusy ?? (_loginsWait.Visible ? "Reading the saved logins…" : LoginNote);
             _loginNote.ForeColor = _loginError != null ? Ui.Red : Ui.Muted;
             _loginDetails.Visible = _loginError != null;
             _add.Text = adding ? "Cancel" : "Add login";
-            _add.Enabled = adding || _loginBusy == null;
+            bool ready = _loginBusy == null && _tray.Snapshot != null;
+            _add.Enabled = adding || ready;
+            bool failed = _loginError != null || _tray.Snapshot == null && _tray.Problem != null;
+            bool Waiting(SavedLogin l) => l.Windows.Count == 0 && !l.SignedOut && !failed && (l.Kept || _tray.ReadingLogins(Kind) || l.Selected && _tray.ReadingUsage);
+            var columns = PlanWindow.Columns(logins);
 
-            var shown = _loginBusy + "\n" + string.Join("\n", logins.Select(l => string.Join("|", l.Id, l.Email, l.Selected, l.SignedOut, l.Usage, l.LoginExpiresAt)));
+            var shown = ready + "\n" + string.Join("|", columns.Select(w => w.Name)) + "\n" +
+                string.Join("\n", logins.Select(l => string.Join("|", l.Id, l.Email, l.Selected, l.SignedOut, l.Usage, l.LoginExpiresAt, Waiting(l))));
             if (shown == _loginsShown) return;
             _loginsShown = shown;
             foreach (var row in _logins.Controls.OfType<LoginRow>().ToList()) row.Dispose();
             foreach (var login in logins)
             {
-                var row = new LoginRow(_look, Kind, login, _loginBusy == null, _pools);
+                var row = new LoginRow(_look, Kind, login, ready, _pools, columns, Waiting(login));
                 row.Use += async () => await SwitchAsync(login);
                 row.SignIn += async () => await SignInAsync(login);
                 row.Remove += async () => await RemoveAsync(login);
-                _tip.SetToolTip(row, TrayModel.Join(login.Usage, login.LoginExpiresAt.HasValue
+                _tip.SetToolTip(row, TrayModel.Join(SavedLogin.Tag(Kind, login.Id), login.Usage, login.LoginExpiresAt.HasValue
                     ? "signed in until " + login.LoginExpiresAt.Value.ToLocalTime().ToString("yyyy-MM-dd") : null));
                 _logins.Controls.Add(row);
             }
@@ -585,7 +596,9 @@ namespace AgentMux.Tray
                 _notices.SetBounds(0, y, width, at + P(1));
                 y += _notices.Height;
             }
-            if (_tray.Snapshot == null || !Installed) return y;
+            Put(_checking, x - pad + P(4), P(15), P(16), P(16));
+            if (_tray.Snapshot == null) return Logins == null ? y : ArrangeLogins(width, y + gap);
+            if (!Installed) return y;
 
             // Usage and defaults, side by side and equally high.
             y += gap;
@@ -596,7 +609,9 @@ namespace AgentMux.Tray
             _usage.SetBounds(0, y, half, cards);
             Put(_seen, 2 * pad + _usage.TitleWidth, P(4), half - 3 * pad - _usage.TitleWidth, P(30));
             Put(_windows, pad, body, half - 2 * pad, rows);
-            Put(_usageNote, pad, body + rows + between, half - 2 * pad - (action > 0 ? action + pad : 0), note);
+            int wait = _usageWait.Visible ? P(24) : 0;
+            Put(_usageWait, pad, body + rows + between + P(2), P(16), P(16));
+            Put(_usageNote, pad + wait, body + rows + between, half - 2 * pad - wait - (action > 0 ? action + pad : 0), note);
             Put(_usageAction, half - pad - action, body + rows + between, action, P(20));
 
             _defaults.SetBounds(half + gap, y, width - half - gap, cards);
@@ -616,9 +631,17 @@ namespace AgentMux.Tray
             Field(1, _levelLabel, _levels, null);
             Field(1, _planner.Label, _planner.Model, _planner.Level);
             Field(2, _executor.Label, _executor.Model, _executor.Level);
-            y += cards + gap;
+            return ArrangeLogins(width, y + cards + gap);
+        }
 
-            int edge = width - pad, start = pad + _logins.TitleWidth + P(12);
+        private int ArrangeLogins(int width, int y)
+        {
+            var look = _look();
+            int P(double n) => look.P(n);
+            void Put(Control c, int left, int top, int w, int h) => c.SetBounds(left, top, Math.Max(0, w), h);
+            int pad = P(14), edge = width - pad, start = pad + _logins.TitleWidth + P(12);
+            Put(_loginsWait, start, P(11), P(16), P(16));
+            if (_loginsWait.Visible) start += P(24);
             Put(_add, edge - _add.Fit(), P(5), _add.Fit(), P(28));
             edge = _add.Left - pad;
             Put(_loginDetails, edge - _loginDetails.Fit(), P(5), _loginDetails.Fit(), P(28));
@@ -705,8 +728,10 @@ namespace AgentMux.Tray
         {
             _tray.Logins[Kind] = SavedLogin.Parse(json);
             Render();
-            foreach (var row in _logins.Controls.OfType<LoginRow>()) report.AppendLine("login " + Kind + " " + row.Describe());
+            foreach (var row in Rows) report.AppendLine("login " + Kind + " " + row);
         }
+
+        public IEnumerable<string> Rows => _logins.Controls.OfType<LoginRow>().Select(row => row.Describe());
 
         /// <summary>Signs a login in, through the fake CLI of scripts/verify-tray.mjs only.</summary>
         public async Task CheckSignIn(StringBuilder report, string id)
@@ -728,15 +753,15 @@ namespace AgentMux.Tray
     {
         private readonly Func<Look> _look;
         private readonly SavedLogin _login;
-        private readonly string _tag, _state;
-        private readonly Color _tagColor;
-        private readonly List<PlanWindow> _windows;
+        private readonly string _name, _note, _state;
+        private readonly Color _noteColor;
+        private readonly List<PlanWindow> _columns;
+        private readonly UiSpinner _wait;
         private readonly ICollection<string> _pools;
-        private readonly UiButton _use;
-        private readonly List<UiButton> _links = new List<UiButton>();
+        private readonly UiButton _use, _again, _remove;
         public event Action Use, SignIn, Remove;
 
-        public LoginRow(Func<Look> look, string kind, SavedLogin login, bool ready, ICollection<string> pools) : base(Color.White)
+        public LoginRow(Func<Look> look, string kind, SavedLogin login, bool ready, ICollection<string> pools, List<PlanWindow> columns, bool waiting) : base(Color.White)
         {
             _look = look;
             _login = login;
@@ -744,12 +769,13 @@ namespace AgentMux.Tray
             var now = DateTime.UtcNow;
             var warning = login.SignedOut ? "Signed out" : login.ExpiryText(now);
             bool again = login.CanSignInAgain(kind, now);
-            _tag = warning ?? TrayModel.Join(SavedLogin.Tag(kind, login.Id), login.Seen);
-            _tagColor = warning == null ? Ui.Muted : Ui.Amber;
-            _state = login.SignedOut ? "Sign in to see usage" : "Usage not available";
-            // More than fit: the one of each pool that runs out first.
-            _windows = login.Windows.Count <= 3 ? login.Windows :
-                login.Windows.GroupBy(w => w.Pool).Select(g => g.OrderBy(w => w.Left ?? 101).First()).Take(3).ToList();
+            _name = login.Name(kind);
+            // Under the name stands only what matters now.
+            _note = warning ?? login.Seen ?? "";
+            _noteColor = warning == null ? Ui.Muted : Ui.Amber;
+            _state = waiting || login.Windows.Count > 0 ? null : login.SignedOut ? "Sign in to see usage" : "Usage not available";
+            _columns = waiting || _state != null ? new List<PlanWindow>() : columns;
+            if (waiting) Controls.Add(_wait = new UiSpinner { BackColor = Color.White });
 
             UiButton Button(string text, ButtonStyle style, Action click)
             {
@@ -760,14 +786,15 @@ namespace AgentMux.Tray
             }
             if (login.SignedOut && again) _use = Button("Sign in", ButtonStyle.Soft, () => SignIn?.Invoke());
             else if (!login.Selected) _use = Button("Use", ButtonStyle.Soft, () => Use?.Invoke());
-            if (again && !login.SignedOut) _links.Add(Button("Sign in again", ButtonStyle.Link, () => SignIn?.Invoke()));
-            if (login.CanRemove) _links.Add(Button("Remove", ButtonStyle.Link, () => Remove?.Invoke()));
-            AccessibleName = login.DisplayName + ", " + _tag + ", " + login.Usage + (login.Selected ? ", current" : "");
+            if (again && !login.SignedOut) _again = Button("Sign in again", ButtonStyle.Link, () => SignIn?.Invoke());
+            if (login.CanRemove) _remove = Button("Remove", ButtonStyle.Link, () => Remove?.Invoke());
+            AccessibleName = _name + (_note == "" ? "" : ", " + _note) + ", " + (waiting ? "Reading usage" : login.Usage) + (login.Selected ? ", current" : "");
         }
 
-        public string Describe() => _login.Id + (_login.Selected ? " [current]" : "") + " tag=" + _tag + " usage=" + _login.Usage +
+        public string Describe() => _login.Id + (_login.Selected ? " [current]" : "") + " name=" + _name + " note=" + _note +
+            " usage=" + (_wait != null ? "reading" : _login.Usage) + " columns=" + string.Join(",", _columns.Select(w => w.Name)) +
             (_login.Windows.Any(w => w.Spare(_pools)) ? " gray=" + string.Join(",", _login.Windows.Where(w => w.Spare(_pools)).Select(w => w.Name)) : "") +
-            " offers=" + string.Join(",", new[] { _use }.Concat(_links).Where(b => b != null).Select(b => b.Text));
+            " offers=" + string.Join(",", new[] { _use, _again, _remove }.Where(b => b != null).Select(b => b.Text));
 
         // The row is inside the card's 1 px edge.
         private int Pad => _look().P(13);
@@ -778,15 +805,15 @@ namespace AgentMux.Tray
         {
             base.OnLayout(e);
             var look = _look();
-            _use?.SetBounds(ActLeft, look.P(15), look.P(84), look.P(30));
-            int x = Pad + look.Width(_tag, look.Small), limit = BarsLeft - look.P(16);
-            foreach (var link in _links)
-            {
-                x += look.P(19);
-                link.SetBounds(x, look.P(30), Math.Max(0, Math.Min(link.Fit(), limit - x)), look.P(20));
-                x += link.Width;
-            }
+            _use?.SetBounds(ActLeft, look.P(11), look.P(84), look.P(30));
+            _wait?.SetBounds(BarsLeft, look.P(18), look.P(16), look.P(16));
+            _remove?.SetBounds(Pad + NameWidth + look.P(10), NameTop, _remove.Fit(), look.P(20));
+            _again?.SetBounds(Pad + look.Width(_note, look.Small) + look.P(10), look.P(26), _again.Fit(), look.P(20));
         }
+
+        private int NameTop => _look().P(_note == "" ? 16 : 6);
+        /// <summary>What the name takes, and leaves for Remove.</summary>
+        private int NameWidth => Math.Min(_look().Width(_name, _look().Bold), BarsLeft - _look().P(16) - Pad - (_remove == null ? 0 : _remove.Fit() + _look().P(10)));
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -795,24 +822,41 @@ namespace AgentMux.Tray
             var g = e.Graphics;
             int P(double n) => look.P(n);
             if (Top > P(UiCard.Head)) using (var line = new SolidBrush(Ui.Line)) g.FillRectangle(line, 0, 0, Width, P(1));
-            int left = BarsLeft - P(16) - Pad;
-            Ui.Text(g, _login.DisplayName, look.Bold, new Rectangle(Pad, P(10), left, P(20)), Ui.Ink);
-            Ui.Text(g, _tag, look.Small, new Rectangle(Pad, P(30), left, P(20)), _tagColor);
-            foreach (var link in _links) Ui.Text(g, "·", look.Small, new Rectangle(link.Left - P(11), P(30), P(8), P(20)), Ui.Muted);
+            Ui.Text(g, _name, look.Bold, new Rectangle(Pad, NameTop, NameWidth, P(20)), Ui.Ink);
+            Ui.Text(g, _note, look.Small, new Rectangle(Pad, P(26), BarsLeft - P(16) - Pad, P(20)), _noteColor);
 
-            int x = BarsLeft, wide = P(372), gap = P(20);
-            if (_windows.Count == 0) Ui.Text(g, _state, look.Small, new Rectangle(x, 0, wide, Height), Ui.Muted);
-            int each = _windows.Count == 0 ? 0 : (wide - gap * (_windows.Count - 1)) / _windows.Count;
-            foreach (var w in _windows)
+            int wide = P(372), gap = P(20);
+            if (_state != null) Ui.Text(g, _state, look.Small, new Rectangle(BarsLeft, 0, wide, Height), Ui.Muted);
+            // The limits stand side by side. More than three of several pools: a column for each pool, its limits under each other.
+            var pools = _columns.GroupBy(w => w.Pool).ToList();
+            bool stacked = _columns.Count > 3 && pools.Count > 1 && pools.All(p => p.Key != null && p.Count() <= 2);
+            int count = stacked ? pools.Count : _columns.Count, each = count == 0 ? 0 : (wide - gap * (count - 1)) / count;
+            for (int i = 0; i < _columns.Count; i++)
             {
-                bool alone = w.Pool != null && _windows.Count(o => o.Pool == w.Pool) == 1;
-                var name = w.Pool == null ? w.LongName : alone ? w.Pool : w.Pool + " " + (w.Label == "Week" ? "wk" : w.Label);
-                var percent = w.Left.HasValue ? w.Percent : "reset";
+                var column = _columns[i];
+                var w = _login.Windows.FirstOrDefault(column.Same) ?? new PlanWindow { Pool = column.Pool, PoolId = column.PoolId, Label = column.Label, Missing = true };
+                var percent = w.Left.HasValue || w.Missing ? w.Percent : "reset";
                 var color = w.Color(_login.Seen != null || w.Spare(_pools));
-                Ui.Text(g, name, look.Small, new Rectangle(x, P(13), each - look.Width(percent, look.Small) - P(4), P(18)), Ui.Muted);
-                Ui.Text(g, percent, look.Small, new Rectangle(x, P(13), each, P(18)), color, right: true);
-                Ui.Bar(g, new Rectangle(x, P(37), each, P(6)), w.Left, color);
-                x += each + gap;
+                var period = w.Label == "Week" ? "wk" : w.Label;
+                if (stacked)
+                {
+                    // The bars are equally long: the pools' names take what they need.
+                    int Name(IGrouping<string, PlanWindow> p) => look.Width(p.Key, look.Small) + P(6);
+                    int span = P(22), share = P(36), bar = Math.Max(P(8), (wide - gap * (count - 1) - pools.Sum(Name)) / count - span - share);
+                    int pool = pools.FindIndex(p => p.Key == w.Pool), line = pools[pool].ToList().IndexOf(column), high = P(18);
+                    int left = BarsLeft + pools.Take(pool).Sum(p => Name(p) + span + bar + share + gap), top = (Height - pools[pool].Count() * high) / 2 + line * high;
+                    if (line == 0) Ui.Text(g, w.Pool, look.Small, new Rectangle(left, top, Name(pools[pool]), high), Ui.Muted);
+                    left += Name(pools[pool]);
+                    Ui.Text(g, period, look.Small, new Rectangle(left, top, span, high), Ui.Muted);
+                    Ui.Bar(g, new Rectangle(left + span, top + P(7), bar, P(5)), w.Left, color);
+                    Ui.Text(g, percent, look.Small, new Rectangle(left + span + bar, top, share, high), color, right: true);
+                    continue;
+                }
+                int x = BarsLeft + i * (each + gap);
+                var name = w.Pool == null ? w.LongName : pools.First(p => p.Key == w.Pool).Count() == 1 ? w.Pool : w.Pool + " " + period;
+                Ui.Text(g, name, look.Small, new Rectangle(x, P(9), each - look.Width(percent, look.Small) - P(4), P(18)), Ui.Muted);
+                Ui.Text(g, percent, look.Small, new Rectangle(x, P(9), each, P(18)), color, right: true);
+                Ui.Bar(g, new Rectangle(x, P(32), each, P(6)), w.Left, color);
             }
             if (_use == null) TextRenderer.DrawText(g, "Current", look.Bold, new Rectangle(ActLeft, 0, P(84), Height),
                 _login.SignedOut ? Ui.Amber : Ui.Green, Ui.Plain | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);

@@ -41,7 +41,7 @@ export function loginUsageView(provider: ProviderName, snapshot: UsageSnapshot |
 }
 
 /** The email of a saved login, or of the agent's own one. It starts the agent's CLI, and is only
- * shown, never stored. */
+ * shown: the tray keeps the names for its next start, in logins.json. */
 export async function loginEmail(provider: ProviderName, executable: string, id?: string): Promise<string | undefined> {
   if (provider === 'antigravity') return agyLoginEmail(agyAccountDeps(executable), id);
   if (provider === 'claude') return claudeLoginEmail(claudeAccountDeps(executable), id);

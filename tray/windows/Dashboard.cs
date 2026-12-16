@@ -152,9 +152,10 @@ namespace AgentMux.Tray
             var off = TrayModel.Off(snapshot, kind);
             var windows = off == null ? PlanWindow.Read(J.Obj(provider, "usage")) : new List<PlanWindow>();
             var pools = TrayModel.DefaultPools(provider);
-            var hint = kind == "claude" && off == null ? TrayModel.ClaudeUsage(provider) : null;
+            bool reading = off == null && windows.Count == 0 && _tray.ReadingUsage;
+            var hint = kind == "claude" && off == null && !reading ? TrayModel.ClaudeUsage(provider) : null;
             bool stale = J.Str(provider, "usage", "freshness") == "stale" || _tray.LastError != null;
-            var note = off != null ? null : hint?.Text ?? (windows.Count == 0 ? J.Str(provider, "usage", "note") == null ? "Usage not available" : "Usage not reported" : stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : null);
+            var note = off != null ? null : reading ? "Reading usage…" : hint?.Text ?? (windows.Count == 0 ? J.Str(provider, "usage", "note") == null ? "Usage not available" : "Usage not reported" : stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : null);
             string name = TrayModel.ShortLabel(kind), login = off == null ? _tray.LoginName(kind) : "", info = off ?? TrayModel.Defaults(agent);
 
             // A pool is named once; its other limits stand under the period of the first.
@@ -188,8 +189,10 @@ namespace AgentMux.Tray
                     Ui.Text(g, w.Left.HasValue ? w.Percent : "reset", _look.Text, new Rectangle(percent, y, P(34), line), color, right: true);
                     Ui.Text(g, TrayModel.FormatReset(w.ResetsAt) ?? "", _look.Text, new Rectangle(reset, y, P(40), line), Ui.Muted, right: true);
                 }
+                if (reading) left += P(20);
                 if (note != null) Ui.Text(g, note, _look.Text, new Rectangle(left, y, right - left - (hint?.Action == null ? 0 : P(70)), line), Ui.Muted);
             });
+            if (reading) tile.Controls.Add(new UiSpinner { BackColor = Color.White, Bounds = new Rectangle(P(Pad) + P(15), top + P(2), P(14), P(14)) });
             tile.Click += (s, e) => _tray.OpenAgents(kind);
             _tip.SetToolTip(tile, TrayModel.Join(login, info));
             int height = top + (windows.Count + (note == null ? 0 : 1)) * line + P(windows.Count == 0 && note == null ? 4 : 7);
