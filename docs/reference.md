@@ -173,7 +173,7 @@ Lifecycle transitions (spawns, jobs, messages, workspace integration, provider p
 
 ## CLI
 
-On Windows, use `accounts enroll`, `accounts saved`, and `accounts switch` for manual changes between turns of a native default worker. After a switch, send the next turn to the existing worker. The [account switching guide](design/account-profiles.md) covers login storage, the Claude Code helper, idle checks, and live verification. The separate `accounts use` command only changes which profile new workers use.
+On Windows, `accounts saved`, `enroll`, `switch` and `remove` manage the logins AgentMux's workers use. A switch takes effect at each worker's next turn. `accounts use` is something else: it only chooses the isolated profile for new workers. See the [account guide](design/account-profiles.md).
 
 ```text
 agentmux                 Start the MCP stdio server
@@ -183,17 +183,17 @@ agentmux status [--json]   What is installed, the broker, hosts to restart; exit
 agentmux doctor [--json] [--usage]   Check native CLI/host/broker state and optional quota
 agentmux update [--check [--refresh]] [--yes] [--json]   Install the latest version globally, then run its setup --refresh; --check only looks
 agentmux uninstall [--yes] [--dry-run] [--purge [--force]] [--json]   Remove what setup installed; run before npm uninstall -g
-agentmux accounts saved <agy|claude|codex> [--json]   Show saved sign-ins and mark the verified selection; Claude and AGY logins with their current usage
-agentmux accounts enroll <agy|claude|codex> [<account>] [--email <address>]   Register a login. Claude and Codex take an account ID (new, or existing to sign in again); Claude's --email fills in the sign-in page
-agentmux accounts switch <agy|claude|codex> <account> [--json]   Select a saved login by ID or unambiguous email
-agentmux accounts remove <agy|claude|codex> <id> [<email>] [--json]   Remove a login that is not selected (AGY file sign-out, Claude login sign-out and folder deletion, or local Codex registration deletion)
+agentmux accounts saved <agy|claude|codex> [--json]   List the logins and mark the selected one; --json adds the current usage of each
+agentmux accounts enroll <agy|claude|codex> [<account>] [--email <address>]   Add a login with the agent's own browser sign-in; an existing ID signs in again. --email (Claude) fills in the sign-in page
+agentmux accounts switch <agy|claude|codex> <account> [--json]   Use a login, by its ID, from each worker's next turn
+agentmux accounts remove <agy|claude|codex> <id> [<email>] [--json]   Sign out and delete a login that is not selected; with an email, only when it matches
 agentmux accounts list [<kind>] [--json]   List account profiles
-agentmux accounts add <kind> <account> [<label>] [--json]   Create an isolated native profile
+agentmux accounts add <codex|claude> <account> [<label>] [--json]   Create an isolated native profile
 agentmux accounts use <kind> <account> [--json]   Choose the default account for new workers
 agentmux accounts status <kind> <account> [--json]   Show login and last quota observation
 agentmux accounts doctor [<kind>] [--json]   Check account login and identity
-agentmux accounts login <kind> <account>   Use the provider's native login interactively
-agentmux usage [--all] [--json]   Show account quota; --all refreshes supported accounts
+agentmux accounts login <codex|claude> <account>   Use the provider's native login interactively
+agentmux usage [--all] [--json]   Show the quota of the isolated profiles, the Codex app and Claude Code logins and the selected AGY login; --all reads Codex and AGY again
 agentmux agents list [--json]   Registered agents, defaults and catalogs (also plain `agentmux agents`)
 agentmux agents probe <kind>   Read the live model catalog (no prompt is sent)
 agentmux agents register <kind> --model <name> [--effort <level>] [--orchestrator <json>]   Register an agent

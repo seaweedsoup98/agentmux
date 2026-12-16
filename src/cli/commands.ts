@@ -357,12 +357,12 @@ export const CLI_TABLE: CommandTable = {
     { path: ['accounts'], summary: 'Manage saved logins and worker profiles', defaultSubcommand: 'list' },
     ...(['saved','enroll','switch','remove'] as const).map((action): CommandSpec => ({
       path:['accounts',action],
-      summary:{saved:'List saved Windows logins and mark the verified selection (agy, claude, codex)',
-        enroll:'Register a login for the shared session history (agy, claude, codex)',
-        remove:'Remove an unselected saved login by ID and matching email',
-        switch:'Select and verify a login for subsequent turns (agy, claude, codex)'}[action],
-      positionals:[KIND_POSITIONAL,...(action==='remove' ? [{name:'account',description:'Saved account ID'}, {name:'email',required:false,description:'Confirm the saved email (a signed-out login has none)'}]
-        : action==='switch' ? [{name:'account',description:'Saved account ID or exact email'}]
+      summary:{saved:'List the logins and mark the selected one; --json adds their usage (agy, claude, codex)',
+        enroll:'Add a login with the agent\'s own browser sign-in (agy, claude, codex)',
+        remove:'Sign out and delete a login that is not selected',
+        switch:'Use a login from the next turn of each worker (agy, claude, codex)'}[action],
+      positionals:[KIND_POSITIONAL,...(action==='remove' ? [{name:'account',description:'Saved account ID'}, {name:'email',required:false,description:'Remove it only if this is its email'}]
+        : action==='switch' ? [{name:'account',description:'Saved account ID'}]
         : action==='enroll' ? [{name:'account',required:false,description:'ID for a new account, or an existing one to sign in again'}] : [])],
       options:action==='enroll' ? [{name:'email',type:'string',description:'Claude: fill in this email on the sign-in page'}] : [JSON_OPTION],
       run:ctx=>runNativeAccounts(action,ctx.positionals,ctx.options.json===true,ctx.io,ctx.options.email as string | undefined),
@@ -374,7 +374,8 @@ export const CLI_TABLE: CommandTable = {
         doctor: 'Check account login and identity', login: 'Sign in through the provider CLI in an isolated profile',
       };
       const required = !['list','doctor'].includes(action);
-      const positionals: PositionalSpec[] = [{...KIND_POSITIONAL, required}];
+      const positionals: PositionalSpec[] = [{...KIND_POSITIONAL, required,
+        ...(action === 'add' || action === 'login' ? {description:'Agent kind: codex or claude'} : {})}];
       if (required) positionals.push({name:'account', description:'Local account ID'});
       if (action === 'add') positionals.push({name:'label', required:false, description:'Short label, not an email address'});
       return {path:['accounts',action],summary:descriptions[action],positionals,options:action==='login' ? [] : [JSON_OPTION],

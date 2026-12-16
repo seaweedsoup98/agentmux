@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Install](install.md) · [Reference](reference.md) · [Access and safety](access.md) · **Operations**
 
-> **Status:** early alpha. The native transports were validated live on Windows with AGY 1.5.21 (ACP) and Codex 0.155.1 (app-server); Claude Code live coverage is pending. Command surfaces may still evolve.
+> **Status:** early alpha. Command surfaces may still evolve.
 
 ## Broker and state
 
@@ -10,9 +10,9 @@ Provider jobs are owned by a small detached local broker by default, not by the 
 
 If the broker cannot be used (it does not start, or another AgentMux version's broker is in the way), the job is refused before anything is recorded. The error names the cause and the broker log, `~/.agentmux/logs/broker.log` (rotated at 4 MiB, one older file kept). AgentMux never quietly runs the job in the MCP process instead; set `AGENTMUX_EXECUTION=local` to choose that explicitly. If a job was recorded but could not be handed to the broker, it fails as not started and `recover` with `mode: "retry"` runs it again.
 
-The server stores local session metadata in `~/.agentmux/state.json`; override the directory with `AGENTMUX_HOME`. Multiple AgentMux MCP processes on the same machine share this state safely: reads use fresh snapshots, and mutations use an inter-process filesystem lock plus atomic file replacement. Windows transient replace failures are retried without falling back to a non-atomic delete-and-rewrite path. A running job records its owner's PID, instance and start time, so starting another MCP host does not incorrectly recover or overwrite work owned by a live host. Any AgentMux process that reads the state (a host's `list`, `status`, `wait` or `result`, `agentmux wait`, a starting broker) marks running work whose owner is gone as `unknown`; work of a live owner is left alone, and queued turns wait for the next broker.
+The server stores local session metadata in `~/.agentmux/state.json`; override the directory with `AGENTMUX_HOME`. Multiple AgentMux MCP processes on the same machine share this state safely: reads use fresh snapshots, and mutations use an inter-process filesystem lock plus atomic file replacement. Windows refuses to replace a file while a process reads it, so AgentMux retries for up to 5 seconds and then fails with an error that names the file; it never falls back to a non-atomic delete-and-rewrite. A running job records its owner's PID, instance and start time, so starting another MCP host does not incorrectly recover or overwrite work owned by a live host. Any AgentMux process that reads the state (a host's `list` or `wait`, `agentmux wait`, a starting broker) marks running work whose owner is gone as `unknown`; work of a live owner is left alone, and queued turns wait for the next broker.
 
-More files sit next to `state.json`: `events.jsonl`, the event journal (appended to, never rewritten; at 4 MiB it becomes `events.1.jsonl`, replacing the previous one), `usage.json`, the provider quota the Claude statusline and quota probes update (neither change rewrites `state.json`), and `jobs/`, one `<job id>.json` per finished job whose text was long. When a job ends, its answer, stderr, error, recovery prompt and partial answer move there if longer than 400 characters; `state.json` keeps their first 400 characters and full lengths (`body.chars`). `wait`, result receipts and `recover` read the whole text from the file; `list` and `status` show the first 400 characters. A job's file goes with the job, and a file no job refers to is deleted once it is a day old.
+More files sit next to `state.json`: `events.jsonl`, the event journal (appended to, never rewritten; at 4 MiB it becomes `events.1.jsonl`, replacing the previous one), `usage.json`, the provider quota the Claude statusline and quota probes update (neither change rewrites `state.json`), and `jobs/`, one `<job id>.json` per finished job whose text was long. When a job ends, its answer, stderr, error, recovery prompt and partial answer move there if longer than 400 characters; `state.json` keeps their first 400 characters and full lengths (`body.chars`). `wait`, result receipts, `recover` and the tray's **Jobs** tab read the whole text from the file. A job's file goes with the job, and a file no job refers to is deleted once it is a day old.
 
 The state file does not grow forever. Finished jobs are kept for 7 days, or the newest 200 if that keeps more. A worker is removed, with its jobs, 7 days after its last change (1 day once stopped), unless it has a job pending, an unknown outcome to recover, a worktree that was not cleaned up, a worker of its own that is still kept, or unread mail to, from or about it. A team that no worker or message refers to goes after a day. Host sessions that disconnected, or whose process is gone, are removed after 7 days, or 30 days if named, unless a worker, a pending job or unread mail still refers to them. Read messages go after 7 days and unread ones after 30. The durable state stores bounded recovery prompts and partial responses locally; it is not a credential store.
 
@@ -40,6 +40,8 @@ Claude Code: claude auth login
 Antigravity: run agy interactively once and complete sign-in
 ```
 
+For a login you added in AgentMux, sign in again from its row in the tray or with `agentmux accounts enroll <agent> <id>`.
+
 Runtime failures that look like missing executables or authentication errors include the corresponding remediation hint.
 
 ## Provider compatibility and recovery
@@ -47,7 +49,7 @@ Runtime failures that look like missing executables or authentication errors inc
 AgentMux does not install missing CLIs, sign in, read OAuth secrets, change subscription plans or switch to paid APIs automatically. Before dispatching each turn, the execution owner checks the native executable and cached capability/auth probes. Missing executables, explicit authentication failures and missing required advertised capabilities stop work before model invocation. Unknown authentication or capability information is not treated as a successful live check.
 
 - `providers(refresh=true)` refreshes CLI/auth metadata. `agentmux doctor --json` shows the advertised flags; they are not proof of actual sandbox/MCP behavior.
-- `providers(usage=true)` requests native usage data on demand. Codex uses the read-only App Server account and rate-limit RPCs. Claude uses observed stream events and optionally the official statusline feed. AGY quota comes from its native /usage report, read only when the CLI advertises explicit slash-command handling, and is parsed into 5-hour and weekly windows per model pool. Unsupported, missing or stale data is labeled.
+- `providers(usage=true)` requests native usage data on demand. Codex uses the read-only App Server account and rate-limit RPCs. Claude Code is asked for its plan usage, as `/usage` shows it. AGY quota comes from `agy usage --json`, or from its `/usage` report on an AGY without that command, with 5-hour and weekly windows per model pool. Unsupported, missing or stale data is labeled.
 - Failure objects provide a code, execution phase, evidence source, action, retry safety and (when reported) reset/retry time. An HTTP 429 alone does not establish exhausted subscription quota. Cooldowns are keyed by provider, local execution profile and model where applicable; they are conservative observations, not exact account identity or cross-model pool mapping.
 - Automatic retries are limited to safe pre-launch probes (up to two retries within a 30-second probe budget). A native model turn is never automatically replayed. A blocked turn stops dependent queued work and preserves the task, native ID, bounded partial response and tool-activity evidence.
 - AgentMux never switches providers on its own. A failure may suggest another provider; moving the work there is an explicit `recover` with `mode: "handoff"` and a named `provider`.
@@ -129,4 +131,10 @@ npm run e2e:real:matrix
 
 Matrix mode uses the test harness to exercise every selected cross-provider parent → child pair. To verify the models themselves invoke MCP tools and exchange attributed messages, run `npm run e2e:real:mcp -- --providers codex,antigravity` after configuring the candidate MCP server. The harness writes one machine-readable JSON report to stdout, uses a disposable local state and workspace, and never requests `full` access.
 
-Tune pacing and timeout with `AGENTMUX_E2E_DELAY_MS` and `AGENTMUX_E2E_TIMEOUT_MS`. See [VALIDATION.md](VALIDATION.md) for live checks and limits.
+Tune pacing and timeout with `AGENTMUX_E2E_DELAY_MS` and `AGENTMUX_E2E_TIMEOUT_MS`.
+
+After `npm run build`, one script checks that a worker keeps its conversation across logins, with real requests in a disposable repository. Name the IDs of logins you added. It starts and ends with your own login (for AGY, the selected one), so leave that one out:
+
+```bash
+node scripts/verify-account-switch.mjs claude claude-1 claude-2
+```
