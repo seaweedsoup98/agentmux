@@ -339,12 +339,11 @@ export function parseAgyUsageJson(input: unknown, observedAt = new Date().toISOS
       const time = typeof rawReset === 'string' ? Date.parse(rawReset) : NaN;
       const resetsAt = Number.isFinite(time) ? new Date(time).toISOString() : undefined;
       const remaining = bucket?.remaining_fraction;
-      // In the native JSON a disabled pool/window may emit 1 with a null reset.
-      // Until a reset is reported, do not present a fraction as current.
-      const usedPercent = resetsAt && typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1
+      // A limit that is not used yet has no reset time: AGY starts its period with the first use.
+      const usedPercent = typeof remaining === 'number' && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1
         ? Math.round((1 - remaining) * 10_000) / 100 : undefined;
       windows.push({pool, window:safeLabel(window, 'unknown'), observedAt, resetsAt, usedPercent,
-        ...(!resetsAt ? {status:'unknown'} : {}), ...(window==='5h' ? {durationMinutes:300} : window==='weekly' ? {durationMinutes:10_080} : {})});
+        ...(usedPercent === undefined ? {status:'unknown'} : {}), ...(window==='5h' ? {durationMinutes:300} : window==='weekly' ? {durationMinutes:10_080} : {})});
     }
   }
   return {provider:'antigravity',source:'agy-json',observedAt,windows:windows.slice(0,32)};

@@ -8,6 +8,7 @@
 - The tray's login list shows what is left of every login's plan. It is read once the tray starts and again as the list opens, so the window shows it at once. A Claude login warns 7 days before its sign-in expires and offers **Sign in again**.
 - The tray and `agentmux tray snapshot` show the usage of the login AgentMux's workers use, not always the agent's own.
 - The share left that the tray shows for an agent counts only the usage pools its defaults for new jobs use. With Gemini defaults, an empty Claude/GPT pool no longer shows AGY at 0%.
+- An AGY limit that is not used yet shows as 100% left. It was left out, because AGY reports no reset time for it.
 - Claude plan usage shows percentages. AgentMux asks Claude Code for it, as `/usage` does, without a model turn. The statusline setup is offered only for a Claude Code too old to report usage.
 - Work started from the Claude desktop app shares Claude's quota, cooldowns and resumable sessions with the rest of AgentMux.
 - Jobs no longer fail with `EPERM: operation not permitted, rename '...state.json...'` on Windows while other AgentMux processes read that file. If another program keeps it open for 5 seconds, the error says so.
