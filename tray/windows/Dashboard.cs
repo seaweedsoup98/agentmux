@@ -151,6 +151,7 @@ namespace AgentMux.Tray
             var provider = TrayModel.Provider(snapshot, kind);
             var off = TrayModel.Off(snapshot, kind);
             var windows = off == null ? PlanWindow.Read(J.Obj(provider, "usage")) : new List<PlanWindow>();
+            var pools = TrayModel.DefaultPools(provider);
             var hint = kind == "claude" && off == null ? TrayModel.ClaudeUsage(provider) : null;
             bool stale = J.Str(provider, "usage", "freshness") == "stale" || _tray.LastError != null;
             var note = off != null ? null : hint?.Text ?? (windows.Count == 0 ? J.Str(provider, "usage", "note") == null ? "Usage not available" : "Usage not reported" : stale ? "Updated " + J.Ago(J.Str(provider, "usage", "observedAt")) : null);
@@ -179,7 +180,7 @@ namespace AgentMux.Tray
                 for (int i = 0; i < windows.Count; i++, y += line)
                 {
                     var w = windows[i];
-                    var color = stale || !w.Left.HasValue ? Ui.Muted : Ui.Level(w.Left.Value);
+                    var color = w.Color(stale || w.Spare(pools));
                     int indent = Again(i) ? _look.Width(Pool(w), _look.Text) : 0;
                     Ui.Text(g, Again(i) ? w.Label : Pool(w) + w.Label, _look.Text, new Rectangle(left + indent, y, label, line), Ui.Muted);
                     int reset = right - P(40), percent = reset - P(36);

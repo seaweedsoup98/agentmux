@@ -96,8 +96,15 @@ namespace AgentMux.Tray
                 agent == null ? "Not registered" : !J.Bool(agent, "enabled") ? "Off" : null;
         }
 
-        /// <summary>The smallest share left of any limit.</summary>
-        public static double? Lowest(object provider) => PlanWindow.Read(J.Obj(provider, "usage")).Min(w => w.Left);
+        /// <summary>The pools that new jobs with the agent's defaults use, or null when that is not known.</summary>
+        public static List<string> DefaultPools(object provider) => J.Get(provider, "usage", "defaultPools") == null ? null : J.Strings(provider, "usage", "defaultPools");
+
+        /// <summary>The smallest share left of any limit that new jobs with the agent's defaults count against.</summary>
+        public static double? Lowest(object provider)
+        {
+            var pools = DefaultPools(provider);
+            return PlanWindow.Read(J.Obj(provider, "usage")).Where(w => !w.Spare(pools)).Min(w => w.Left);
+        }
 
         public static string Join(params string[] parts) => string.Join(" · ", parts.Where(p => !string.IsNullOrEmpty(p)));
 

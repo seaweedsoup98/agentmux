@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { CliError, EXIT_OK, agentView, kindsView, registeredAgents, type CliOutput } from './agents-cli.js';
 import { KIND_LABELS } from './agent-catalog.js';
 import { ensureCurrentCatalogs } from './agent-upkeep.js';
-import { loadRegistry, registryPath, type AgentRegistry } from './agents.js';
+import { loadRegistry, registryPath, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { existingBroker } from './broker-client.js';
 import { parseCommandArgs } from './cli/parser.js';
 import { formatCommand } from './cli/shell-quote.js';
@@ -21,7 +21,7 @@ import { snapshotUpdate } from './install/update.js';
 import { snapshotAgentUpdates, type AgentUpdateStatus } from './agent-updates.js';
 import { buildAlerts, type AlertAction, type AlertInput } from './tray-alerts.js';
 import { claudeUsageSetup } from './usage.js';
-import { poolLabel, windowLabel } from './usage-labels.js';
+import { defaultPools, poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
 import type { RuntimeProviderHealth } from './provider-health.js';
 import { JobRuntime } from './runtime.js';
@@ -195,7 +195,8 @@ function claudeUsageNote(p: RuntimeProviderHealth, status: ClaudeStatuslineStatu
   return seen + ' ' + next;
 }
 
-function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined, statusline: ClaudeStatuslineStatus, login: Awaited<ReturnType<typeof loginView>>) {
+function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | undefined, statusline: ClaudeStatuslineStatus, login: Awaited<ReturnType<typeof loginView>>,
+  defaults: RegisteredAgent['defaults'] | undefined) {
   // The sign-in state is the agent's own login's: workers on another saved login do not need it.
   const loginRequired = login.own && (p.auth === 'required' || p.state === 'auth_required' ||
     p.blocks.some((b) => b.failure.code === 'AUTH_REQUIRED' || b.failure.code === 'AUTH_EXPIRED'));
@@ -217,6 +218,8 @@ function providerView(p: RuntimeProviderHealth, update: AgentUpdateStatus | unde
         durationMinutes: w.durationMinutes ?? null, status: w.status ?? null, observedAt: w.observedAt ?? p.usage?.observedAt ?? null,
       })),
       report: p.usage?.report ?? null,
+      // What the tray sums up an agent's usage by; its other pools are shown apart.
+      defaultPools: defaultPools(p.provider, defaults),
       note: p.usageNote ?? (p.provider === 'claude' ? claudeUsageNote(p, statusline) : null),
       setup: p.provider === 'claude' ? claudeSetupView(statusline, p) : null,
     },
@@ -282,7 +285,7 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     const login = await loginView(p, store.path, options.usage === true);
     // Switched since the usage was read, or read by a broker that does not know logins: it is another one's.
     const read = (p.login ?? null) === (login.own ? null : login.id) ? p : { ...p, usage: undefined, usageFreshness: 'unknown' as const };
-    return providerView(read, agentUpdates.find((u) => u.provider === p.provider), statusline, login);
+    return providerView(read, agentUpdates.find((u) => u.provider === p.provider), statusline, login, registry?.agents[p.provider]?.defaults);
   }));
   const sessions = sessionsView(state, now);
   const failures = failuresView(state, now);

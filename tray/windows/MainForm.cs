@@ -189,6 +189,7 @@ namespace AgentMux.Tray
 
         public AgentPage SmokePage(string kind) { ShowAgent(kind); return _agents.Current; }
         public JobsView SmokeJobs() { ShowJob(null); return _jobs; }
+        public string SmokeTile(string kind) => _agents.Tile(kind);
     }
 
     /// <summary>The Agents tab: which agent, and its page under it.</summary>
@@ -253,6 +254,8 @@ namespace AgentMux.Tray
             Arrange();
             if (Visible) Current.Open();
         }
+
+        public string Tile(string kind) => string.Join(" ", Summary(kind).Take(2));
 
         private string[] Summary(string kind)
         {
