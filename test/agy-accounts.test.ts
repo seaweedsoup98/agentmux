@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -94,6 +94,10 @@ test('an AGY login is a user folder of its own that shares the conversations and
   await switchAgy(deps, 'windows');
   await assert.rejects(removeAgy({ ...deps, assertIdle: async () => { throw new Error('1 AgentMux AGY turn(s) running.'); } }, 'agy-1'), /turn\(s\) running/);
   await assert.rejects(removeAgy(deps, 'agy-1', 'c@example.invalid'), /changed/);
+  // Opening the browser from this user folder makes Windows put a link of its own in it.
+  const cache = join(dir, 'AppData', 'Local', 'Microsoft', 'Windows', 'INetCache');
+  await mkdir(join(cache, 'IE'), { recursive: true });
+  await symlink(join(cache, 'IE'), join(cache, 'Content.IE5'), 'junction');
   await removeAgy(deps, 'agy-1', 'b@example.invalid');
   await assert.rejects(lstat(dir), /ENOENT/);
   assert.deepEqual((await readdir(join(user, '.gemini', 'antigravity-cli', 'conversations'))).sort(), ['c1.pb', 'c2.pb'], 'the conversations stay');

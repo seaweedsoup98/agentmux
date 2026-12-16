@@ -153,22 +153,21 @@ export async function removeAgySignInLeftovers(home = agentmuxHome()): Promise<v
   }
 }
 
-async function hasLink(dir: string): Promise<boolean> {
+/** Remove every link in a folder, not what it points to: the ones to the user's own folders, and the one
+ * Windows makes in its Internet cache once a browser was opened from this user folder, as a sign-in does. */
+async function unlinkAll(dir: string): Promise<void> {
   for (const name of await readdir(dir)) {
-    const stat = await lstat(join(dir, name));
-    if (stat.isSymbolicLink() || (stat.isDirectory() && await hasLink(join(dir, name)))) return true;
+    const path = join(dir, name);
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink()) await unlink(path);
+    else if (stat.isDirectory()) await unlinkAll(path);
   }
-  return false;
 }
 
 /** Delete a login folder. The links go first, so nothing of the user's own is touched. */
 async function removeAgyFolder(dir: string): Promise<void> {
   if (!(await lstat(dir).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return undefined; throw e; }))) return;
-  for (const parts of LINKED) {
-    const path = join(dir, ...parts);
-    if ((await lstat(path).catch(() => undefined))?.isSymbolicLink()) await unlink(path);
-  }
-  if (await hasLink(dir)) throw new Error('Could not unlink every shared folder in ' + dir + '. Nothing was deleted.');
+  await unlinkAll(dir);
   await rm(dir, { recursive: true, force: true, maxRetries: 3 });
 }
 
