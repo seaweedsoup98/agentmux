@@ -89,17 +89,15 @@ agentmux uninstall
 npm uninstall -g "@jiho.ko/agentmux"
 ```
 
-If the package is already gone: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
+In this order ([details](docs/install.md#uninstall)). If the package is already gone: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
 
 `agentmux status` shows what is installed, the broker and the hosts still to restart. Setup does not install provider CLIs, log in, change billing, or store credentials. Workers reuse the sign-ins your CLIs already have; adding another login is a separate, explicit step ([Accounts and usage](#accounts-and-usage)).
-
-Run `agentmux uninstall` before removing the npm package ([details](docs/install.md#uninstall)).
 
 <details>
 <summary>Setup options and caveats</summary>
 
 - Choose hosts without the prompt: `agentmux setup --hosts codex,claude,antigravity`. Preview changes with `--dry-run`; skip provider registration with `--no-agents`.
-- Setup also offers the Claude quota feed and the Windows tray (both only from a global install; `--yes` installs the tray). It changes your own configuration (the Claude Code statusline, starting the tray with Windows) only when you answer yes or pass `--claude-statusline`, `--tray` or `--tray-autostart`.
+- Setup also offers the Claude quota feed and the Windows tray (both only from a global install). It sets the Claude Code statusline only when you answer yes or pass `--claude-statusline`. `--yes` installs the tray and starts it with Windows; add `--no-tray-autostart` or `--no-tray` if you do not want that.
 - Without a global install: `npx -y "@jiho.ko/agentmux@latest" setup`.
 - If an AgentMux plugin is already enabled for a host, setup updates the plugin instead of adding a second entry, so the tools are not registered twice. Native plugins are optional; prefer this direct setup on Windows.
 - In each host's own approval UI, allow only the AgentMux tools you need.
@@ -185,33 +183,27 @@ With explicit roles, AGY runs in its stream-json mode and resumes the same conve
 
 ## Accounts and usage
 
-On Windows you can save more than one login per provider and switch between them by hand. AgentMux never rotates accounts.
+On Windows you can add more logins for Codex, Claude Code and AGY and switch between them by hand. AgentMux never rotates accounts.
 
-In the tray, click a provider. Its page lists the saved logins with what is left of their plans. **Add login** saves one and opens a browser if needed, **Use** switches to it, and **Remove** deletes one that is not in use. The same from the CLI:
+In the tray, click an agent. Its page lists the logins with what is left of each one's plan. **Add login** signs one in through the agent's own browser sign-in, **Use** switches to it, and **Remove** signs it out and deletes it. The same from the CLI, for `codex`, `claude` or `agy`:
 
 ```powershell
-agentmux accounts saved claude
-agentmux accounts enroll claude
+agentmux accounts saved claude              # add --json for each login's usage
+agentmux accounts enroll claude             # adds claude-1, claude-2, ...
 agentmux accounts switch claude claude-1
-agentmux accounts remove claude claude-2 "inactive@example.com"
-agentmux usage --all
+agentmux accounts remove claude claude-2
 ```
 
 ![Claude Code page of the tray window with sample logins](docs/images/tray-accounts.png)
 
-Removal needs the exact ID and email, and the login must not be the selected one.
+- **Your own logins stay as they are.** AgentMux never changes or removes the login of the Codex app, Claude Code or AGY, and those apps keep using it. A switch is only for AgentMux's workers.
+- **Switch at any time.** A running turn finishes with the login it started with. Workers use the new login from their next turn and continue the same conversation.
+- **The agent keeps the sign-in.** Each added login has a folder of its own under `~/.agentmux` that shares your conversations and setup. AgentMux never reads a token.
+- **Remove only what is not in use:** not the selected login, and not while that agent has a turn running.
 
-| Provider | Logins | Switching and history |
-| --- | --- | --- |
-| Codex | The Codex app login (`default`, never changed or removed) plus extra logins, each signed in once with Codex's own browser sign-in | Switch at any time: AgentMux's Codex workers use the new login from their next turn and continue their threads. The list shows every login's current usage. The Codex app and the terminal `codex` keep their own login |
-| Claude Code | The Claude Code login (`default`, never changed or removed) plus extra logins, each signed in once with Claude Code's own browser sign-in | Switch at any time: AgentMux's Claude workers use the new login from their next turn and continue their conversations. The list shows every login's current usage and sign-in expiry. The terminal `claude` keeps its own login |
-| AGY | The Windows sign-in (never removed) plus any number of logins added in AgentMux | Switch between turns. Only AgentMux uses the selection; conversations continue |
+**Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs. `agentmux usage --all` shows their quota, with that of the Codex app, Claude Code and the selected AGY login.
 
-Every extra login is the agent's own sign-in, in a folder of its own that shares your conversations and setup. The agent keeps and renews it there, and AgentMux never reads a token: Codex in `~/.agentmux/codex-logins` (encrypted), Claude Code in `~/.agentmux/claude-logins` and AGY in `~/.agentmux/agy-logins`. AGY runs in that folder as your Windows user folder, with your conversations and AGY setup linked in. Programs that an AGY job on such a login starts see that folder as the user folder, except Git (`HOME`).
-
-**Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs.
-
-`agentmux usage --all` shows the quota of every supported account; a value the provider does not report stays unknown. See the [account guide](docs/design/account-profiles.md).
+More in the [account guide](docs/design/account-profiles.md).
 
 ## How it works
 
@@ -241,7 +233,7 @@ Every extra login is the agent's own sign-in, in a folder of its own that shares
 | `workspace-write` (default) | Also edit inside its workspace; commands follow each provider's own rules |
 | `full` | Everything, without prompts |
 
-A read-only Claude worker can read and search files but cannot run commands (so no `git`). Claude workers follow your own Claude permission allow rules. Windows has no OS sandbox for Claude or Codex workers.
+Claude workers follow your own Claude permission allow rules. Windows has no OS sandbox for Claude or Codex workers.
 
 **Workers never wait for an approval.** Each provider runs in its own no-prompt mode for the level. If it asks anyway, AgentMux answers at once by the rules above: below `full`, anything outside the workspace, a sandbox escape and other MCP servers' tools are refused, and the refusal shows up in the job's warnings. Nobody is interrupted to approve a worker.
 
@@ -251,7 +243,7 @@ Writable workers that run in parallel are isolated in Git worktrees; the host re
 
 `agentmux tray install` adds the AgentMux icon. Left-click for remaining quota, alerts and running jobs. Click an agent to open the AgentMux window: **Agents** has its usage, defaults and [logins](#accounts-and-usage) on one page, and **Jobs** lists recent jobs with their results. Right-click for quick actions. See [docs/operations.md](docs/operations.md#windows-tray).
 
-When a newer AgentMux is published, the menu shows **Update to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
+When a newer AgentMux is published, the menu shows **Update AgentMux to x.y.z**: after you confirm, a console window runs `agentmux update --yes`, and its setup restarts the tray.
 
 ## Troubleshooting
 
@@ -274,7 +266,7 @@ When a newer AgentMux is published, the menu shows **Update to x.y.z**: after yo
 - [Reference](docs/reference.md): tools, result delivery, models, messaging, CLI, environment variables
 - [Access and safety](docs/access.md): access modes per provider, worker permissions, worktrees
 - [Operations](docs/operations.md): doctor, recovery, limits, upgrades, tray, live validation
-- [Accounts](docs/design/account-profiles.md): saved logins, switching limits, isolated profiles
+- [Accounts](docs/design/account-profiles.md): added logins, switching, isolated profiles
 - [Changelog](CHANGELOG.md)
 
 AgentMux is early alpha; command surfaces may still change.

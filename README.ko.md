@@ -92,17 +92,15 @@ agentmux uninstall
 npm uninstall -g "@jiho.ko/agentmux"
 ```
 
-패키지가 이미 지워졌다면: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
+이 순서대로 실행합니다([자세히](docs/install.md#uninstall), 영문). 패키지가 이미 지워졌다면: `npx -y "@jiho.ko/agentmux@latest" uninstall`.
 
-`agentmux status`는 설치된 항목, broker, 아직 다시 시작해야 할 host를 보여 줍니다. Setup은 provider CLI를 설치하거나, 로그인하거나, 결제 방식을 바꾸거나, credential을 저장하지 않습니다. Worker는 기본적으로 CLI에 이미 로그인된 계정을 씁니다. 로그인을 추가하는 것은 [계정 관리](#계정-관리)에서 직접 실행할 때뿐입니다.
-
-제거할 때는 `agentmux uninstall`을 먼저 실행한 뒤 `npm uninstall -g '@jiho.ko/agentmux'`를 실행합니다([자세히](docs/install.md#uninstall), 영문).
+`agentmux status`는 설치된 항목, broker, 아직 다시 시작해야 할 host를 보여 줍니다. Setup은 provider CLI를 설치하거나, 로그인하거나, 결제 방식을 바꾸거나, credential을 저장하지 않습니다. Worker는 기본적으로 CLI에 이미 로그인된 계정을 씁니다. 다른 로그인은 원할 때 직접 추가합니다([계정과 사용량](#계정과-사용량)).
 
 <details>
 <summary>Setup 옵션과 주의사항</summary>
 
 - 묻지 않고 host 지정: `agentmux setup --hosts codex,claude,antigravity`. 바뀔 내용만 보려면 `--dry-run`, provider 등록을 건너뛰려면 `--no-agents`.
-- Setup은 Claude quota 수집과 Windows tray도 제안합니다(둘 다 전역 설치에서만 설치하며, `--yes`는 tray를 설치합니다). 내 설정(Claude Code statusline, Windows 시작 시 tray 실행)은 "예"라고 답하거나 `--claude-statusline`, `--tray`, `--tray-autostart`를 줄 때만 바꿉니다.
+- Setup은 Claude quota 수집과 Windows tray도 제안합니다(둘 다 전역 설치에서만 설치합니다). Claude Code statusline은 "예"라고 답하거나 `--claude-statusline`을 지정할 때만 설정합니다. `--yes`는 tray를 설치하고 Windows 시작 시 자동 실행되도록 설정합니다. 원하지 않으면 `--no-tray-autostart`나 `--no-tray`를 함께 지정하세요.
 - 전역 설치 없이: `npx -y "@jiho.ko/agentmux@latest" setup`.
 - 기존 AgentMux plugin이 켜져 있는 host는 항목을 하나 더 만들지 않고 그 plugin을 갱신합니다. 그래서 tool이 두 번 등록되지 않습니다. Native plugin은 선택 사항이며, Windows에서는 이 direct setup을 권장합니다.
 - 각 host의 승인 UI에서 필요한 AgentMux tool만 허용하세요.
@@ -186,6 +184,30 @@ agentmux agents role-default reviewer --effort high
 
 프로젝트 폴더에서 `agentmux agy-host reviewer`를 실행하면 메시지를 자동으로 받는 새 read-only AGY 세션이 열립니다. 다른 host는 `reviewer`에게 `message_send`로 보내면 됩니다. 설치된 `agentmux-readonly` profile이 필요하며, 이미 열린 AGY 화면에는 연결하지 않습니다. [자세히](docs/reference.md#how-results-arrive)(영문)
 
+## 계정과 사용량
+
+Windows에서는 Codex, Claude Code, AGY에 로그인을 더 추가하고 직접 전환할 수 있습니다. AgentMux가 계정을 자동으로 바꾸는 일은 없습니다.
+
+Tray에서 에이전트를 누르면 로그인 목록과 각각의 남은 사용량이 보입니다. **Add login**은 에이전트 자체의 브라우저 로그인으로 계정을 추가하고, **Use**는 그 로그인으로 전환하고, **Remove**는 로그아웃한 뒤 지웁니다. CLI에서도 `codex`, `claude`, `agy` 모두 똑같이 쓸 수 있습니다.
+
+```powershell
+agentmux accounts saved claude              # --json을 붙이면 로그인별 사용량도 표시
+agentmux accounts enroll claude             # claude-1, claude-2, ... 추가
+agentmux accounts switch claude claude-1
+agentmux accounts remove claude claude-2
+```
+
+![예시 계정으로 본 tray 창의 Claude Code 화면](docs/images/tray-accounts.png)
+
+- **원래 로그인은 그대로입니다.** AgentMux는 Codex 앱, Claude Code, AGY의 원래 로그인을 바꾸거나 지우지 않으며, 그 앱들은 계속 원래 로그인을 씁니다. 전환은 AgentMux의 worker에만 적용됩니다.
+- **언제든 전환할 수 있습니다.** 실행 중인 turn은 시작할 때의 로그인으로 끝나고, worker는 다음 turn부터 새 로그인으로 같은 대화를 이어 갑니다.
+- **로그인 정보는 에이전트가 보관합니다.** 추가한 로그인마다 `~/.agentmux` 아래에 별도 폴더가 생기고, 대화와 설정은 공유합니다. AgentMux는 token을 읽지 않습니다.
+- **사용 중이 아닌 로그인만 지울 수 있습니다.** 지금 선택된 로그인은 지울 수 없고, 그 에이전트의 turn이 실행 중일 때도 마찬가지입니다.
+
+**격리 계정은 다릅니다.** `accounts add`, `login`, `use`는 설정과 대화 기록이 분리된 Codex 또는 Claude Code profile을 만듭니다. `accounts use`는 새 worker가 쓸 profile만 고르며, 기존 worker는 원래 profile을 유지합니다. `agentmux usage --all`은 이 profile들의 사용량을 Codex 앱, Claude Code, 선택된 AGY 로그인의 사용량과 함께 보여 줍니다.
+
+자세한 내용은 [계정 가이드](docs/design/account-profiles.md)(영문)에 있습니다.
+
 ## 동작 구조
 
 ```text
@@ -204,7 +226,7 @@ agentmux agents role-default reviewer --effort high
 - Host용 tool은 13개, 정의는 약 2k 토큰이고 응답은 짧은 JSON입니다.
 - Worker에게 보내는 후속 요청은 같은 native 대화를 이어 갑니다.
 - 기본값으로 worker에는 `message_send`와 `inbox`만 열립니다. `agentmux agents worker-spawn on`을 켜면 최대 2단계까지 자기 worker를 만들 수 있으며, 부모보다 높은 access로 실행되지 않습니다.
-- Job, 메시지, 결과는 로컬 state 폴더에 저장됩니다. 로그인 정보는 [계정을 직접 추가할 때](#계정-관리)만 저장됩니다.
+- Job, 메시지, 결과는 로컬 폴더 `~/.agentmux`에 저장됩니다. AgentMux는 로그인 정보를 직접 저장하지 않으며, [추가한 로그인](#계정과-사용량)은 각 에이전트가 보관합니다.
 
 ## Access와 안전
 
@@ -214,7 +236,7 @@ agentmux agents role-default reviewer --effort high
 | `workspace-write` (기본값) | workspace 안의 수정까지. 명령 실행은 각 provider의 규칙을 따름 |
 | `full` | 모든 작업, 묻지 않음 |
 
-`read-only` Claude worker는 파일을 읽고 검색할 수 있지만 명령을 실행할 수 없어 `git`도 쓸 수 없습니다. Claude worker는 사용자의 Claude 권한 허용(allow) 규칙을 따릅니다. Windows에서는 Claude와 Codex worker 모두 OS sandbox가 없습니다.
+Claude worker는 사용자의 Claude 권한 허용(allow) 규칙을 따릅니다. Windows에서는 Claude와 Codex worker 모두 OS sandbox가 없습니다.
 
 **Worker는 승인을 기다리지 않습니다.** 각 provider는 level에 맞춰 묻지 않는 자체 모드로 실행됩니다. 그래도 물으면 AgentMux가 위 규칙대로 바로 답합니다. `full`보다 낮으면 workspace 밖 작업, sandbox 탈출, 다른 MCP server의 tool은 거부되고, 거부 내역은 job의 warnings에 남습니다. Worker 승인 때문에 누구에게도 묻지 않습니다.
 
@@ -222,39 +244,9 @@ agentmux agents role-default reviewer --effort high
 
 ## Windows tray
 
-`agentmux tray install`로 설치한 아이콘을 왼쪽 클릭하면 남은 사용량, 경고, 실행 중인 작업이 보입니다. 에이전트를 누르면 AgentMux 창이 열립니다. **Agents** 탭에서는 사용량, 기본 모델과 Effort, 로그인을 한 화면에서 보고 바꾸고, **Jobs** 탭에서는 최근 작업과 결과를 봅니다. 새로고침과 자동 시작 설정은 오른쪽 클릭 메뉴에 있습니다. [운영 가이드](docs/operations.md#windows-tray)(영문)를 참고하세요.
+`agentmux tray install`로 설치한 아이콘을 왼쪽 클릭하면 남은 사용량, 경고, 실행 중인 작업이 보입니다. 에이전트를 누르면 AgentMux 창이 열립니다. **Agents** 탭에서는 사용량, 기본 모델과 Effort, [로그인](#계정과-사용량)을 한 화면에서 보고 바꾸고, **Jobs** 탭에서는 최근 작업과 결과를 봅니다. 새로고침, 업데이트, 자동 시작 설정, 종료는 오른쪽 클릭 메뉴에 있습니다. [운영 가이드](docs/operations.md#windows-tray)(영문)를 참고하세요.
 
-새 AgentMux가 나오면 메뉴에 **Update to x.y.z**가 나타납니다. 확인하면 콘솔 창에서 `agentmux update --yes`가 실행되고, 그 setup이 tray를 다시 시작합니다.
-
-### 계정 관리
-
-Windows tray에서 provider를 누르면 저장된 로그인과 각각의 남은 사용량이 보입니다.
-
-- **Add login**: 로그인을 저장합니다. 필요하면 브라우저에서 인증합니다.
-- **Use**: 저장된 로그인으로 바꿉니다. 언제든 바꿀 수 있습니다. 실행 중인 turn은 원래 로그인으로 끝나고, worker는 다음 turn부터 새 로그인으로 대화를 이어 갑니다.
-- **Remove**: 사용 중이 아닌 로그인을 지웁니다. 각 에이전트의 원래 로그인(Codex 앱, Claude Code, AGY Windows)은 지울 수 없습니다.
-
-![예시 계정으로 본 tray 창의 Claude Code 화면](docs/images/tray-accounts.png)
-
-| Provider | 추가한 로그인의 저장 위치 | 대화 이어가기와 제약 |
-| --- | --- | --- |
-| Codex | `~/.agentmux/codex-logins`의 계정별 폴더에 Codex 자체 로그인으로 저장(암호화됨) | 계정마다 처음 한 번 브라우저로 로그인. 언제든 전환할 수 있고, Codex 앱 로그인(`default`)을 포함한 모든 계정이 같은 thread를 이어 감. 목록에 모든 계정의 현재 사용량이 보임. Codex 앱과 터미널의 codex는 원래 로그인 그대로 |
-| Claude Code | `~/.agentmux/claude-logins`의 계정별 폴더에 Claude Code 자체 로그인으로 저장 | 계정마다 처음 한 번 브라우저로 로그인. 언제든 전환할 수 있고, AgentMux의 Claude worker는 다음 turn부터 새 로그인으로 같은 대화를 이어 감. 목록에 모든 계정의 현재 사용량과 로그인 만료일이 보임. Claude Code 로그인(`default`)과 터미널의 claude는 그대로 |
-| AGY | `~/.agentmux/agy-logins`의 계정별 폴더에 AGY 자체 로그인으로 저장 | 계정마다 처음 한 번 브라우저로 로그인. 개수 제한 없이 추가하고 언제든 전환할 수 있으며, 대화 기록은 공유됨. AgentMux 밖의 AGY는 Windows 로그인을 유지 |
-
-CLI로도 할 수 있습니다. `agy`, `claude`, `codex`를 쓸 수 있으며, ID는 `saved`에서 확인합니다.
-
-```powershell
-agentmux accounts saved codex
-agentmux accounts enroll codex work
-agentmux accounts switch codex work
-agentmux accounts remove codex old "inactive@example.com"
-agentmux usage --all
-```
-
-`usage --all`은 지원하는 계정의 사용량을 새로 확인해 보여 줍니다. 확인할 수 없는 값은 unknown으로 남습니다.
-
-`accounts use`는 다른 기능입니다. `accounts add`로 만든 **격리 profile**(Codex, Claude Code) 중 새 worker가 쓸 기본값을 고릅니다. 격리 profile은 대화 기록과 설정을 공유하지 않으며, 기존 worker는 원래 profile을 유지합니다. 자세한 내용은 [계정 가이드](docs/design/account-profiles.md)(영문)에 있습니다.
+새 AgentMux가 나오면 메뉴에 **Update AgentMux to x.y.z**가 나타납니다. 확인하면 콘솔 창에서 `agentmux update --yes`가 실행되고, 업데이트가 끝나면서 tray가 다시 시작됩니다.
 
 ## 문제 해결
 
@@ -277,6 +269,7 @@ agentmux usage --all
 - [Reference](docs/reference.md): tool, 결과 전달, 모델, 메시지, CLI, 환경 변수
 - [Access and safety](docs/access.md): provider별 access mode, worker 권한, worktree
 - [Operations](docs/operations.md): doctor, 복구, 한도, 업그레이드, tray, 실제 provider 검증
+- [Accounts](docs/design/account-profiles.md): 추가한 로그인, 전환, 격리 profile
 - [Changelog](CHANGELOG.md)
 
 AgentMux는 early alpha이며, 명령은 앞으로 바뀔 수 있습니다.

@@ -42,7 +42,7 @@ The direct MCP path also installs the personal orchestration skills and the AGY 
 
 Setup then registers each installed agent as a worker. It reads the model list without a prompt; interactively you pick a default model and one of that model's thought levels, otherwise the agent's current model is used. An agent that is already registered is kept, and a catalog written by an older AgentMux is probed again. Setup reads Claude quota from Claude Code itself; only a Claude Code too old to report it gets the offer of the statusline feed (`agentmux usage claude-statusline install`). Setup also offers the Windows tray, and ends with a readiness summary per agent: registered, default model and level valid together, signed in, and whether quota is tracked or the one step that would track it. `agentmux agents check` prints the same summary later.
 
-Changes to your own configuration, the Claude Code statusline and starting the tray with Windows, are made only when you answer yes or pass the flag:
+The Claude Code statusline is set only when you answer yes or pass the flag. `--yes` installs the tray and starts it with Windows; add `--no-tray-autostart` or `--no-tray` if you do not want that:
 
 | Flag | Effect |
 | --- | --- |
@@ -50,7 +50,7 @@ Changes to your own configuration, the Claude Code statusline and starting the t
 | `--claude-statusline` / `--no-claude-statusline` | Set the AgentMux statusline in Claude Code (only if none is set), or do not ask |
 | `--claude-channel` / `--no-claude-channel` | Ignored, with a warning: channel push was removed. Accepted until the next minor version |
 | `--tray` / `--no-tray` | Install the Windows tray, or do not ask (`--yes` installs it; Windows only) |
-| `--tray-autostart` | Also start the tray with Windows (Windows only) |
+| `--tray-autostart` / `--no-tray-autostart` | Start the tray with Windows, or do not (Windows only) |
 
 A provider can be configured without login (setup reports "login needed" for it and still succeeds); inference still requires valid authentication and usage. A CLI that is installed but fails to start is reported and not configured. **Setup does not install provider CLIs, log in, change billing, grant tool approvals or store credentials.**
 
@@ -60,7 +60,7 @@ The tray and the Claude statusline keep running AgentMux after setup ends, so th
 
 ### Existing plugins
 
-If an AgentMux plugin is enabled for a host, setup refreshes the plugin instead of adding a direct entry, so the tools are not registered twice. To switch to direct MCP, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows and for local candidate builds.
+If an AgentMux plugin is enabled for a host, setup refreshes the plugin instead of adding a direct entry, so the tools are not registered twice. To switch to direct MCP, disable only the old AgentMux plugin first. Native plugins remain optional; the installer falls back to direct MCP only when a fresh listing confirms no conflicting plugin. Prefer direct setup on Windows.
 
 ### After setup
 
@@ -89,7 +89,7 @@ agentmux update                  # asks, then installs the latest version and re
 
 `agentmux update` works from a global install. It runs `npm install -g "@jiho.ko/agentmux@<latest>"` with your npm config, then the new version's `agentmux setup --refresh`: that updates only what is already installed and out of date (host entries, skills, the Codex `env_vars`, the statusline AgentMux set, the tray, which keeps its autostart setting), asks nothing, installs nothing new and leaves agent registrations alone. It also stops an idle older broker and does the 0.6 cleanup, like setup. Without a terminal, only `--yes` updates. Through npx there is nothing to update (npx runs the version you name), and a source checkout updates with git. Doing it by hand is the same: `npm install -g "@jiho.ko/agentmux@latest"`, then `agentmux setup`. Either way, fully quit and reopen your hosts afterwards.
 
-The Windows tray shows **Update to x.y.z** when a newer version is published (it checks at most every 6 hours, in the background) and runs `agentmux update --yes` in a console window after you confirm.
+The Windows tray shows **Update AgentMux to x.y.z** when a newer version is published (it checks at most every 6 hours, in the background) and runs `agentmux update --yes` in a console window after you confirm.
 
 ### The agents' own CLIs
 
@@ -158,7 +158,7 @@ The plugin bundle is `plugins/antigravity`.
 All three native plugins bundle the orchestration skill and pin their matching published MCP runtime version. Direct MCP registration and native plugin installation are alternative integration methods; use `--replace-mcp` when migrating to avoid duplicate tool surfaces:
 
 ```bash
-agentmux plugins install --hosts codex antigravity --replace-mcp
+agentmux plugins install --hosts codex,antigravity --replace-mcp
 ```
 
 ## Approving the background wait in Claude Code
@@ -198,7 +198,7 @@ Your own statusline, other MCP servers, other `env_vars`, Run values and shortcu
 
 It also stops an idle broker. A busy one keeps running, its jobs are listed, and it exits by itself when they end. Worktrees that workers made in your repositories are removed when no work is left in them: no job queued, running or to recover, no uncommitted changes, and no commits that were never applied. Worktrees with work are kept and listed with the worker and what is left, so you can apply or discard that work.
 
-`--purge` also deletes `~/.agentmux` (state, logs, backups, tray files). It runs only once the broker is stopped, and not while worktrees with work are kept there unless you add `--force`. The command exits 1 when something could not be removed, and prints the npm step last when AgentMux is installed globally (run through npx, there is none).
+`--purge` also deletes `~/.agentmux` (state, logs, backups, tray files). It runs only once the broker is stopped, and not while worktrees with work are kept there unless you add `--force`. It also stops while there are isolated profiles in `~/.agentmux/accounts`: back them up or delete them first. If you added Codex logins, folder links stay in `~/.agentmux/codex-logins`; Codex needs them to open the threads started under those logins. The command exits 1 when something could not be removed, and prints the npm step last when AgentMux is installed globally (run through npx, there is none).
 
 ## Local checkout for development
 
