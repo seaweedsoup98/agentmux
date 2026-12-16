@@ -158,6 +158,12 @@ try {
   await check('connect fails', claude('missing',{},{smokeConnect:'confirm'}),
     {calls:[first,install,first],exit:1,expect:['connect result=Could not connect Claude usage',missing]});
 
+  // Read ahead once the tray has started: each agent in use once, also when a page asks meanwhile.
+  const saved = kind => `accounts saved ${kind} --json`;
+  await check('logins are read ahead', {...claude('missing',{},{smokeRead:true,smokeLogins:{}}),agents:agents.map(a => ({...a,enabled:a.kind!=='codex'}))},
+    {calls:[first,saved('claude'),saved('antigravity')],answers:Object.fromEntries(kinds.map(k => [saved(k),logins[k]])),
+      expect:['logins read claude=4 antigravity=2']});
+
   const use = 'accounts switch antigravity agy-1 --json', models = 'agents refresh antigravity --json';
   await check('another login: its models and usage are read again', claude('missing',{},{smokeSwitch:'agy-1'}),
     {calls:[first,use,models,first],answers:{[use]:{changed:true,id:'agy-1'}},expect:['login antigravity now agy-1 error=none']});

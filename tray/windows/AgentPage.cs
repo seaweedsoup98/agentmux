@@ -436,8 +436,7 @@ namespace AgentMux.Tray
             _ = LoadLoginsAsync();
         }
 
-        /// <summary>Reads the saved logins: when the page is first shown, on Refresh and after a change. It starts the
-        /// agent's CLI for each of them, so never with every snapshot.</summary>
+        /// <summary>Reads the saved logins: when the page is first shown, on Refresh and after a change.</summary>
         public Task LoadLoginsAsync()
         {
             if (_loading != null) return _loading;
@@ -452,10 +451,7 @@ namespace AgentMux.Tray
         {
             try
             {
-                var result = await _tray.Cli.RunAsync(TimeSpan.FromSeconds(60), "accounts", "saved", Kind, "--json");
-                if (Stopped) return;
-                if (result.TimedOut || result.ExitCode != 0) throw new InvalidOperationException(SavedLogin.FormatError(result, signIn: false));
-                _tray.SetLogins(Kind, SavedLogin.Parse(result.Stdout));
+                await _tray.ReadLoginsAsync(Kind);
                 if (_loginBusy == null) _loginError = null;
             }
             catch (Exception error) { _loginError = error.Message; }

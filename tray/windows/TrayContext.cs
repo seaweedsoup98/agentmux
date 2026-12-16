@@ -48,6 +48,7 @@ namespace AgentMux.Tray
         /// <summary>The saved logins of each agent as last read, and the emails of logins seen in use. Only in memory.</summary>
         public readonly Dictionary<string, List<SavedLogin>> Logins = new Dictionary<string, List<SavedLogin>>();
         private readonly Dictionary<string, string> _emails = new Dictionary<string, string>();
+        private readonly Dictionary<string, Task> _loginReads = new Dictionary<string, Task>();
         public bool Smoke => _smokeLog != null;
         public AgentMuxCli Cli => _cli;
         public bool IsExiting => _exiting;
@@ -155,7 +156,12 @@ namespace AgentMux.Tray
                 await RefreshAsync(true);
             }
 
-            if (_exiting || _smokeLog == null) return;
+            if (_exiting) return;
+            if (_smokeLog == null)
+            {
+                await ReadAllLoginsAsync();
+                return;
+            }
             var report = new StringBuilder(DescribeForSmoke());
             var windowsOk = true;
             foreach (var (name, create) in new (string, Func<Form>)[] {
@@ -198,7 +204,7 @@ namespace AgentMux.Tray
             ExitThread();
         }
 
-        /// <summary>Something is changed only when the snapshot names it (smokeConnect, smokeLogins, smokeSwitch, smokeSignIn, smokeCancel), which only
+        /// <summary>Something is run or changed only when the snapshot names it (smokeConnect, smokeRead, smokeLogins, smokeSwitch, smokeSignIn, smokeCancel), which only
         /// the fake CLI of scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
         private async Task CheckAgents(MainForm main, StringBuilder report)
         {
@@ -217,6 +223,12 @@ namespace AgentMux.Tray
                 claude.CheckUsage(report);
             }
 
+            if (J.Bool(Snapshot, "smokeRead"))
+            {
+                // A page that opens meanwhile waits for the same read.
+                await Task.WhenAll(ReadAllLoginsAsync(), ReadLoginsAsync("claude"));
+                report.AppendLine("logins read " + string.Join(" ", Logins.Select(l => l.Key + "=" + l.Value.Count)));
+            }
             var logins = J.Obj(Snapshot, "smokeLogins");
             foreach (var kind in TrayModel.Kinds.Where(k => J.Get(logins, k) != null)) main.SmokePage(kind).CheckLogins(report, J.Write(J.Get(logins, kind)));
             if (J.Str(Snapshot, "smokeSwitch") is string id) await main.SmokePage("antigravity").CheckSwitch(report, id);
@@ -389,8 +401,41 @@ namespace AgentMux.Tray
             return _emails.TryGetValue(kind + ":" + id, out var email) ? email : null;
         }
 
+        /// <summary>Reads an agent's saved logins. It starts the agent's CLI for each of them, so never with every
+        /// snapshot. A read that still runs is shared.</summary>
+        public Task ReadLoginsAsync(string kind)
+        {
+            if (!_loginReads.TryGetValue(kind, out var read) || read.IsCompleted) _loginReads[kind] = read = ReadLogins(kind);
+            return read;
+        }
+
+        private async Task ReadLogins(string kind)
+        {
+            var result = await _cli.RunAsync(TimeSpan.FromSeconds(60), "accounts", "saved", kind, "--json");
+            if (_exiting) return;
+            if (result.TimedOut || result.ExitCode != 0) throw new InvalidOperationException(SavedLogin.FormatError(result, signIn: false));
+            SetLogins(kind, SavedLogin.Parse(result.Stdout));
+        }
+
+        /// <summary>Reads the logins of every agent in use once the tray has started: they take seconds, and the
+        /// window shows them at once when it opens.</summary>
+        private async Task ReadAllLoginsAsync()
+        {
+            foreach (var kind in TrayModel.Kinds)
+            {
+                if (_exiting) return;
+                if (Logins.ContainsKey(kind) || TrayModel.Off(Snapshot, kind) != null) continue;
+                try
+                {
+                    await ReadLoginsAsync(kind);
+                    SyncView();
+                }
+                catch (Exception) { /* The agent's page reads them again and says what is wrong. */ }
+            }
+        }
+
         /// <summary>An ID can be another account's than before, so what was known of this agent's logins is replaced.</summary>
-        public void SetLogins(string kind, List<SavedLogin> logins)
+        private void SetLogins(string kind, List<SavedLogin> logins)
         {
             Logins[kind] = logins;
             foreach (var key in _emails.Keys.Where(k => k.StartsWith(kind + ":", StringComparison.Ordinal)).ToList()) _emails.Remove(key);
