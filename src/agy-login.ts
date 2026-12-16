@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
-import lockfile from 'proper-lockfile';
+import { join } from 'node:path';
+import { copyShared, inside, isLinkTo, linkShared, samePath, withFolderLock } from './login-folder.js';
 import { agentmuxHome } from './state.js';
 
 /** AGY logins. `windows` is AGY's own login, in Windows Credential Manager: the one the AGY CLI and
@@ -50,13 +50,6 @@ export async function agyLoginIds(home = agentmuxHome()): Promise<string[]> {
   return entries.filter((e) => e.isDirectory() && isAgyFolderLogin(e.name)).map((e) => e.name).sort();
 }
 
-const clean = (p: string) => {
-  const path = resolve(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? path.toLowerCase() : path;
-};
-const samePath = (a: string, b: string) => clean(a) === clean(b);
-const inside = (path: string, folder: string) => clean(path) === clean(folder) || clean(path).startsWith(clean(folder) + sep);
-
 /** The user's own folder. In a turn under one of these logins the user folder is the login's, and
  * HOME is the user's own (see agyFolderEnvironment). */
 export function agyUserFolder(env: NodeJS.ProcessEnv = process.env, home = agentmuxHome()): string {
@@ -66,65 +59,26 @@ export function agyUserFolder(env: NodeJS.ProcessEnv = process.env, home = agent
   throw new Error('Cannot find your own user folder from an AGY account folder.');
 }
 
-/** Link one folder; true when it now is the user's own. Runs under the folder's lock. */
-async function linkShared(path: string, target: string): Promise<boolean> {
-  await mkdir(target, { recursive: true });
-  const stat = await lstat(path).catch(() => undefined);
-  if (stat?.isSymbolicLink()) {
-    if (samePath(await readlink(path), target)) return true;
-    await unlink(path);
-  } else if (stat?.isDirectory()) {
-    // Made by AGY before it was linked: an empty one is replaced, one with files kept.
-    if ((await readdir(path)).length) return false;
-    await rmdir(path);
-  } else if (stat) return false;
-  await mkdir(join(path, '..'), { recursive: true });
-  await symlink(target, path, 'junction');
-  return true;
-}
-
 async function linked(dir: string, user: string): Promise<boolean> {
   for (const parts of LINKED) {
-    const path = join(dir, ...parts);
-    if (!(await lstat(path).catch(() => undefined))?.isSymbolicLink()) return false;
-    if (!samePath(await readlink(path).catch(() => ''), join(user, ...parts))) return false;
+    if (!await isLinkTo(join(dir, ...parts), join(user, ...parts))) return false;
   }
   return true;
 }
 
-/** Link the shared folders into a login's folder and copy the settings into it. Only one caller at
- * a time changes a folder's links: on Windows a junction is a plain folder for a moment. */
+/** Link the shared folders into a login's folder and copy the settings into it. */
 async function shareAgySetup(dir: string, user: string): Promise<void> {
   if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) throw new Error('The AGY account folder is missing: ' + dir);
   if (!(await linked(dir, user))) {
-    await mkdir(join(dir, '.gemini', 'antigravity-cli'), { recursive: true });
-    const release = await lockfile.lock(dir, { realpath: false, stale: 30_000, retries: { retries: 100, factor: 1, minTimeout: 50, maxTimeout: 50 } });
-    try {
+    await withFolderLock(dir, async () => {
       for (const parts of LINKED) {
         if (!(await linkShared(join(dir, ...parts), join(user, ...parts))) && parts[parts.length - 1] === 'conversations') {
           throw new Error('This AGY account\'s conversation folder is not the shared one, so its conversations would not continue: ' + join(dir, ...parts));
         }
       }
-    } finally { await release(); }
+    });
   }
-  for (const parts of COPIED) {
-    const from = join(user, ...parts), to = join(dir, ...parts);
-    const want = await readFile(from).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return undefined; throw e; });
-    const have = await readFile(to).catch(() => undefined);
-    if (want === undefined ? have === undefined : have !== undefined && want.equals(have)) continue;
-    const temp = to + '.' + randomUUID() + '.tmp';
-    try {
-      if (want === undefined) await rm(to, { force: true });
-      else {
-        await writeFile(temp, want, { flag: 'wx' });
-        await rename(temp, to);
-      }
-    } catch (error) {
-      await rm(temp, { force: true });
-      // Held open by a running turn of this login: the next turn copies it again.
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
-  }
+  for (const parts of COPIED) await copyShared(join(user, ...parts), join(dir, ...parts));
 }
 
 /** Names the login an AGY environment is for, so AgentMux started inside it can leave it. */

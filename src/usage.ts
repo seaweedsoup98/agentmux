@@ -1,6 +1,7 @@
 import spawn from 'cross-spawn';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
+import { codexLoginArgs } from './codex-login.js';
 import { runCommand } from './command.js';
 import { jsonObject, object, redactDiagnostic } from './compatibility.js';
 import { terminateTree } from './process.js';
@@ -50,17 +51,17 @@ export function parseCodexRateLimits(result: unknown, observedAt=new Date().toIS
  * Account identity and credentials are never returned or persisted. */
 async function readCodexMetadata(
   executable:string,kind:'usage'|'models'|'identity',timeoutMs:number,cwd:string,env?:NodeJS.ProcessEnv,
-):Promise<{result?:Obj;note?:string}>{
+):Promise<{result?:Obj;account?:Obj|null;note?:string}>{
   return new Promise(resolve=>{
-    const child=spawn(executable,['app-server'],{
+    const child=spawn(executable,['app-server',...codexLoginArgs(env)],{
       cwd,env,stdio:['pipe','pipe','pipe'],windowsHide:true,detached:process.platform!=='win32',
     });
-    let settled=false,stage=0,chars=0;
+    let settled=false,stage=0,chars=0,account:Obj|null|undefined;
     const reader=child.stdout?createInterface({input:child.stdout,crlfDelay:Infinity}):undefined;
     const finish=(result:{result?:Obj;note?:string})=>{
       if(settled)return;settled=true;clearTimeout(timer);
       reader?.close();child.stdin?.end();terminateTree(child);
-      child.stdout?.destroy();child.stderr?.destroy();child.unref();resolve(result);
+      child.stdout?.destroy();child.stderr?.destroy();child.unref();resolve({...result,account});
     };
     const send=(message:Obj)=>{if(!settled)child.stdin?.write(JSON.stringify(message)+'\n');};
     const timer=setTimeout(()=>finish({note:'Codex App Server metadata probe timed out'}),timeoutMs);
@@ -76,6 +77,7 @@ async function readCodexMetadata(
       const event=jsonObject(line);if(!event||event.id!==stage)return;
       if(event.error){finish({note:'Codex App Server rejected the metadata request'});return;}
       const result=object(event.result);
+      if(kind!=='models'&&stage===1)account=result?.account===null?null:object(result?.account);
       if(stage===0){
         stage=1;send({method:'initialized',params:{}});
         if(kind!=='models')send({method:'account/read',id:1,params:{refreshToken:false}});
@@ -83,7 +85,6 @@ async function readCodexMetadata(
       }else if(kind==='identity'){
         finish({result});
       }else if(kind==='usage'&&stage===1){
-        const account=object(result?.account);
         if(!account||!['chatgpt','chatgptAuthTokens'].includes(String(account.type))){
           finish({note:'Current native Codex account did not confirm ChatGPT-backed authentication'});return;
         }
@@ -104,20 +105,27 @@ async function readCodexMetadata(
   });
 }
 
+interface SubscriptionLogin { state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string }
+
+function codexLogin(account: Obj | null | undefined): SubscriptionLogin {
+  if (account === null) return {state:'required'};
+  const email = account?.email;
+  if (!['chatgpt','chatgptAuthTokens'].includes(String(account?.type ?? '')) || typeof email !== 'string' || !email.trim()) return {state:'unknown'};
+  return {state:'ready', identity:email.trim().toLowerCase(), plan:typeof account?.planType === 'string' ? account.planType : undefined};
+}
+
+/** A Codex login with its plan usage, both from one App Server, so they are the same account's. */
+export async function readCodexLoginUsage(executable: string, env: NodeJS.ProcessEnv): Promise<SubscriptionLogin & UsageProbe> {
+  const {result, account, note} = await readCodexMetadata(executable, 'usage', 15_000, homedir(), env);
+  const snapshot = parseCodexRateLimits(result);
+  return {...codexLogin(account), ...(snapshot ? {snapshot} : {note})};
+}
+
 /** `loginExpiresAt` (Claude): when the sign-in itself lapses and Claude Code asks for a new one. */
-export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<{
-  state: 'ready' | 'required' | 'unknown'; identity?: string; plan?: string; organization?: string; loginExpiresAt?: string;
+export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<SubscriptionLogin & {
+  organization?: string; loginExpiresAt?: string;
 }> {
-  if (provider === 'codex') {
-    const {result} = await readCodexMetadata(executable, 'identity', 8_000, homedir(), env);
-    if (result?.account === null) return {state:'required'};
-    const account = object(result?.account);
-    const type = String(account?.type ?? '');
-    const email = account?.email;
-    if (!['chatgpt','chatgptAuthTokens'].includes(type) || typeof email !== 'string' || !email.trim()) return {state:'unknown'};
-    const plan = typeof account?.planType === 'string' ? account.planType : undefined;
-    return {state:'ready', identity:email.trim().toLowerCase(), plan};
-  }
+  if (provider === 'codex') return codexLogin((await readCodexMetadata(executable, 'identity', 8_000, homedir(), env)).account);
   if (provider === 'claude') {
     const r = await runCommand(executable, ['auth','status'], {env,timeoutMs:5000,maxOutput:16384});
     const a = jsonObject(r.stdout);

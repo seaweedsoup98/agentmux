@@ -48,7 +48,7 @@ namespace AgentMux.Tray
         public bool IsOwn => Id == "default" || Id == "windows";
         /// <summary>The file login of AgentMux 0.8.0, in AGY's own user folder: it can only be removed.</summary>
         private bool IsLegacy(string kind) => kind == "antigravity" && Id == "file";
-        public bool CanRemove(string kind) => !Selected && !IsOwn && (Email != "" || kind != "codex" || SignedOut);
+        public bool CanRemove => !Selected && !IsOwn;
 
         public static string Tag(string kind, string id) =>
             id == "windows" ? "Windows login" : kind == "antigravity" && id == "file" ? "File login" :
@@ -81,7 +81,7 @@ namespace AgentMux.Tray
             (kind == "claude" ? "Signs out and deletes this AgentMux login. Conversations and your Claude Code login stay." :
              IsLegacy(kind) ? "Runs AGY logout to clear this file login. Your Windows login is unaffected." :
              kind == "antigravity" ? "Signs out and deletes this AgentMux login. Conversations and your AGY Windows login stay." :
-             "Deletes this local AgentMux credential only. Your Codex app login and ChatGPT account are unaffected.");
+             "Signs out and deletes this AgentMux login. Conversations and your Codex app login stay.");
 
         /// <summary>Why an accounts command failed. A sign-in prints its link, which is not shown.</summary>
         public static string FormatError(CliResult result, bool signIn)

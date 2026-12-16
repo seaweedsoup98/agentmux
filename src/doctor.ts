@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { formatCommand } from './cli/shell-quote.js';
+import { codexLoginArgs } from './codex-login.js';
 import { firstLine, runCommand } from './command.js';
 import { listProviders } from './providers.js';
 import { discoverExecutable } from './discovery.js';
@@ -256,7 +257,7 @@ async function checkAuth(
 
   const args =
     provider === 'codex'
-      ? ['login', 'status']
+      ? ['login', 'status', ...codexLoginArgs(env)]
       : ['auth', 'status'];
 
   const result = await runCommand(command, args, {

@@ -5,7 +5,6 @@ import type {
 } from '../transport.js';
 import type { AccessMode } from '../types.js';
 import { codexWorkerConfig } from '../worker-mcp.js';
-import { CODEX_PLAN_PROVIDER } from '../codex-login.js';
 
 /** Codex workers over the official Codex app-server protocol (`codex app-server`, stdio,
  * newline-delimited JSON-RPC). Mirrors AcpSessionPool: one long-lived app-server process per
@@ -53,22 +52,6 @@ type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
  * level: an action the sandbox blocks comes back to Codex as an error and the turn goes on. */
 export function sandboxForAccess(access: AccessMode): SandboxMode {
   return access === 'read-only' ? 'read-only' : access === 'full' ? 'danger-full-access' : 'workspace-write';
-}
-
-/** Fails closed unless Codex reports the thread's model provider and it is the one this turn may
- * use. A signed-in account (`expected` set) needs exactly that provider. The Codex app login
- * (`expected` unset) keeps any provider the user configured except AgentMux's plan provider: a
- * plan thread silently opened there would run on the wrong login. */
-export function checkThreadProvider(expected: string | undefined, reported: unknown, threadId: string): void {
-  if (typeof reported !== 'string' || !reported) {
-    throw new TaggedError('Codex did not report the model provider of thread ' + threadId + ', so its login cannot be checked. No prompt was sent.', 'session');
-  }
-  if (expected ? reported !== expected : reported === CODEX_PLAN_PROVIDER) {
-    throw new TaggedError('Codex opened thread ' + threadId + ' with model provider ' + reported + ' instead of '
-      + (expected ?? 'the Codex app login\'s provider') + ': it belongs to '
-      + (expected ? 'the Codex app login and cannot continue under an AgentMux-signed-in account' : 'an AgentMux-signed-in account and cannot continue under the Codex app login')
-      + '. No prompt was sent.', 'session');
-  }
 }
 
 export interface CodexModel { id: string; displayName: string; description?: string; hidden: boolean; efforts: string[]; defaultEffort?: string; isDefault: boolean }
@@ -339,7 +322,6 @@ export class CodexAppServerPool implements TurnTransport {
       approvalPolicy: 'never',
       approvalsReviewer: 'user',
       ...(request.model ? { model: request.model } : {}),
-      ...(request.codexModelProvider ? { modelProvider: request.codexModelProvider } : {}),
     };
     const config = await this.workerConfig(entry, request, warnings);
     let overridden = false;
@@ -368,13 +350,10 @@ export class CodexAppServerPool implements TurnTransport {
         result = await open('thread/resume', { threadId: request.nativeSessionId, ...common, excludeTurns: true });
       } catch (error) {
         if (!entry.conn.alive) throw new TaggedError(message(error), 'exited');
-        // Codex keeps the model provider a thread was started with: a thread of the Codex app login
-        // ("openai") and one of an AgentMux-signed-in account cannot trade places on resume.
+        // AgentMux 0.8.0 started threads of an added account with a model provider of its own.
         if (/model provider|modelProviderNotConfigured|provider .*not configured/i.test(message(error))) {
-          throw new TaggedError('Codex thread ' + request.nativeSessionId + ' was started under ' + (request.codexModelProvider
-            ? 'the Codex app login, so it cannot continue under an AgentMux-signed-in account. Switch back with agentmux accounts switch codex default, or start a new worker.'
-            : 'an AgentMux-signed-in account, so it cannot continue under the Codex app login. Switch to a signed-in account with agentmux accounts switch codex <id>, or start a new worker.')
-            + ' No prompt was sent. (' + message(error) + ')', 'session');
+          throw new TaggedError('Codex thread ' + request.nativeSessionId + ' was started under an account signed in with AgentMux 0.8.0 and cannot continue. '
+            + 'Start a new worker. No prompt was sent. (' + message(error) + ')', 'session');
         }
         throw new TaggedError('Could not resume Codex thread ' + request.nativeSessionId + ': ' + message(error), 'session');
       }
@@ -392,7 +371,6 @@ export class CodexAppServerPool implements TurnTransport {
     }
     // The thread ID is cached on the entry only once every check below passed: a cached ID skips
     // ensureThread on the next turn, so a rejected thread must never be remembered.
-    checkThreadProvider(request.codexModelProvider, result?.modelProvider, threadId);
     // The approval override is set exactly when the thread has an AgentMux server.
     if (overridden && config?.['mcp_servers.agentmux.default_tools_approval_mode']) await this.awaitMcpServer(entry, threadId, AGENTMUX_SERVER, warnings);
     if (typeof result?.model === 'string') entry.catalog.current.model = result.model;
@@ -401,25 +379,7 @@ export class CodexAppServerPool implements TurnTransport {
       const effort = entry.models.get(entry.catalog.current.model)?.defaultEffort;
       if (effort) entry.catalog.current.thoughtLevel = effort;
     }
-    this.checkAccountModel(request, request.model ?? entry.catalog.current.model, request.thoughtLevel ?? entry.catalog.current.thoughtLevel);
     entry.threadId = threadId;
-  }
-
-  /** An AgentMux-signed-in account runs only a model and effort its own catalog lists. AgentMux never
-   * substitutes another model or level: the turn fails before the prompt instead. */
-  private checkAccountModel(request: AcpTurnRequest, model: string | undefined, effort: string | undefined): void {
-    const account = request.codexAccountModels;
-    if (!account) return;
-    if (!model) throw new TaggedError('Codex did not report the thread model, so it cannot be checked against account ' + account.account + '; no prompt was sent', 'model');
-    const listed = account.models.find((m) => m.slug === model);
-    if (!listed) {
-      throw new TaggedError('Codex account ' + account.account + ' does not offer model ' + model + ' (offers: ' + account.models.map((m) => m.slug).join(', ')
-        + '). The model was not changed; switch accounts or choose a model explicitly.', 'model');
-    }
-    if (effort && listed.efforts?.length && !listed.efforts.includes(effort)) {
-      throw new TaggedError('Codex account ' + account.account + ' does not offer reasoning effort ' + effort + ' for ' + model + ' (offers: ' + listed.efforts.join(', ')
-        + '). The effort was not changed.', 'model');
-    }
   }
 
   /** Waits until Codex reports the thread's MCP server as started or failed: a turn that starts
@@ -469,7 +429,6 @@ export class CodexAppServerPool implements TurnTransport {
       this.checkModel(entry, request.model);
       out.model = request.model;
     }
-    this.checkAccountModel(request, out.model ?? entry.catalog.current.model, request.thoughtLevel ?? entry.catalog.current.thoughtLevel);
     if (request.thoughtLevel) {
       const modelId = out.model ?? entry.catalog.current.model;
       const supported = modelId ? entry.models.get(modelId)?.efforts : undefined;

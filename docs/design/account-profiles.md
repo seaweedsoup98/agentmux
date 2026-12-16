@@ -41,25 +41,33 @@ A switch checks that the login is signed in, then writes only the selection (`cl
 ```text
 agentmux accounts enroll codex            # adds chatgpt-1, chatgpt-2, ...
 agentmux accounts enroll codex work       # or a chosen ID; an existing ID signs in again
-agentmux accounts saved codex
+agentmux accounts saved codex             # every login, with its current plan usage
 agentmux accounts switch codex work
 agentmux accounts switch codex default
 ```
 
-`default` is the Codex app's own login (`CODEX_HOME/auth.json`), which AgentMux never signs in, out or over. Every other account comes from AgentMux's own browser sign-in, [Sign in with ChatGPT for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source): AgentMux registers its own OAuth client with PKCE on a loopback callback, validates the ID token against OpenAI's published keys, and requires the `chatgpt.tokens.use.direct` permission. It saves the registration and tokens per account as one Windows DPAPI (CurrentUser) blob under `~/.agentmux/codex-logins`, renews the one-hour access token with the rotating refresh token under a cross-process lock, and keeps the registration when renewal fails for good, so `accounts enroll codex <id>` signs the same account in again. A renewal that returns another identity is never used. ChatGPT Plus or Pro is required; enrollment checks the account's own model list before saving and revokes a sign-in it does not keep.
+`default` is the Codex app's own login (`~/.codex`, or `CODEX_HOME`), which AgentMux never signs in, out or over. Every other account is a Codex home of AgentMux's own, `~/.agentmux/codex-logins/<id>.<tag>`, signed in once with Codex's own browser sign-in (`codex login` with `CODEX_HOME` set to that folder). Codex keeps the login there and renews it itself, encrypted on disk (`secrets/codex_auth.age`, its key in Windows Credential Manager); AgentMux never reads, copies or moves a token. Each sign-in goes to a folder of its own first. It becomes the login only when it is not an account already here and, for an existing ID, is the same account as before (kept as a salted fingerprint in the folder), so a login that still works is never lost to a wrong choice in the browser. A sign-in that is not kept is signed out again.
 
-A turn under such an account runs `codex app-server` exactly as OpenAI documents for this flow (a `openai_chatgpt_plan` Responses provider on `https://api.openai.com/v1`, the access token only in that child's `ACCESS_TOKEN`), plus `cli_auth_credentials_store="ephemeral"` so the process never reads, renews or rewrites the Codex app login. All accounts share `CODEX_HOME`: settings, sessions and thread IDs. A renewed token restarts the app-server and resumes the same thread. Before the prompt, the thread's model and reasoning effort must be in that account's own model list; AgentMux never substitutes another. Switching waits until no AgentMux Codex turn is running, verifies the target first and leaves the selection unchanged on any failure. A failed sign-in never falls back to another account. The selection (`codex-login`) sits beside the AgentMux state file.
+Each login folder links, with directory junctions, to the Codex app login's `sessions`, `archived_sessions`, `generated_images`, `thread-writer-locks`, `.sandbox`, `.sandbox-bin` and `.sandbox-secrets`, and to `skills`, `prompts`, `rules`, `agents` and `hooks` where they exist. It gets a copy of `config.toml` (with `cli_auth_credentials_store = "keyring"`), `AGENTS.md`, `AGENTS.override.md` and `hooks.json` at every use, so edit those in `~/.codex`. The thread database is the Codex app login's, through `CODEX_SQLITE_HOME`. Every login uses Codex's ordinary `openai` provider, so one thread continues under any of them, the Codex app login included, and all its threads stay in the Codex app's list.
 
-**Thread families.** Codex 0.177 fixes a thread's model provider when it is resumed ([thread/resume](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/README.md)). A worker started under `default` stays on the Codex app login; one started under a signed-in account moves freely between signed-in accounts (A → B → A, same thread ID and context). Crossing families fails before any prompt is sent. To switch your main account and another one on one thread, enroll the main account too and start the worker under it. Threads of signed-in accounts are recorded with that provider, so the Codex app's default thread list does not show them.
+Two things about Codex (0.177) shape this:
 
-**Differences from a Codex app login turn**, from the documented preview limits and the Codex 0.177.3 source: no hosted MCP/connectors (ChatGPT apps), plugins or image generation; Responses `tool_search` is not supported on this route, and Codex 0.177.3 sends it when MCP tools are deferred; compaction is local summarization rather than remote; HTTP streaming instead of WebSocket; the model list is the account's own. Local shell, file edits and MCP servers run as usual. Usage counts against the account's ChatGPT plan; ChatGPT Plus shares its five-hour limit across all apps (see ChatGPT Settings → Usage). OpenAI allows a refresh only from the token's `earliest_refresh_at`, about 54 minutes into its hour, so a turn that is still running when its access token expires fails and needs `recover`.
+- It finds the key of the encrypted sign-in by the folder's path, so a login's folder is never renamed. Signing in again makes a new folder.
+- It finds a thread by the path it was started under. So when a login is removed or signed in again, its old folder keeps its links to `sessions`, `archived_sessions` and `generated_images`, and nothing else. `agentmux uninstall --purge` leaves those links too. Deleting them by hand makes Codex refuse the threads started under that login ("no rollout found"); the conversation files themselves are in `~/.codex`.
 
-```text
-node scripts/verify-codex-account-switch.mjs <A> --wait-for-renewal   # restart, real renewal (waits ~1 h) and resume
-node scripts/verify-codex-account-switch.mjs <A> <B>             # A -> B -> A on one thread
-```
+A switch checks that the login is signed in, then writes only the selection (`codex-login`, beside the AgentMux state file). Codex workers on the default profile use it from their next turn and resume the same thread; a running turn finishes with the login it started with. Limits, cooldowns and sign-in blocks are kept per account, and a failed sign-in never falls back to another account. The account list asks Codex in every login folder for its plan usage at the same time. The Codex app and a `codex` terminal keep their own login.
 
-The script ends `pass` (exit 0), `fail` (1) or `inconclusive` (2). AgentMux's own account label for a turn is not proof of the identity that served it, so a two-ID run passes only with an identity verified independently for every turn; none is available yet, so it currently ends `inconclusive`.
+What stays per login or differs:
+
+- Plugins, memories, the model cache and sign-ins to web MCP servers are per folder. Codex keys its trust of hooks by the path of the hooks file, so it may ask again.
+- A relative path in `config.toml` is read from the login's folder, except for the linked folders above.
+- Windows has one set of sandbox users for all Codex homes, which is why the sandbox folders are shared. If a Codex update needs a new sandbox setup, run one turn with the Codex app login first: Codex does not set it up through linked folders.
+- Turns under an added login switch off Codex's background upkeep of conversation files (compression and migration, both off by default), which locks one home only. It is left to the Codex app login.
+- A worker whose folder is your user folder also reads `~/.codex` as that project's setup when you trust it in Codex, on top of the login's copy; its hooks may then run twice. AgentMux passes the sign-in store as an argument too, so the login is still the selected one.
+- Codex leaves the key of a removed sign-in (`secrets|<hash>.codex`) in Windows Credential Manager. It opens nothing once the folder's encrypted file is gone.
+- Codex reports an account by its email only, so one email is one account here.
+
+An account added with AgentMux 0.8.0, which used a sign-in of AgentMux's own, is listed as **sign-in required** until it signs in once more under the same ID or is removed. Threads started under it were recorded with another model provider and cannot continue; start a new worker.
 
 ### Verification and limits
 
@@ -70,12 +78,12 @@ After `npm run build`, these opt-in checks use real provider requests in a dispo
 ```text
 node scripts/verify-account-switch.mjs antigravity agy-1
 node scripts/verify-account-switch.mjs claude claude-1 claude-2
-node scripts/verify-account-switch.mjs codex
+node scripts/verify-account-switch.mjs codex chatgpt-1
 ```
 
 Each turn opens a fresh execution owner, verifies the native login before and after, checks the same session ID and native transcript, and asks for random markers from all previous turns. The test compares the provider settings file before and after. It closes only its own workers and attempts restoration in a finally block. Omit saved IDs for a single-login baseline. A diagnostic `--login-only=2` skips the request at slot 2 and reports an incomplete run with exit code 2.
 
-On Windows with agy 1.5.30, A → B → A passed all three turns. On Claude Code 2.1.346, B returned a weekly limit error on resume. A separate A → B → C → A check verified all logins and resumed on C and A, skipping the request on B. Codex CLI 0.177.3 passed the single-login baseline. Its [App Server](https://developers.openai.com/codex/app-server/) exposes login and current account inspection, but no saved-login picker. Switching between file and keyring stores is unsafe because [saving to the keyring can remove the existing file](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/login/src/auth/storage.rs#L383-L400), so Codex accounts use AgentMux's own sign-in (above) instead of the Codex login store.
+On Windows with agy 1.5.30, A → B → A passed all three turns. On Claude Code 2.1.346, B returned a weekly limit error on resume. A separate A → B → C → A check verified all logins and resumed on C and A, skipping the request on B. Codex CLI 0.177.3 passed the single-login baseline. Its [App Server](https://developers.openai.com/codex/app-server/) exposes login and current account inspection, but no saved-login picker. On Codex CLI 0.177.4, sign-in, one thread across three logins, usage per login, signing in again, removal and purge passed with made-up accounts and a local server, and so did the Windows sandbox with linked folders. Switching between real Codex accounts has not been run yet.
 
 ## Existing worker profiles
 

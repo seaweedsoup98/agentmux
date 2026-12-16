@@ -1,358 +1,258 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import lockfile from 'proper-lockfile';
-import {
-  OAuthError, PLAN_SCOPE, REAL_ISSUER, listPlanModels, oauthEndpoints, refreshTokens, validateIdToken,
-  type Authorized, type Fetch, type OAuthEndpoints, type PlanModel, type TokenResponse,
-} from './codex-oauth.js';
-import { dpapiProtector, type SecretProtector } from './dpapi.js';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { credentialFreeEnvironment } from './accounts.js';
+import { ACCOUNT_PIN, copyShared, inside, isLinkTo, linkShared, withFolderLock } from './login-folder.js';
 import { agentmuxHome } from './state.js';
 
-/** Codex accounts added through Sign in with ChatGPT. The Codex Desktop/CLI login stays the
- * `default` account and is never read or written here. Every account shares the user's CODEX_HOME:
- * the same sessions, settings and thread IDs. Credentials are one DPAPI blob per registration. */
+/** Codex logins AgentMux keeps beside the Codex app's own (~/.codex, or CODEX_HOME), which it never
+ * signs in, out or over. Each is a Codex home of its own, signed in once with Codex's own browser
+ * sign-in, which Codex keeps there encrypted and renews; AgentMux never reads it. Its conversations,
+ * sandbox and setup are the Codex app login's: those folders are linked into it, the settings copied
+ * at every use and the database shared, so a thread continues under any login.
+ *
+ * A login's folder, <id>.<tag>, keeps its name for good: Codex finds the key of the encrypted sign-in
+ * by the folder's path. Signing in again therefore makes a new folder. And Codex finds a thread by the
+ * path it was started under, so the links to the conversations stay when the login goes. */
 
 export const DEFAULT_LOGIN = 'default';
-export const LOGIN_ID = /^[a-z][a-z0-9-]{0,31}$/;
-const ENTROPY = 'agentmux/codex-plan-credential/v1';
+export const CODEX_LOGIN_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const FOLDER = /^([a-z][a-z0-9-]{0,31})\.[0-9a-f]{8}$/;
+/** An account AgentMux 0.8.0 signed in itself, not through Codex. It has to sign in again. */
+const OLD_LOGIN = /^([a-z][a-z0-9-]{0,31})\.json$/;
+/** In a folder from its creation until its sign-in is confirmed. */
+const SIGNING_IN = '.agentmux-signin';
 
-export interface PlanCredential {
-  issuer: string;
-  subject: string;
-  email?: string;
-  client_id: string;
-  ext_agent_host_id: string;
-  id_token: string;
-  access_token?: string;
-  refresh_token?: string;
-  token_type: string;
-  /** Millisecond epochs. */
-  expires_at?: number;
-  earliest_refresh_at?: number;
-  scopes: string[];
-  saved_at: string;
-  /** Set when the refresh token is unusable: only a new browser sign-in restores the account. */
-  reauth?: boolean;
+/** What a thread needs to be found again, also after the login it was started under is removed. */
+const CONVERSATIONS = ['sessions', 'archived_sessions', 'generated_images'] as const;
+/** Always the Codex app login's, made there when missing. The writer locks keep two logins from writing
+ * one thread at once. Windows has one set of sandbox users for every Codex home: a second home with a
+ * sandbox setup of its own would change their passwords and break the Codex app's. */
+const SHARED = [...CONVERSATIONS, 'thread-writer-locks', '.sandbox', '.sandbox-bin', '.sandbox-secrets'] as const;
+/** The user's own setup, linked where it exists. */
+const SETUP = ['skills', 'prompts', 'rules', 'agents', 'hooks'] as const;
+const COPIED = ['AGENTS.md', 'AGENTS.override.md', 'hooks.json'] as const;
+
+/** What a login's environment replaced, for AgentMux started inside it (leaveCodexLogin). */
+const OWN_ENV = 'AGENTMUX_CODEX_OWN';
+
+/** Arguments for every Codex that AgentMux runs in one of these environments; none for the Codex app login.
+ * - The sign-in's store: in the user folder Codex reads ~/.codex/config.toml as that project's setup too,
+ *   over the login's own copy.
+ * - Codex's upkeep of the conversation files (both off by default in 0.177) locks one home only, so it
+ *   stays with the Codex app login. */
+export function codexLoginArgs(env: NodeJS.ProcessEnv | undefined): string[] {
+  return env?.[OWN_ENV] === undefined ? [] : ['cli_auth_credentials_store=keyring',
+    'features.local_thread_store_compression=false', 'features.background_paginated_rollout_migration=false'].flatMap((value) => ['-c', value]);
 }
 
-interface Envelope { version: 1; id: string; createdAt: string; protected: string }
-
-export type CodexLoginErrorKind = 'reauth' | 'temporary' | 'identity' | 'storage' | 'missing' | 'permission';
-
-export class CodexLoginError extends Error {
-  constructor(message: string, readonly kind: CodexLoginErrorKind) { super(message); }
+export function codexLoginsDir(home = agentmuxHome()): string {
+  return join(home, 'codex-logins');
 }
 
-export interface FreshAccess { accessToken: string; expiresAt: number; generation: string }
-
-export interface CodexLoginStoreOptions {
-  dir?: string;
-  protector?: SecretProtector;
-  endpoints?: OAuthEndpoints;
-  fetch?: Fetch;
-  now?: () => number;
+async function entries(home: string) {
+  return readdir(codexLoginsDir(home), { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
 }
 
-/** Credentials of the real sign-in service and of a test issuer (AGENTMUX_CODEX_OAUTH_TEST_ISSUER)
- * never share a directory: a test run cannot see, refresh or revoke a real account, and a test
- * credential can never be picked up by a real turn. Each test issuer gets its own directory. */
-export function codexLoginDir(endpoints: OAuthEndpoints = oauthEndpoints()): string {
-  if (endpoints.issuer === REAL_ISSUER) return join(agentmuxHome(), 'codex-logins');
-  return join(agentmuxHome(), 'codex-logins-test', createHash('sha256').update(endpoints.issuer).digest('hex').slice(0, 16));
+const exists = async (path: string) => Boolean(await lstat(path).catch(() => undefined));
+
+/** The folder of every login, by ID. When signing in again was cut short after it was confirmed, the
+ * folder it replaces is still there: the newer one is the login. */
+async function loginFolders(home: string): Promise<Map<string, string>> {
+  const found = new Map<string, { dir: string; at: number }>();
+  for (const entry of await entries(home)) {
+    const id = entry.isDirectory() ? FOLDER.exec(entry.name)?.[1] : undefined;
+    if (!id) continue;
+    const dir = join(codexLoginsDir(home), entry.name);
+    const at = (await stat(join(dir, ACCOUNT_PIN)).catch(() => undefined))?.mtimeMs;
+    if (at === undefined || await exists(join(dir, SIGNING_IN)) || at < (found.get(id)?.at ?? 0)) continue;
+    found.set(id, { dir, at });
+  }
+  return new Map([...found].sort(([a], [b]) => a.localeCompare(b)).map(([id, { dir }]) => [id, dir]));
 }
 
-async function atomicWrite(path: string, data: string) {
-  const temp = path + '.' + randomUUID() + '.tmp';
-  await writeFile(temp, data, { flag: 'wx', mode: 0o600 });
-  try { await rename(temp, path); }
-  finally { await rm(temp, { force: true }); }
+export async function codexLoginIds(home = agentmuxHome()): Promise<string[]> {
+  return [...(await loginFolders(home)).keys()];
 }
 
-const missing = (error: NodeJS.ErrnoException) => error.code === 'ENOENT';
+/** Accounts of AgentMux 0.8.0 that were not signed in again since. */
+export async function oldCodexLoginIds(home = agentmuxHome()): Promise<string[]> {
+  const folders = await loginFolders(home);
+  return (await entries(home)).filter((e) => e.isFile()).map((e) => OLD_LOGIN.exec(e.name)?.[1])
+    .filter((id): id is string => id !== undefined && id !== DEFAULT_LOGIN && !folders.has(id)).sort();
+}
 
-export class CodexLoginStore {
-  readonly dir: string;
-  readonly endpoints: OAuthEndpoints;
-  private readonly protector: SecretProtector;
-  private readonly fetchImpl?: Fetch;
-  private readonly now: () => number;
+export async function codexLoginDir(id: string, home = agentmuxHome()): Promise<string> {
+  const dir = (await loginFolders(home)).get(id);
+  if (dir) return dir;
+  throw new Error((await oldCodexLoginIds(home)).includes(id)
+    ? 'it was added by AgentMux 0.8.0 and has to sign in once more' : 'it is not signed in');
+}
 
-  constructor(options: CodexLoginStoreOptions = {}) {
-    this.endpoints = options.endpoints ?? oauthEndpoints();
-    this.dir = options.dir ?? codexLoginDir(this.endpoints);
-    this.protector = options.protector ?? dpapiProtector(ENTROPY);
-    this.fetchImpl = options.fetch;
-    this.now = options.now ?? Date.now;
-  }
+/** The Codex app login's own home, whose conversations every login shares. */
+export function codexBaseDir(env: NodeJS.ProcessEnv = process.env, home = agentmuxHome()): string {
+  const dir = resolve(env.CODEX_HOME?.trim() || join(homedir(), '.codex'));
+  if (inside(dir, codexLoginsDir(home))) throw new Error('CODEX_HOME is an AgentMux account folder: ' + dir);
+  return dir;
+}
 
-  private file(id: string) {
-    if (!LOGIN_ID.test(id) || id === DEFAULT_LOGIN) throw new CodexLoginError('Invalid Codex account ID: ' + id, 'missing');
-    return join(this.dir, id + '.json');
-  }
+/** The user's config.toml with the sign-in kept encrypted in the folder (keyring), never in auth.json.
+ * It is in the file, not only an argument, so that a Codex the worker starts finds the login too. */
+function loginConfig(own = ''): string {
+  return 'cli_auth_credentials_store = "keyring"\n' +
+    own.replace(/^﻿/, '').replace(/^[ \t]*["']?cli_auth_credentials_store["']?[ \t]*=.*(?:\r?\n|$)/gm, '');
+}
 
-  /** A stable, opaque identifier for this host, chosen once before its first sign-in. Not a credential. */
-  async hostId(): Promise<string> {
-    const path = join(this.dir, 'host-id');
-    const existing = await readFile(path, 'utf8').catch((e: NodeJS.ErrnoException) => { if (missing(e)) return undefined; throw e; });
-    if (existing !== undefined) {
-      if (!/^urn:uuid:[0-9a-f-]{36}$/.test(existing)) throw new CodexLoginError('The saved AgentMux host ID is invalid.', 'storage');
-      return existing;
-    }
-    await mkdir(this.dir, { recursive: true, mode: 0o700 });
-    const value = 'urn:uuid:' + randomUUID();
-    try { await writeFile(path, value, { flag: 'wx', mode: 0o600 }); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return this.hostId(); throw e; }
-    return value;
-  }
-
-  async ids(): Promise<string[]> {
-    const names = await readdir(this.dir).catch((e: NodeJS.ErrnoException) => { if (missing(e)) return [] as string[]; throw e; });
-    return names.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)).filter((id) => LOGIN_ID.test(id) && id !== DEFAULT_LOGIN).sort();
-  }
-
-  private async envelope(id: string): Promise<Envelope> {
-    const raw = await readFile(this.file(id), 'utf8').catch((e: NodeJS.ErrnoException) => {
-      if (missing(e)) throw new CodexLoginError('No saved Codex account named ' + id + '. Check agentmux accounts saved codex.', 'missing');
-      throw e;
-    });
-    let env: any;
-    try { env = JSON.parse(raw); } catch { /* checked below */ }
-    if (env?.version !== 1 || env.id !== id || typeof env.protected !== 'string') throw new CodexLoginError('The saved Codex account ' + id + ' is unreadable.', 'storage');
-    return env;
-  }
-
-  private decode(id: string, plain: Buffer): PlanCredential {
-    let c: any;
-    try { c = JSON.parse(plain.toString('utf8')); } catch { /* checked below */ }
-    if (!c || typeof c.subject !== 'string' || typeof c.client_id !== 'string' || typeof c.id_token !== 'string' || !Array.isArray(c.scopes)) {
-      throw new CodexLoginError('The saved Codex account ' + id + ' is unreadable.', 'storage');
-    }
-    this.checkIssuer(id, c);
-    return c;
-  }
-
-  /** A credential is used, refreshed, revoked or reported only with the issuer it was issued by. */
-  private checkIssuer(id: string, credential: { issuer?: unknown }): void {
-    if (credential.issuer !== this.endpoints.issuer) {
-      throw new CodexLoginError('The saved Codex account ' + id + ' belongs to another sign-in service and is not used here.', 'identity');
-    }
-  }
-
-  async read(id: string): Promise<PlanCredential> {
-    const env = await this.envelope(id);
-    const [plain] = await this.protector.unprotect([Buffer.from(env.protected, 'base64')]).catch((e: Error) => { throw new CodexLoginError(e.message, 'storage'); });
-    return this.decode(id, plain);
-  }
-
-  /** All saved accounts in one decryption call. Unreadable ones come back as errors. */
-  async readAll(): Promise<{ id: string; credential?: PlanCredential; error?: string }[]> {
-    const ids = await this.ids();
-    const envelopes = await Promise.all(ids.map((id) => this.envelope(id).then((e) => ({ id, e }), (error: Error) => ({ id, error: error.message }))));
-    const readable = envelopes.filter((x): x is { id: string; e: Envelope } => 'e' in x);
-    const plains = await this.protector.unprotect(readable.map((x) => Buffer.from(x.e.protected, 'base64'))).catch(() => undefined);
-    return envelopes.map((x) => {
-      if (!('e' in x)) return { id: x.id, error: x.error };
-      if (!plains) return { id: x.id, error: 'The saved credential could not be decrypted for this Windows user.' };
-      try { return { id: x.id, credential: this.decode(x.id, plains[readable.findIndex((r) => r.id === x.id)]) }; }
-      catch (e) { return { id: x.id, error: (e as Error).message }; }
-    });
-  }
-
-  /** Encrypt first, then replace atomically: a failure leaves the previous record intact. */
-  async write(id: string, credential: PlanCredential, options: { create?: boolean } = {}): Promise<void> {
-    const path = this.file(id);
-    this.checkIssuer(id, credential);
-    await mkdir(this.dir, { recursive: true, mode: 0o700 });
-    let blob: Buffer;
-    try { [blob] = await this.protector.protect([Buffer.from(JSON.stringify(credential), 'utf8')]); }
-    catch (e) { throw new CodexLoginError((e as Error).message, 'storage'); }
-    const createdAt = options.create ? new Date(this.now()).toISOString() : (await this.envelope(id)).createdAt;
-    const envelope: Envelope = { version: 1, id, createdAt, protected: blob.toString('base64') };
-    try {
-      if (options.create) await writeFile(path, JSON.stringify(envelope) + '\n', { flag: 'wx', mode: 0o600 });
-      else await atomicWrite(path, JSON.stringify(envelope) + '\n');
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new CodexLoginError('A saved Codex account named ' + id + ' already exists.', 'storage');
-      throw new CodexLoginError('Could not save the Codex credential (' + ((e as NodeJS.ErrnoException).code ?? 'write failed') + ').', 'storage');
-    }
-  }
-
-  async remove(id: string, email: string): Promise<void> {
-    await this.withLock(id, async () => {
-      if (!email || (await this.read(id)).email !== email) throw new Error('Login changed. Refresh the account list.');
-      await rm(this.file(id));
-    });
-  }
-
-  /** Serializes refreshes and replacements of one registration across AgentMux processes. */
-  async withLock<T>(id: string, run: () => Promise<T>): Promise<T> {
-    const path = this.file(id);
-    await mkdir(this.dir, { recursive: true, mode: 0o700 });
-    const release = await lockfile.lock(path, { realpath: false, stale: 60_000, retries: { retries: 40, minTimeout: 100, maxTimeout: 1000 } })
-      .catch(() => { throw new CodexLoginError('Another AgentMux process is updating Codex account ' + id + '. Try again shortly.', 'temporary'); });
-    try { return await run(); }
-    finally { await release().catch(() => undefined); }
-  }
-
-  /** The credential an authorized sign-in produces. Requires ChatGPT plan permission. */
-  credentialFrom(auth: Authorized, hostId: string): PlanCredential {
-    if (!auth.scopes.includes(PLAN_SCOPE)) {
-      throw new CodexLoginError('ChatGPT plan usage was not granted for this sign-in. Nothing was saved.', 'permission');
-    }
-    return this.withTokens({
-      issuer: this.endpoints.issuer, subject: auth.claims.sub,
-      ...(typeof auth.claims.email === 'string' ? { email: auth.claims.email.toLowerCase() } : {}),
-      client_id: auth.clientId, ext_agent_host_id: hostId, id_token: auth.idToken,
-      token_type: auth.tokens.token_type, scopes: auth.scopes, saved_at: '',
-    }, auth.tokens);
-  }
-
-  private withTokens(base: PlanCredential, tokens: TokenResponse): PlanCredential {
-    const now = this.now();
-    const next: PlanCredential = {
-      ...base,
-      access_token: tokens.access_token,
-      refresh_token: tokens.refresh_token ?? base.refresh_token,
-      token_type: tokens.token_type,
-      expires_at: now + (tokens.expires_in ?? 3600) * 1000,
-      scopes: tokens.scope ? tokens.scope.split(/\s+/).filter(Boolean).sort() : base.scopes,
-      saved_at: new Date(now).toISOString(),
-    };
-    if (tokens.id_token) next.id_token = tokens.id_token;
-    if (tokens.earliest_refresh_at) next.earliest_refresh_at = tokens.earliest_refresh_at; else delete next.earliest_refresh_at;
-    delete next.reauth;
-    return next;
-  }
-
-  /** An access token valid for at least `minValidMs`, refreshed under the registration's lock
-   * when needed. Another process may have refreshed already, so the record is re-read inside. */
-  async freshAccess(id: string, minValidMs: number): Promise<FreshAccess> {
-    return this.withLock(id, async () => {
-      const current = await this.read(id);
-      const now = this.now();
-      const usable = (c: PlanCredential, needed: number) => c.access_token && c.expires_at && c.expires_at - now >= needed;
-      const result = (c: PlanCredential): FreshAccess => ({ accessToken: c.access_token!, expiresAt: c.expires_at!, generation: c.saved_at });
-      if (current.reauth || !current.refresh_token) {
-        throw new CodexLoginError('Codex account ' + id + ' must sign in again: agentmux accounts enroll codex ' + id, 'reauth');
-      }
-      if (!current.scopes.includes(PLAN_SCOPE)) throw new CodexLoginError('Codex account ' + id + ' no longer has ChatGPT plan permission. Sign in again: agentmux accounts enroll codex ' + id, 'permission');
-      if (usable(current, minValidMs)) return result(current);
-      // Not yet renewable: keep the current token while it still covers a short turn.
-      if (current.earliest_refresh_at && now < current.earliest_refresh_at && usable(current, 5 * 60_000)) return result(current);
-      let tokens: TokenResponse;
-      try {
-        tokens = await refreshTokens({ endpoints: this.endpoints, clientId: current.client_id, refreshToken: current.refresh_token, fetch: this.fetchImpl });
-      } catch (error) {
-        if (error instanceof OAuthError && (error.kind === 'reauth' || error.kind === 'client')) {
-          // Clear the unusable tokens, keep the registration and hints for the next sign-in.
-          await this.write(id, { ...current, access_token: undefined, refresh_token: undefined, expires_at: undefined, reauth: true }).catch(() => undefined);
-          throw new CodexLoginError('Codex account ' + id + ' could not renew its sign-in (' + (error.code ?? error.kind) + '). Sign in again: agentmux accounts enroll codex ' + id, 'reauth');
-        }
-        if (usable(current, 5 * 60_000)) return result(current);
-        throw new CodexLoginError('Could not renew Codex account ' + id + ': ' + (error as Error).message + ' The saved sign-in was kept.', 'temporary');
-      }
-      if (tokens.id_token) {
-        let sub: string | undefined;
-        try { sub = (await validateIdToken(tokens.id_token, { endpoints: this.endpoints, clientId: current.client_id, fetch: this.fetchImpl })).sub; }
-        catch { sub = undefined; }
-        if (sub !== current.subject) {
-          // The old refresh token was rotated away; never store tokens for another identity.
-          await this.write(id, { ...current, access_token: undefined, refresh_token: undefined, expires_at: undefined, reauth: true }).catch(() => undefined);
-          throw new CodexLoginError('The renewed sign-in for Codex account ' + id + ' did not match its saved identity. Nothing was used. Sign in again: agentmux accounts enroll codex ' + id, 'identity');
+/** Link the shared folders into a login's folder and copy the settings into it. */
+async function shareCodexSetup(dir: string, base: string): Promise<void> {
+  if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) throw new Error('The Codex account folder is missing: ' + dir);
+  const setup: string[] = [];
+  for (const name of SETUP) if ((await stat(join(base, name)).catch(() => undefined))?.isDirectory()) setup.push(name);
+  const names = [...SHARED, ...setup];
+  const linked = async () => {
+    for (const name of names) if (!await isLinkTo(join(dir, name), join(base, name)) || !await exists(join(base, name))) return false;
+    return true;
+  };
+  if (!await linked()) {
+    await withFolderLock(dir, async () => {
+      for (const name of names) {
+        if (!(await linkShared(join(dir, name), join(base, name))) && !setup.includes(name)) {
+          throw new Error('This Codex account\'s ' + name + ' folder is not the shared one, so its threads would not continue: ' + join(dir, name));
         }
       }
-      const next = this.withTokens(current, tokens);
-      if (!next.scopes.includes(PLAN_SCOPE)) {
-        await this.write(id, { ...current, access_token: undefined, refresh_token: undefined, expires_at: undefined, reauth: true }).catch(() => undefined);
-        throw new CodexLoginError('Codex account ' + id + ' no longer has ChatGPT plan permission. Sign in again: agentmux accounts enroll codex ' + id, 'permission');
-      }
-      try { await this.write(id, next); }
-      catch (error) {
-        throw new CodexLoginError('Renewed Codex account ' + id + ' but could not save it (' + (error as Error).message + '). Sign in again if the next turn fails.', 'storage');
-      }
-      return result(next);
     });
   }
+  await copyShared(join(base, 'config.toml'), join(dir, 'config.toml'), loginConfig);
+  for (const name of COPIED) await copyShared(join(base, name), join(dir, name));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Launch: the documented Codex app-server setup for ChatGPT plan usage
-// (https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).
-
-/** Codex's built-in provider for the Codex app login. */
-export const CODEX_DEFAULT_PROVIDER = 'openai';
-export const CODEX_PLAN_PROVIDER = 'openai_chatgpt_plan';
-const PLAN_TOKEN_ENV = 'ACCESS_TOKEN';
-/** Credentials that would compete with the plan token in that process. */
-const COMPETING_ENV = /^(ACCESS_TOKEN|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY|OPENAI_BASE_URL|AZURE_OPENAI_API_KEY)$/i;
-
-/** `-c` overrides for one app-server process. They never touch config.toml. */
-export function codexPlanArgs(apiBase: string): string[] {
-  const p = 'model_providers.' + CODEX_PLAN_PROVIDER;
-  return [
-    '-c', 'model_provider="' + CODEX_PLAN_PROVIDER + '"',
-    '-c', p + '.name="ChatGPT plan"',
-    '-c', p + '.base_url="' + apiBase + '"',
-    '-c', p + '.env_key="' + PLAN_TOKEN_ENV + '"',
-    '-c', p + '.wire_api="responses"',
-    '-c', p + '.requires_openai_auth=false',
-    '-c', p + '.supports_websockets=false',
-    // This process must not load, renew or rewrite the Codex app login in CODEX_HOME/auth.json.
-    '-c', 'cli_auth_credentials_store="ephemeral"',
-  ];
+/** The environment Codex runs in for a login folder, with its shared setup renewed. */
+export async function codexFolderEnvironment(dir: string, env: NodeJS.ProcessEnv = process.env, home = agentmuxHome()): Promise<NodeJS.ProcessEnv> {
+  const base = codexBaseDir(env, home);
+  await shareCodexSetup(dir, base);
+  const { CODEX_HOME, CODEX_SQLITE_HOME } = env;
+  // The database is never linked: SQLite must see one path to it.
+  return { ...credentialFreeEnvironment('codex', env), CODEX_HOME: dir, CODEX_SQLITE_HOME: CODEX_SQLITE_HOME || base,
+    [OWN_ENV]: JSON.stringify({ CODEX_HOME, CODEX_SQLITE_HOME }) };
 }
 
-export interface CodexTurnLogin {
-  id: string; accessToken: string; generation: string; apiBase: string; models: PlanModel[];
+export async function codexLoginEnvironment(id: string, env: NodeJS.ProcessEnv = process.env, home = agentmuxHome()): Promise<NodeJS.ProcessEnv> {
+  return codexFolderEnvironment(await codexLoginDir(id, home), env, home);
 }
 
-const modelCache = new Map<string, { at: number; models: PlanModel[] }>();
+/** AgentMux started by a Codex worker runs in that login's environment. What it starts in turn, the
+ * broker and other workers among them, belongs to the user's own: put the Codex home back first. */
+export function leaveCodexLogin(env: NodeJS.ProcessEnv = process.env): void {
+  const own = env[OWN_ENV];
+  if (own === undefined) return;
+  for (const name of [OWN_ENV, 'CODEX_HOME', 'CODEX_SQLITE_HOME']) delete env[name];
+  Object.assign(env, JSON.parse(own));
+}
 
-/** Everything a turn under an AgentMux-signed-in account needs: a token that outlives the turn and
- * the account's own model catalog (cached per token generation for ten minutes). */
-export async function prepareCodexLogin(id: string, minValidMs: number, store = new CodexLoginStore()): Promise<CodexTurnLogin> {
-  const fresh = await store.freshAccess(id, minValidMs);
-  const key = store.dir + '\0' + id + '\0' + fresh.generation;
-  let cached = modelCache.get(key);
-  if (!cached || Date.now() - cached.at > 10 * 60_000) {
-    let models: PlanModel[];
-    try { models = await listPlanModels({ endpoints: store.endpoints, accessToken: fresh.accessToken }); }
-    catch (error) {
-      if (error instanceof OAuthError && error.kind === 'reauth') throw new CodexLoginError('Codex account ' + id + ' was not accepted (' + error.message + '). Sign in again: agentmux accounts enroll codex ' + id, 'reauth');
-      if (error instanceof OAuthError && error.kind !== 'temporary') throw new CodexLoginError('Codex account ' + id + ' cannot use its ChatGPT plan here (' + error.message + ').', 'permission');
-      throw new CodexLoginError('Could not read the model list of Codex account ' + id + ': ' + (error as Error).message, 'temporary');
-    }
-    if (!models.length) throw new CodexLoginError('Codex account ' + id + ' lists no models for ChatGPT plan usage.', 'permission');
-    cached = { at: Date.now(), models };
-    for (const k of modelCache.keys()) if (k.startsWith(store.dir + '\0' + id + '\0')) modelCache.delete(k);
-    modelCache.set(key, cached);
+/** A new folder for a login to be signed in to. It is not a login before installCodexLogin. */
+export async function createCodexSignInFolder(id: string, env: NodeJS.ProcessEnv = process.env, home = agentmuxHome()): Promise<{ dir: string; env: NodeJS.ProcessEnv }> {
+  if (!CODEX_LOGIN_ID.test(id) || id === DEFAULT_LOGIN) throw new Error('Invalid Codex account ID: ' + id);
+  const dir = join(codexLoginsDir(home), id + '.' + randomBytes(4).toString('hex'));
+  await mkdir(codexLoginsDir(home), { recursive: true, mode: 0o700 });
+  await mkdir(dir, { mode: 0o700 });
+  try {
+    await writeFile(join(dir, SIGNING_IN), '');
+    return { dir, env: await codexFolderEnvironment(dir, env, home) };
+  } catch (error) { await removeCodexSignInFolder(dir).catch(() => undefined); throw error; }
+}
+
+/** Make a signed-in folder with its account pinned the login `id`, in place of the one it had. */
+export async function installCodexLogin(id: string, dir: string, home = agentmuxHome()): Promise<void> {
+  await unlink(join(dir, SIGNING_IN));
+  await removeCodexLeftovers(home);
+  await removeOldCodexLogin(id, home);
+}
+
+/** Delete what is in a folder, its links first, so nothing of the Codex app login is touched. A
+ * process of that login may still hold a file open: what cannot be deleted goes the next time. */
+async function emptyFolder(dir: string, keep: readonly string[]): Promise<void> {
+  const names = (await readdir(dir)).filter((name) => !keep.includes(name));
+  for (const name of names) if ((await lstat(join(dir, name))).isSymbolicLink()) await unlink(join(dir, name));
+  let failed: unknown;
+  for (const name of names) {
+    const path = join(dir, name);
+    if ((await lstat(path).catch(() => undefined))?.isSymbolicLink()) throw new Error('Could not unlink ' + path);
+    await rm(path, { recursive: true, force: true, maxRetries: 3 }).catch((error) => {
+      if (['secrets', 'auth.json', ACCOUNT_PIN].includes(name)) failed = error;
+    });
   }
-  return { id, accessToken: fresh.accessToken, generation: fresh.generation, apiBase: store.endpoints.apiBase, models: cached.models };
+  if (failed) throw failed;
 }
 
-/** The plan token goes only to this child's environment, which CODEX_HOME stays shared in. */
-export function codexPlanEnvironment(base: NodeJS.ProcessEnv, accessToken: string): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(Object.entries(base).filter(([key]) => !COMPETING_ENV.test(key)));
-  env[PLAN_TOKEN_ENV] = accessToken;
-  return env;
+/** The sign-in goes; the links to the conversations stay, for the threads started under it. */
+async function retireFolder(dir: string): Promise<void> {
+  await emptyFolder(dir, CONVERSATIONS);
+}
+
+export async function removeCodexLogin(id: string, home = agentmuxHome()): Promise<void> {
+  const dir = (await loginFolders(home)).get(id);
+  if (dir) await retireFolder(dir);
+  await removeCodexLeftovers(home);
+  await removeOldCodexLogin(id, home);
+}
+
+/** A sign-in that is not kept. No thread was started in it, so nothing of it stays. */
+export async function removeCodexSignInFolder(dir: string): Promise<void> {
+  if (!await exists(join(dir, SIGNING_IN))) throw new Error('Not a Codex sign-in folder: ' + dir);
+  await emptyFolder(dir, [SIGNING_IN]);
+  await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+/** Sign-ins that did not finish, and what is left of replaced and removed logins. Only while no sign-in
+ * runs (the selection lock). */
+export async function removeCodexLeftovers(home = agentmuxHome()): Promise<void> {
+  const logins = new Set((await loginFolders(home)).values());
+  for (const entry of await entries(home)) {
+    const dir = join(codexLoginsDir(home), entry.name);
+    if (!entry.isDirectory() || !FOLDER.test(entry.name) || logins.has(dir)) continue;
+    await (await exists(join(dir, SIGNING_IN)) ? removeCodexSignInFolder(dir) : retireFolder(dir)).catch(() => undefined);
+  }
+}
+
+async function removeOldCodexLogin(id: string, home: string): Promise<void> {
+  await rm(join(codexLoginsDir(home), id + '.json'), { force: true });
+  if (!(await entries(home)).some((e) => e.isFile() && OLD_LOGIN.test(e.name))) await rm(join(codexLoginsDir(home), 'host-id'), { force: true });
+}
+
+/** Delete every login (uninstall --purge). True when links to conversations stay, in codexLoginsDir. */
+export async function retireCodexLogins(home = agentmuxHome()): Promise<boolean> {
+  for (const id of await codexLoginIds(home)) await removeCodexLogin(id, home);
+  await removeCodexLeftovers(home);
+  let links = false;
+  for (const entry of await entries(home)) {
+    if (entry.isDirectory() && FOLDER.test(entry.name)) links = true;
+    else await rm(join(codexLoginsDir(home), entry.name), { recursive: true, force: true, maxRetries: 3 });
+  }
+  return links;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Selection: which login AgentMux's Codex workers use for their next turn. It sits beside the
-// state file, like the worker records it applies to; the credentials stay per Windows user.
+// state file, like the worker records it applies to.
 
 const selectionFile = (dir: string) => join(dir, 'codex-login');
 
 export async function selectedCodexLogin(dir = agentmuxHome()): Promise<string | undefined> {
-  const id = await readFile(selectionFile(dir), 'utf8').catch((e: NodeJS.ErrnoException) => { if (missing(e)) return undefined; throw e; });
+  const id = await readFile(selectionFile(dir), 'utf8').catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return undefined; throw e; });
   if (id === undefined) return undefined;
-  if (id === DEFAULT_LOGIN || LOGIN_ID.test(id)) return id;
+  if (id === DEFAULT_LOGIN || CODEX_LOGIN_ID.test(id)) return id;
   throw new Error('Invalid AgentMux Codex login selection.');
 }
 
-export async function chooseCodexLogin(id: string, dir = agentmuxHome()) {
-  if (id !== DEFAULT_LOGIN && !LOGIN_ID.test(id)) throw new Error('Invalid Codex account ID: ' + id);
+export async function chooseCodexLogin(id: string, dir = agentmuxHome()): Promise<void> {
+  if (id !== DEFAULT_LOGIN && !CODEX_LOGIN_ID.test(id)) throw new Error('Invalid Codex account ID: ' + id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  await atomicWrite(selectionFile(dir), id);
+  const path = selectionFile(dir), temp = path + '.' + randomUUID() + '.tmp';
+  await writeFile(temp, id, { flag: 'wx', mode: 0o600 });
+  try { await rename(temp, path); }
+  finally { await rm(temp, { force: true }); }
 }

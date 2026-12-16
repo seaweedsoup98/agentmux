@@ -203,11 +203,11 @@ Removal needs the exact ID and email, and the login must not be the selected one
 
 | Provider | Logins | Switching and history |
 | --- | --- | --- |
-| Codex | The Codex app login (`default`, never changed or removed) plus extra ChatGPT Plus or Pro sign-ins | No AgentMux Codex turn may be running. Threads continue across the extra logins, but not between `default` and an extra login |
+| Codex | The Codex app login (`default`, never changed or removed) plus extra logins, each signed in once with Codex's own browser sign-in | Switch at any time: AgentMux's Codex workers use the new login from their next turn and continue their threads. The list shows every login's current usage. The Codex app and the terminal `codex` keep their own login |
 | Claude Code | The Claude Code login (`default`, never changed or removed) plus extra logins, each signed in once with Claude Code's own browser sign-in | Switch at any time: AgentMux's Claude workers use the new login from their next turn and continue their conversations. The list shows every login's current usage and sign-in expiry. The terminal `claude` keeps its own login |
 | AGY | The Windows sign-in (never removed) plus any number of logins added in AgentMux | Switch between turns. Only AgentMux uses the selection; conversations continue |
 
-Credentials are stored only when you add a login. For extra Codex logins, AgentMux keeps the tokens itself, encrypted with Windows DPAPI for your user (CurrentUser). Each extra Claude login is Claude Code's own, in its folder under `~/.agentmux/claude-logins`, and each extra AGY login is AGY's own file login, in its folder under `~/.agentmux/agy-logins`. AGY runs in that folder as your Windows user folder, with your conversations and AGY setup linked in. Programs that an AGY job on such a login starts see that folder as the user folder, except Git (`HOME`).
+Every extra login is the agent's own sign-in, in a folder of its own that shares your conversations and setup. The agent keeps and renews it there, and AgentMux never reads a token: Codex in `~/.agentmux/codex-logins` (encrypted), Claude Code in `~/.agentmux/claude-logins` and AGY in `~/.agentmux/agy-logins`. AGY runs in that folder as your Windows user folder, with your conversations and AGY setup linked in. Programs that an AGY job on such a login starts see that folder as the user folder, except Git (`HOME`).
 
 **Isolated accounts are different.** `accounts add`, `login` and `use` create a separate Codex or Claude Code profile with its own settings and history. `accounts use` only chooses the profile for new workers; existing workers keep theirs.
 
@@ -231,7 +231,7 @@ Credentials are stored only when you add a login. For extra Codex logins, AgentM
 - Hosts get 13 small tools, about 2k tokens of definitions; replies are compact JSON.
 - A follow-up to a worker continues the same native conversation.
 - By default, workers only see `message_send` and `inbox`. With `agentmux agents worker-spawn on`, they can start their own workers up to 2 levels deep, never with more access than their parent.
-- Jobs, messages and results live in local files under `~/.agentmux`. The only credentials AgentMux stores itself are the extra Codex logins you add, [encrypted](#accounts-and-usage).
+- Jobs, messages and results live in local files under `~/.agentmux`. AgentMux stores no credentials itself; [extra logins](#accounts-and-usage) are kept by the agents.
 
 ## Access and safety
 

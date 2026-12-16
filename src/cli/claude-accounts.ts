@@ -5,9 +5,9 @@ import { createInterface } from 'node:readline';
 import { DEFAULT_ACCOUNT, nativeDefaultUsageScope, selectAccount } from '../accounts.js';
 import {
   CLAUDE_LOGIN_ID, DEFAULT_LOGIN, chooseClaudeLogin, claudeLoginDir, claudeLoginEnvironment, claudeLoginIds, createClaudeSignInFolder,
-  installClaudeLogin, isPinnedClaudeAccount, pinClaudeAccount, removeClaudeLogin, removeClaudeSignInFolder, removeClaudeSignInLeftovers,
-  selectedClaudeLogin,
+  installClaudeLogin, removeClaudeLogin, removeClaudeSignInFolder, removeClaudeSignInLeftovers, selectedClaudeLogin,
 } from '../claude-login.js';
+import { isPinnedAccount, pinAccount } from '../login-folder.js';
 import { terminateTree } from '../process.js';
 import { profileKey } from '../discovery.js';
 import { forgetProfileUsage, rememberUsage, usageKey } from '../provider-health.js';
@@ -141,7 +141,7 @@ export async function enrollClaude(deps: ClaudeAccountDeps, io: CliIo, requested
     const after = await readLogin(deps, folder.env);
     const unchanged = existing ? ' Account ' + id + ' was not changed.' : ' Nothing was added.';
     if (code !== 0 || after.state !== 'ready' || !after.identity) throw new Error('Claude Code did not confirm a subscription sign-in.' + unchanged);
-    const pinned = existing ? await isPinnedClaudeAccount(claudeLoginDir(id, deps.home), after.identity, after.organization) : undefined;
+    const pinned = existing ? await isPinnedAccount(claudeLoginDir(id, deps.home), after.identity, after.organization) : undefined;
     if (pinned === false || (pinned === undefined && previous?.identity && !sameAccount(after, previous))) {
       throw new Error('The browser signed in to a different Claude account than ' + id + '.' + unchanged + BROWSER_HINT);
     }
@@ -149,7 +149,7 @@ export async function enrollClaude(deps: ClaudeAccountDeps, io: CliIo, requested
     if (duplicate) {
       throw new Error('That Claude account is already ' + (duplicate.id === DEFAULT_LOGIN ? 'your Claude Code login' : 'account ' + duplicate.id) + '.' + unchanged + BROWSER_HINT);
     }
-    await pinClaudeAccount(folder.dir, after.identity, after.organization);
+    await pinAccount(folder.dir, after.identity, after.organization);
     // The folder it replaces may be the one a turn runs in.
     if (existing) await deps.assertIdle();
     await installClaudeLogin(id, folder.dir, deps.home);

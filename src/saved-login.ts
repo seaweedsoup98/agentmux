@@ -14,7 +14,7 @@ export async function workerLogin(provider: ProviderName, statePath: string): Pr
     const id = await selectedAgyLogin();
     return id && id !== WINDOWS_LOGIN ? id : undefined;
   }
-  // A Codex account of AgentMux's own is kept with Windows DPAPI.
+  // Codex logins are managed and used on Windows only.
   if (provider === 'codex' && process.platform !== 'win32') return undefined;
   const id = provider === 'claude' ? await selectedClaudeLogin(dirname(statePath)) : await selectedCodexLogin(dirname(statePath));
   return id === DEFAULT_LOGIN ? undefined : id;

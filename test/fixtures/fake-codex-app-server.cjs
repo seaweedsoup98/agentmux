@@ -90,25 +90,7 @@ async function play(threadId, turnId, prompt) {
   message(threadId, turnId, 'm1', 'echo:' + prompt, 'final_answer');
   complete(threadId, turnId, 'completed');
 }
-// Like Codex 0.177: a thread keeps the model provider it started with (FAKE_CODEX_THREADS records
-// it across processes); `-c model_provider=` picks this process's provider and `model_providers.X`
-// defines more. The plan token stays in the environment and is logged only as a digest.
-const { createHash } = require('node:crypto');
-const { readFileSync, writeFileSync } = require('node:fs');
-const cli = process.argv.slice(3).join(' ');
-const configured = (/model_provider="([^"]+)"/.exec(cli) || [])[1] || 'openai';
-const defined = new Set(['openai', ...[...cli.matchAll(/model_providers\.([A-Za-z0-9_-]+)\./g)].map((m) => m[1])]);
-const threadsFile = process.env.FAKE_CODEX_THREADS;
-const threadProviders = () => { try { return JSON.parse(readFileSync(threadsFile, 'utf8')); } catch { return {}; } };
-const recordThread = (id, provider) => { if (threadsFile) writeFileSync(threadsFile, JSON.stringify({ ...threadProviders(), [id]: provider })); };
-if (threadsFile) appendFileSync(log, JSON.stringify({ pid: process.pid, method: 'startup', provider: configured,
-  token: process.env.ACCESS_TOKEN ? createHash('sha256').update(process.env.ACCESS_TOKEN).digest('hex').slice(0, 12) : null,
-  ephemeral: /cli_auth_credentials_store="ephemeral"/.test(cli), competing: ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_API_KEY'].filter((k) => process.env[k]) }) + '\n');
-// `fake_reply_provider="X"` makes every thread report provider X whatever was asked, as a Codex
-// that silently ignores the requested provider would; an empty value leaves the field out.
-const replyProvider = (/fake_reply_provider="([^"]*)"/.exec(cli) || [])[1];
-const threadResult = (id, params, provider = params.modelProvider || configured) => ({ thread: { id, turns: [], status: { type: 'idle' } }, model: params.model || 'gpt-a',
-  ...(replyProvider === undefined ? { modelProvider: provider } : replyProvider ? { modelProvider: replyProvider } : {}),
+const threadResult = (id, params) => ({ thread: { id, turns: [], status: { type: 'idle' } }, model: params.model || 'gpt-a', modelProvider: 'openai',
   serviceTier: null, cwd: params.cwd, instructionSources: [], approvalPolicy: params.approvalPolicy, approvalsReviewer: 'user',
   sandbox: { type: 'readOnly', networkAccess: false }, reasoningEffort: params.model === 'gpt-b' ? 'xhigh' : 'medium' });
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
@@ -131,7 +113,6 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       // Like Codex, a key for an unknown server name is an invalid server entry.
       if (process.env.FAKE_CODEX_CONFIG === 'reject' && p.config) return fail('invalid transport in mcp_servers.x');
       const id = 'thr-' + process.pid + '-' + (++threads);
-      recordThread(id, p.modelProvider || configured);
       reply(threadResult(id, p));
       return startMcp(id, p);
     }
@@ -139,10 +120,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       if (p.threadId === 'missing') return fail('thread not found: missing');
       if (p.threadId === 'wrong-id') return reply(threadResult('thr-other', p));
       if (p.threadId === 'no-id') return reply({ ...threadResult('x', p), thread: { turns: [], status: { type: 'idle' } } });
-      const saved = threadsFile ? threadProviders()[p.threadId] : undefined;
-      if (saved && p.modelProvider && p.modelProvider !== saved) return fail('Cannot change this thread\'s model provider from `' + saved + '` to `' + p.modelProvider + '` on resume.');
-      if (saved && !defined.has(saved)) return fail('modelProviderNotConfigured: model provider `' + saved + '` is not configured');
-      reply(threadResult(p.threadId, p, saved || p.modelProvider || configured));
+      if (p.threadId === 'old-provider') return fail('modelProviderNotConfigured: model provider `openai_chatgpt_plan` is not configured');
+      reply(threadResult(p.threadId, p));
       return startMcp(p.threadId, p);
     }
     case 'turn/start': {

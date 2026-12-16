@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
@@ -227,6 +227,26 @@ test('an idle broker is stopped and --purge deletes AGENTMUX_HOME; a busy one ke
       await rm(m.root, { recursive: true, force: true }).catch(() => undefined);
     }
   }
+});
+
+test('--purge keeps only the folder links by which Codex finds the threads of an added login', async () => {
+  const m = await machine('codex-logins');
+  const win = fakeWindows(m.startMenu);
+  const threads = join(m.root, 'codex-home', 'sessions'), login = join(m.amx, 'codex-logins', 'work.0123abcd');
+  for (const folder of [threads, login, join(login, 'secrets'), join(m.amx, 'logs')]) await mkdir(folder, { recursive: true });
+  await writeFile(join(threads, 'thread.jsonl'), 'kept');
+  await symlink(threads, join(login, 'sessions'), 'junction');
+  for (const file of ['.agentmux-account', join('secrets', 'codex_auth.age')]) await writeFile(join(login, file), '{}');
+  try {
+    await on(m, async () => {
+      const out = captureIo();
+      assert.equal(await runUninstallHandler({ ...YES, purge: true }, out.io, options(m, win.shell)), EXIT_OK, out.stdout);
+      assert.match(out.stdout, /^✓ Purge: deleted .*, except the folder links in .*codex-logins by which Codex finds threads/m);
+      assert.deepEqual(await readdir(m.amx), ['codex-logins']);
+      assert.deepEqual(await readdir(login), ['sessions']);
+      assert.equal(await readFile(join(login, 'sessions', 'thread.jsonl'), 'utf8'), 'kept');
+    });
+  } finally { await rm(m.root, { recursive: true, force: true }).catch(() => undefined); }
 });
 
 test('nothing changes without consent: no --yes without a terminal, --dry-run, --json, and answering no', async () => {
