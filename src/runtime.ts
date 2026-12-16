@@ -20,7 +20,7 @@ import { AcpSessionPool } from './acp/pool.js';
 import { CODEX_APP_SERVER_ARGS, CodexAppServerPool } from './codex/app-server.js';
 import { CODEX_PLAN_PROVIDER, CodexLoginError, DEFAULT_LOGIN, codexPlanArgs, codexPlanEnvironment, prepareCodexLogin, selectedCodexLogin, type CodexTurnLogin } from './codex-login.js';
 import { claudeLoginEnvironment, selectedClaudeLogin } from './claude-login.js';
-import { agyEnvironment, type AgyLogin } from './agy-login.js';
+import { LEGACY_FILE_LOGIN, WINDOWS_LOGIN, agyLoginEnvironment, agyLoginOf } from './agy-login.js';
 import { loginProfile, workerLogin } from './saved-login.js';
 import { agyAcpArgs, agyModeFor, loadRegistry, registryPath, transportFor, type AgentRegistry, type RegisteredAgent } from './agents.js';
 import { catalogFromOtherVersion, ensureCurrentCatalogs } from './agent-upkeep.js';
@@ -118,7 +118,7 @@ export class JobRuntime {
       if(!probe){
         probe=item.provider==='codex'?readCodexUsage(executable)
           :item.provider==='claude'?this.readClaudeLoginUsage(selectAccount(state,'claude',DEFAULT_ACCOUNT),executable,login)
-          :readAgyUsage(executable,8000,homedir(),login?agyEnvironment(login as AgyLogin):undefined);
+          :(async()=>readAgyUsage(executable,8000,homedir(),login?await agyLoginEnvironment(login):undefined))();
         this.usageProbes.set(probeKey,probe);
       }
       try {
@@ -146,7 +146,7 @@ export class JobRuntime {
       const login=await workerLogin(item.provider,this.store.path).catch(()=>undefined);
       if(!login)return item;
       const usage=currentUsage(quota[usageKey(item.provider,loginProfile(item.profile,login))]);
-      const blocks=item.blocks.filter(b=>loginBlock(b,item.provider!=='antigravity'));
+      const blocks=item.blocks.filter(b=>loginBlock(b,true));
       const blocked=blocks.some(b=>b.failure.scope==='provider');
       return {...item,login,usage,usageFreshness:usageFreshness(usage),blocks,
         availability:blocked?'blocked' as const:'unknown' as const,
@@ -552,9 +552,10 @@ export class JobRuntime {
         }
         if (parsed.usage && !sessionMismatch) job.contextUsage = sessionUsage(state,job,parsed.usage) ?? job.contextUsage;
         if (failure && !canceled) {
-          finishFailedJob(state,agent,job,probe.claudeLogin ? withClaudeLoginAction(probe.claudeLogin,failure) : withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
+          finishFailedJob(state,agent,job,probe.claudeLogin ? withClaudeLoginAction(probe.claudeLogin,failure)
+            : probe.agyLogin ? withAgyLoginAction(probe.agyLogin,failure) : withProviderAction(agent.provider,failure),prompt,checkpoint,this.registry.knownAlternatives(state,agent.provider));
           rememberFailure(state,agent.provider,agent.model,failure,Date.now(),
-            (failure.code === 'QUOTA_EXHAUSTED' || probe.claudeLogin) && probe.limitScope ? probe.limitScope : job.executionProfile);
+            (failure.code === 'QUOTA_EXHAUSTED' || probe.claudeLogin || probe.agyLogin) && probe.limitScope ? probe.limitScope : job.executionProfile);
           return;
         }
         job.finishedAt = new Date().toISOString();
@@ -712,7 +713,7 @@ export class JobRuntime {
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
     env?: NodeJS.ProcessEnv; profile?: string; quotaProfile?: string; limitScope?: string; executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
-    codexLogin?: CodexTurnLogin; claudeStreamInput?: boolean; claudeLogin?: string;
+    codexLogin?: CodexTurnLogin; claudeStreamInput?: boolean; claudeLogin?: string; agyLogin?: string;
   }> {
     const state=await this.readBeforeLaunch();
     const account = selectAccount(state, agent.provider, agent.accountId ?? DEFAULT_ACCOUNT);
@@ -735,7 +736,11 @@ export class JobRuntime {
       catch (error) { return {profile,failure:makeFailure('AUTH_REQUIRED','preflight','runtime',(error as Error).message)}; }
       if (claudeLogin === DEFAULT_LOGIN) claudeLogin = undefined;
     }
-    const otherLogin = Boolean(loginScope || claudeLogin);
+    // An AGY login AgentMux added runs in a user folder of its own, but shares its conversations with
+    // AGY's own login, so the session profile is the same.
+    const agyLogin = agent.provider === 'antigravity' && process.platform === 'win32' ? agyLoginOf(env) : undefined;
+    const agyOther = agyLogin !== WINDOWS_LOGIN ? agyLogin : undefined;
+    const otherLogin = Boolean(loginScope || claudeLogin || agyOther);
     const accountBlock = (block: ReturnType<typeof activeBlock>) => loginBlock(block, otherLogin);
     const existing = accountBlock(activeBlock(state,agent.provider,requested,Date.now(),profile));
     const authOverride = refreshAuth && existing && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(existing.failure.code);
@@ -763,7 +768,8 @@ export class JobRuntime {
       probe = await this.registry.preflight(agent.provider,{refresh:true,native,env,profile});
     }
     // The Codex app or Claude Code login is not needed to run a turn under another selected account.
-    if (probe.failure && !(otherLogin && probe.failure.code === 'AUTH_REQUIRED')) return {profile,failure:probe.failure};
+    // AGY's probe already ran as the selected login.
+    if (probe.failure && !((loginScope || claudeLogin) && probe.failure.code === 'AUTH_REQUIRED')) return {profile,failure:probe.failure};
     let codexLogin: CodexTurnLogin | undefined;
     if (loginScope) {
       try {
@@ -810,15 +816,14 @@ export class JobRuntime {
     }
     // A limit belongs to the selected login. Session continuity still uses
     // the unchanged native profile. Keep the old login's cooldown on return.
-    const limitScope = agent.provider === 'antigravity' && process.platform === 'win32'
-      ? profile + (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === 'true' ? ':file' : ':windows') : loginScope ?? claudeScope ?? observed?.scope;
+    const limitScope = agyLogin ? profile + ':' + agyLogin : loginScope ?? claudeScope ?? observed?.scope;
     if (limitScope) {
       const limited = activeBlock(await this.readBeforeLaunch(),agent.provider,model,Date.now(),limitScope);
       if (limited && !(otherLogin && refreshAuth && ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(limited.failure.code))) return {profile:limitScope, failure:blockAsPreflight(limited)};
     }
     return { env:turnEnv,profile,quotaProfile:observed?.scope,limitScope,executable:probe.health.executable,model,authMethod:probe.health.authMethod,version:probe.health.version,
       claudeStreamInput: agent.provider === 'claude' && probe.health.capabilities?.stream_input === 'advertised',
-      ...(codexLogin ? {codexLogin} : {}), ...(claudeLogin ? {claudeLogin} : {}) };
+      ...(codexLogin ? {codexLogin} : {}), ...(claudeLogin ? {claudeLogin} : {}), ...(agyOther ? {agyLogin: agyOther} : {}) };
   }
 
   /** Only retry state reads before launch, never a model turn. */
@@ -1153,6 +1158,13 @@ function withCodexLoginAction(id: string, failure: ProviderFailure): ProviderFai
 function withClaudeLoginAction(id: string, failure: ProviderFailure): ProviderFailure {
   return ['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)
     ? {...failure,action:'Sign in to Claude account '+id+' again from the tray (or agentmux accounts enroll claude '+id+'), or agentmux accounts switch claude default; then use recover.'} : failure;
+}
+/** Nor an AgentMux AGY login at `agy login`, which signs in AGY's own Windows login. */
+function withAgyLoginAction(id: string, failure: ProviderFailure): ProviderFailure {
+  if (!['AUTH_REQUIRED','AUTH_EXPIRED'].includes(failure.code)) return failure;
+  return {...failure,action:id === LEGACY_FILE_LOGIN
+    ? 'Add the account again from the tray (or agentmux accounts enroll agy), or agentmux accounts switch agy windows; then use recover.'
+    : 'Sign in to AGY account '+id+' again from the tray (or agentmux accounts enroll agy '+id+'), or agentmux accounts switch agy windows; then use recover.'};
 }
 function codexLoginFailure(id: string, error: unknown): ProviderFailure {
   const message = error instanceof Error ? error.message : String(error);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './user-folder.js';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { BrokerExecutionController } from './broker-client.js';
 import { CLI_TABLE, EXIT_FAILED, readPackageVersion, runEntry } from './cli/index.js';

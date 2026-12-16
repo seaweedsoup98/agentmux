@@ -1,19 +1,24 @@
 # Manual account selection on Windows
 
-Use a native `default` worker. Wait for the provider process to exit, including any idle ACP process held by the broker. Switch in AgentMux, then send to the same worker. AgentMux keeps its workspace, transport, settings paths and native session ID. An interrupted job still requires explicit recovery in `resume` mode. A handoff starts another conversation.
+Use a native `default` worker. Switch in AgentMux, then send to the same worker. Every agent keeps its app's own login as it is; the logins you add are AgentMux's own. AgentMux keeps its workspace, transport, settings paths and native session ID. An interrupted job still requires explicit recovery in `resume` mode. A handoff starts another conversation.
 
 ### Antigravity
 
 ```text
+agentmux accounts enroll agy               # adds agy-1, agy-2, ...
+agentmux accounts enroll agy work          # or a chosen ID; an existing ID signs in again
 agentmux accounts saved agy
-agentmux accounts enroll agy
-agentmux accounts switch agy file
+agentmux accounts switch agy work
 agentmux accounts switch agy windows
 ```
 
-The two choices are the current Windows sign-in and one additional native agy file sign-in. Enrollment requires a working Windows login and an empty file store. Authorize the second Google account in the browser. The CLI stores that login **outside Windows Credential Manager** in its own files under `~/.gemini/antigravity-cli`. Do not share or commit those files.
+`windows` is AGY's own login, in Windows Credential Manager. The AGY CLI and Antigravity use it, and AgentMux never signs it in, out or over. Every login you add is a folder of its own, `~/.agentmux/agy-logins/<id>`, that AGY runs in as the Windows user folder (`USERPROFILE`) with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. AGY signs it in there once, in the browser, and renews it. AgentMux never reads, copies or moves its token.
 
-AgentMux stores just the selection in `agy-login` under the AgentMux home. It sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` for the file login and checks `agy login --status` with the same environment. Both use the same conversations directory. A plain agy invocation outside AgentMux and the desktop app keep the original Windows sign-in. No agy-switch installation, dashboard or token import is involved. Use a local Windows shell without SSH or a forced storage override. This behavior was tested with agy 1.5.30.
+The folder is needed because AGY keeps its file login only under `USERPROFILE`, and deletes the file login found there whenever it renews the Windows login's token (seen in agy 1.5.31). A login in the user's own folder, as in AgentMux 0.8.0, is therefore signed out within about an hour. That one is listed as `file` while AGY keeps it or it is selected, and can only be used or removed.
+
+Each login folder links, with directory junctions, to `~/.gemini/config`, `~/.gemini/sandbox` and, in `~/.gemini/antigravity-cli`, `conversations`, `brain`, `implicit`, `annotations` and `knowledge`. It gets a copy of both `settings.json` files at every use, so edit those in `~/.gemini`. A worker switched to another login resumes its conversation because that folder is shared. Removing a login signs it out and deletes its folder after unlinking; the shared folders stay.
+
+A switch takes effect at each worker's next turn, and a running turn finishes with the login it started with. Programs that AGY starts under an added login see its folder as the user folder. `HOME` and `AGENTMUX_HOME` keep the user's own, and AgentMux started there (AGY's MCP server) restores `USERPROFILE` before it starts a broker or another agent. Use a local Windows shell without SSH or a forced storage override.
 
 ### Claude Code
 
@@ -58,12 +63,12 @@ The script ends `pass` (exit 0), `fail` (1) or `inconclusive` (2). AgentMux's ow
 
 ### Verification and limits
 
-AgentMux serializes account operations, requires a verified saved original and checks the selected login again after switching. If verification fails, it attempts restoration while the provider remains idle. Keep other account management tools idle during the operation. A verified login alone says nothing about whether the provider will answer.
+AgentMux serializes account operations. It checks that an added login is signed in before it switches to it, and leaves the selection unchanged if that fails. A verified login alone says nothing about whether the provider will answer.
 
 After `npm run build`, these opt-in checks use real provider requests in a disposable repository. They leave the provider's test conversation in its normal history. Substitute the actual saved IDs for the other accounts. The script adds the original account as the final step.
 
 ```text
-node scripts/verify-account-switch.mjs antigravity file
+node scripts/verify-account-switch.mjs antigravity agy-1
 node scripts/verify-account-switch.mjs claude claude-1 claude-2
 node scripts/verify-account-switch.mjs codex
 ```
