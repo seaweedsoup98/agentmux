@@ -152,15 +152,16 @@ test('manual Claude login change preserves --resume and leaves a weekly limit wi
   }
 });
 
-test('AGY JSON keeps independent pools and windows; expired or disabled quotas are not current', () => {
+test('AGY JSON keeps independent pools and windows; a limit that is not used yet is whole, an expired one is not current', () => {
   const at = '2026-01-01T00:00:00Z';
   const quota = parseAgyUsageJson({command:{name:'usage',data:{groups:[
     {name:'Gemini Models',buckets:[{id:'gemini-5h',window:'5h',remaining_fraction:.8,reset_time:'2026-01-01T05:00:00Z'}]},
-    {name:'Claude and GPT models',buckets:[{id:'3p-5h',window:'5h',remaining_fraction:1,reset_time:null}]},
+    {name:'Claude and GPT models',buckets:[{id:'3p-weekly',window:'weekly',remaining_fraction:1},{id:'3p-5h',window:'5h',reset_time:null}]},
   ]}}},at)!;
-  assert.deepEqual(quota.windows.map(w=>[w.pool,w.usedPercent,w.status]),[['gemini',20,undefined],['claude-gpt',undefined,'unknown']]);
+  assert.deepEqual(quota.windows.map(w=>[w.pool,w.usedPercent,w.status]),
+    [['gemini',20,undefined],['claude-gpt',0,undefined],['claude-gpt',undefined,'unknown']]);
   assert.deepEqual(currentUsage(quota,Date.parse('2026-01-01T06:00:00Z'))?.windows.map(w=>[w.usedPercent,w.status]),
-    [[undefined,'reset'],[undefined,'unknown']]);
+    [[undefined,'reset'],[0,undefined],[undefined,'unknown']]);
 });
 
 test('Codex catalog, inference and usage stay on each account through the public interfaces', async () => {
