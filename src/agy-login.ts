@@ -3,6 +3,7 @@ import { lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from '
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { copyShared, inside, isLinkTo, linkShared, samePath, withFolderLock } from './login-folder.js';
+import { replaceFile } from './replace-file.js';
 import { agentmuxHome } from './state.js';
 
 /** AGY logins. `windows` is AGY's own login, in Windows Credential Manager: the one the AGY CLI and
@@ -200,7 +201,7 @@ export async function chooseAgyLogin(id: AgyLogin, home = agentmuxHome()) {
   const path = selection(home);
   const temp = path + '.' + randomUUID();
   await writeFile(temp, id, { flag: 'wx', mode: 0o600 });
-  try { await rename(temp, path); }
+  try { await replaceFile(temp, path); }
   finally { await rm(temp, { force: true }); }
 }
 

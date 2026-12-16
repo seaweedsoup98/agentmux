@@ -1,8 +1,9 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import type { AgentCatalog } from './acp/catalog.js';
 import type { OrchestratorConfig } from './orchestrator.js';
+import { replaceFile } from './replace-file.js';
 import { PROVIDERS, type AccessMode, type ProviderName } from './types.js';
 
 /** User-managed agent registry (~/.agentmux/agents.json), edited by the tray or
@@ -90,16 +91,6 @@ export async function updateRegistry<T>(path: string, mutate: (registry: AgentRe
     return result;
   } finally {
     await release();
-  }
-}
-
-/** rename() that retries the transient Windows sharing errors of a file another process has open. */
-export async function replaceFile(from: string, to: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try { await rename(from, to); return; } catch (error: any) {
-      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= 20) throw error;
-      await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
-    }
   }
 }
 

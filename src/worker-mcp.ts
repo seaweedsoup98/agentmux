@@ -2,7 +2,7 @@ import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import lockfile from 'proper-lockfile';
-import { replaceFile } from './agents.js';
+import { replaceFile } from './replace-file.js';
 import { WORKER_ENV } from './install/env.js';
 import type { ProviderName } from './types.js';
 import type { AcpMcpServer } from './transport.js';

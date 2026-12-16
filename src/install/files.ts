@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { replaceFile } from '../agents.js';
+import { replaceFile } from '../replace-file.js';
 import { agentmuxHome } from '../state.js';
 
 export const BACKUPS_KEPT = 2;

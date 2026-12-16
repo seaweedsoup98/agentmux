@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { credentialFreeEnvironment } from './accounts.js';
 import { ACCOUNT_PIN, copyShared, inside, isLinkTo, linkShared, withFolderLock } from './login-folder.js';
+import { replaceFile } from './replace-file.js';
 import { agentmuxHome } from './state.js';
 
 /** Codex logins AgentMux keeps beside the Codex app's own (~/.codex, or CODEX_HOME), which it never
@@ -253,6 +254,6 @@ export async function chooseCodexLogin(id: string, dir = agentmuxHome()): Promis
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const path = selectionFile(dir), temp = path + '.' + randomUUID() + '.tmp';
   await writeFile(temp, id, { flag: 'wx', mode: 0o600 });
-  try { await rename(temp, path); }
+  try { await replaceFile(temp, path); }
   finally { await rm(temp, { force: true }); }
 }

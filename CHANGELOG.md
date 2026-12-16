@@ -13,6 +13,7 @@
 - Codex logins work like Claude's and AGY's: each extra login is Codex's own sign-in in a folder under `~/.agentmux/codex-logins`, done once in the browser and kept by Codex, encrypted. All logins share threads, sandbox and setup, so a worker's thread continues under any of them, the Codex app login included. Switching no longer waits for running jobs, and the list shows every login's usage. An account added in 0.8.0 has to sign in once more (**Sign in**, or `agentmux accounts enroll codex <id>`); threads started under it cannot continue, so start a new worker. AgentMux's own ChatGPT sign-in and its stored tokens are gone.
 - `agentmux tray snapshot` lists `jobs` and each provider's selected `login`; new `agentmux tray job <job>` returns one job with its whole result.
 - A sign-in or account command that was stopped halfway no longer blocks the next one for two minutes.
+- Jobs no longer fail with `EPERM: operation not permitted, rename '...state.json...'` on Windows. Windows refuses to replace a file while any process reads it, and AgentMux's own hosts and waits kept reading it at the moments a write was tried again. A file that another program keeps open for 5 seconds still fails, with an error that says so.
 - The tray's login list shows what is left of each login's plan windows. All logins are read at once as the list opens; one that cannot be read shows what was last seen, marked "reset" once that period has ended. Claude logins also show when their sign-in expires, with a warning and **Sign in again** 7 days ahead.
 
 ## 0.8.0

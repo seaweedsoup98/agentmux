@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { credentialFreeEnvironment } from './accounts.js';
 import { copyShared, inside, isLinkTo, linkShared, samePath, withFolderLock } from './login-folder.js';
+import { replaceFile } from './replace-file.js';
 import { agentmuxHome } from './state.js';
 
 /** Claude logins AgentMux keeps beside the Claude Code login (~/.claude, or CLAUDE_CONFIG_DIR).
@@ -172,6 +173,6 @@ export async function chooseClaudeLogin(id: string, dir = agentmuxHome()): Promi
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const path = selectionFile(dir), temp = path + '.' + randomUUID() + '.tmp';
   await writeFile(temp, id, { flag: 'wx', mode: 0o600 });
-  try { await rename(temp, path); }
+  try { await replaceFile(temp, path); }
   finally { await rm(temp, { force: true }); }
 }
