@@ -54,6 +54,17 @@ async function harness(t: TestContext, poolOptions: ConstructorParameters<typeof
   };
 }
 
+/** A turn's deadline starts before its session is opened and configured, which on a busy CI
+ * runner can outlast the short deadlines of the timeout tests: the deadline then ends the turn
+ * before the prompt is sent. Those tests open the session in an earlier turn and resume it, so
+ * only in-process work comes between the deadline's start and the prompt, which timers cannot
+ * interrupt: the deadline always fires while the agent has the prompt. */
+async function openSession(h: Harness): Promise<string> {
+  const opened = await h.pool.runTurn(h.turn());
+  assert.equal(opened.error, undefined, opened.error);
+  return opened.nativeSessionId!;
+}
+
 test('a different ACP session returned on resume receives no prompt', async t => {
   const h = await harness(t, {}, {FAKE_ACP_WRONG_RESUME:'1',FAKE_ACP_CAPS:'{"sessionCapabilities":{"resume":{}}}'});
   const result = await h.pool.runTurn(h.turn({nativeSessionId:'original'}));
@@ -474,7 +485,8 @@ test('cancel during startup never sends a prompt', TEST_TIMEOUT, async (t) => {
 
 test('timeout cancels the turn', TEST_TIMEOUT, async (t) => {
   const h = await harness(t);
-  const result = await h.pool.runTurn(h.turn({ prompt: 'SLOW', timeoutMs: 300 }));
+  const nativeSessionId = await openSession(h);
+  const result = await h.pool.runTurn(h.turn({ prompt: 'SLOW', timeoutMs: 300, nativeSessionId }));
   assert.equal(result.timedOut, true);
   assert.equal(result.error, 'ACP turn timed out');
   assert.equal(result.stopReason, 'cancelled');
@@ -491,7 +503,8 @@ test('a non-positive timeout means no timeout', TEST_TIMEOUT, async (t) => {
 
 test('an agent that ignores cancel is killed after the grace period', TEST_TIMEOUT, async (t) => {
   const h = await harness(t, { cancelGraceMs: 300 });
-  const hung = await h.pool.runTurn(h.turn({ prompt: 'HANG', timeoutMs: 200 }));
+  const nativeSessionId = await openSession(h);
+  const hung = await h.pool.runTurn(h.turn({ prompt: 'HANG', timeoutMs: 200, nativeSessionId }));
   assert.equal(hung.timedOut, true);
   assert.equal(hung.errorKind, 'exited');
   assert.match(hung.error ?? '', /^ACP turn timed out; the agent ignored session\/cancel and was terminated$/);
@@ -963,7 +976,8 @@ test('AGY additional prompts support cancel, cancel during ack, ignored-cancel k
   // Timeout while follow-up is running cancels the turn cleanly.
   const to = await harness(t, { cancelGraceMs: 400, steerAckMs: 60 }, { FAKE_ACP_AGENT_NAME: 'Antigravity ACP Server' });
   const toWait = waitForMessage('[first]');
-  const toReq = to.turn({ prompt: 'SAY:[first] SLOW', timeoutMs: 350, onUpdate: toWait.onUpdate });
+  const toSession = await openSession(to);
+  const toReq = to.turn({ prompt: 'SAY:[first] SLOW', timeoutMs: 350, nativeSessionId: toSession, onUpdate: toWait.onUpdate });
   const toPending = to.pool.runTurn(toReq);
   await toWait.seen;
   assert.equal(await to.pool.steer(toReq.jobId, 'FINISH_PRIMARY SAY:[waiting] SLOW'), 'stream');
