@@ -94,7 +94,7 @@ test('a failing codex queue records attempts and when to retry, and stops after 
   const { store, cleanup } = await fixture();
   try {
     await finish(store, 'j_1', 'all good', QUEUE);
-    let calls = 0, clock = Date.parse('2026-12-09T10:00:00.000Z');
+    let calls = 0, clock = Date.now();
     const runtime = owner(store, 'm_a', {
       now: () => clock,
       runQueue: async () => { calls++; throw new Error('codex queue exited 1: no such thread'); },
@@ -599,7 +599,7 @@ test('QueueDelivery steers active host first and falls back to codex queue only 
     const { store, cleanup } = await fixture();
     try {
       await finish(store, 'j_1', 'queued receipt', QUEUE);
-      let clock = Date.parse('2026-12-09T10:00:00.000Z');
+      let clock = Date.now();
       let mode: 'queue_ok' | 'queue_fail_then_steer' = 'queue_fail_then_steer';
       let queueCalls = 0;
       let steerCalls = 0;
@@ -680,7 +680,7 @@ test('QueueDelivery never retries or falls back after response loss (unknown ste
     const { store, cleanup } = await fixture();
     try {
       await finish(store, 'j_1', 'ack lost after retry', QUEUE);
-      let clock = Date.parse('2026-12-09T10:00:00.000Z');
+      let clock = Date.now();
       let queueCalls = 0;
       const runtime = owner(store, 'm_a', {
         now: () => clock,
