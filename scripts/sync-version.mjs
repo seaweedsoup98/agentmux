@@ -1,5 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { PLUGIN_MANIFESTS, TRAY_CSPROJ, TRAY_MANIFEST, trayManifestVersion } from './versions.mjs';
+import { PLUGIN_MANIFESTS, SERVER_JSON, TRAY_CSPROJ, TRAY_MANIFEST, trayManifestVersion } from './versions.mjs';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const version = pkg.version;
@@ -33,6 +33,12 @@ for(const path of ['plugins/codex/mcp.json','plugins/codex/.mcp.json','plugins/c
   await writeFile(path,JSON.stringify(value,null,2)+'\n','utf8');
 }
 
+const server = JSON.parse(await readFile(SERVER_JSON, 'utf8'));
+if (!Array.isArray(server.packages) || !server.packages[0]) throw new Error(SERVER_JSON + ' has no package entry');
+server.version = version;
+server.packages[0].version = version;
+await writeFile(SERVER_JSON, JSON.stringify(server, null, 2) + '\n', 'utf8');
+
 // The tray executable carries the package version: <Version> in its project, x.y.z.0 in its manifest.
 const csproj = await readFile(TRAY_CSPROJ, 'utf8');
 if (!/<Version>[^<]*<\/Version>/.test(csproj)) throw new Error(TRAY_CSPROJ + ' has no <Version> element');
@@ -42,4 +48,4 @@ const identity = /(<assemblyIdentity\b[^>]*?\bversion=")[^"]*(")/;
 if (!identity.test(manifest)) throw new Error(TRAY_MANIFEST + ' has no assemblyIdentity version');
 await writeFile(TRAY_MANIFEST, manifest.replace(identity, '$1' + trayManifestVersion(version) + '$2'), 'utf8');
 
-console.log('Synced native plugin manifests, the tray version and pinned MCP launchers to '+version+'.');
+console.log('Synced native plugin manifests, the MCP Registry entry, the tray version and pinned MCP launchers to '+version+'.');

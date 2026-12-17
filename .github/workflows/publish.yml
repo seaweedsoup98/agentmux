@@ -116,6 +116,57 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/github-release.mjs "${{ steps.release.outputs.version }}"
 
+      # The MCP Registry lists the npm package; see modelcontextprotocol.io/registry/github-actions.
+      # mcp-publisher is pinned and its Sigstore bundle verified. Validation runs in dry runs too.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Validate server.json for the MCP Registry
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.34
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher validate
+
+      - name: Publish to the MCP Registry
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+        env:
+          NAME: ${{ steps.release.outputs.name }}
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SERVER="$(node -p "require('./server.json').name")"
+          url="https://registry.modelcontextprotocol.io/v0/servers/$(node -p 'encodeURIComponent(process.argv[1])' "$SERVER")/versions/$VERSION"
+          code="$(curl --silent --output /dev/null --write-out '%{http_code}' "$url")"
+          if [[ "$code" == 200 ]]; then
+            echo "$SERVER $VERSION is already in the MCP Registry."
+            exit 0
+          fi
+          if [[ "$code" != 404 ]]; then
+            echo "::error::The MCP Registry answered $code for $url"
+            exit 1
+          fi
+          # The registry verifies the npm package by its mcpName; versions published before it was added have none.
+          if [[ "$(npm view "$NAME@$VERSION" mcpName)" != "$SERVER" ]]; then
+            echo "::notice::$NAME@$VERSION on npm has no mcpName $SERVER, so it cannot be listed; the next version will be."
+            exit 0
+          fi
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+
       - name: Release summary
         if: always()
         shell: bash

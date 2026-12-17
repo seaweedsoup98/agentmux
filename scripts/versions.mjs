@@ -7,6 +7,9 @@ export const PLUGIN_MANIFESTS = [
   'plugins/antigravity/plugin.json',
 ];
 
+/** The MCP Registry entry: its version and its npm package's version. */
+export const SERVER_JSON = 'server.json';
+
 export const TRAY_CSPROJ = 'tray/windows/AgentMuxTray.csproj';
 export const TRAY_MANIFEST = 'tray/windows/app.manifest';
 
