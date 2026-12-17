@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.seaweedsoup98/agentmux",
+  "title": "AgentMux",
+  "description": "Use Codex, Claude Code and Antigravity as each other's subagents. Run agentmux setup after install.",
+  "repository": {
+    "url": "https://github.com/seaweedsoup98/agentmux",
+    "source": "github"
+  },
+  "version": "0.8.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@jiho.ko/agentmux",
+      "version": "0.8.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

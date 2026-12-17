@@ -2,6 +2,7 @@
   "name": "@jiho.ko/agentmux",
   "version": "0.8.0",
   "description": "Use Codex, Claude Code, and Antigravity as each other's subagents — without leaving the coding-agent UI you already use.",
+  "mcpName": "io.github.seaweedsoup98/agentmux",
   "type": "module",
   "bin": {
     "agentmux": "dist/index.js"

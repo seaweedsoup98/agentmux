@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { PLUGIN_MANIFESTS, TRAY_CSPROJ, TRAY_MANIFEST, trayManifestVersion } from './versions.mjs';
+import { PLUGIN_MANIFESTS, SERVER_JSON, TRAY_CSPROJ, TRAY_MANIFEST, trayManifestVersion } from './versions.mjs';
 
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const errors = [];
@@ -64,6 +64,22 @@ if (csprojVersion !== pkg.version) {
 const manifestVersion = /<assemblyIdentity\b[^>]*?\bversion="([^"]*)"/.exec(await readFile(TRAY_MANIFEST, 'utf8'))?.[1];
 if (manifestVersion !== trayManifestVersion(pkg.version)) {
   errors.push(TRAY_MANIFEST + ' assemblyIdentity version must be ' + trayManifestVersion(pkg.version) + ', got ' + JSON.stringify(manifestVersion) + '.');
+}
+
+// The MCP Registry verifies the npm package by its mcpName and keeps descriptions to 100 characters.
+const server = JSON.parse(await readFile(SERVER_JSON, 'utf8'));
+const serverPackage = server.packages?.[0];
+if (!pkg.mcpName || server.name !== pkg.mcpName) {
+  errors.push(SERVER_JSON + ' name must equal package.json mcpName, got ' + JSON.stringify(server.name) + ' and ' + JSON.stringify(pkg.mcpName) + '.');
+}
+if (server.version !== pkg.version || serverPackage?.version !== pkg.version) {
+  errors.push(SERVER_JSON + ' version and packages[0].version must match package.json (' + pkg.version + ').');
+}
+if (serverPackage?.registryType !== 'npm' || serverPackage?.identifier !== pkg.name) {
+  errors.push(SERVER_JSON + ' packages[0] must be the npm package ' + pkg.name + '.');
+}
+if (typeof server.description !== 'string' || !server.description || server.description.length > 100) {
+  errors.push(SERVER_JSON + ' description must have 1 to 100 characters.');
 }
 
 const claudeMarketplace = JSON.parse(

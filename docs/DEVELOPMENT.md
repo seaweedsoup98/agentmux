@@ -43,7 +43,7 @@ AgentMux follows Semantic Versioning. While the version is `0.x`:
 
 `package.json` stays at the last published version during development. The bump happens only in a `release/v<x.y.z>` PR. These carry the same version:
 - `package.json`;
-- the plugin manifests (Codex, Claude Code and Antigravity), plugin MCP launchers and Claude marketplace entry, the tray project (`tray/windows/AgentMuxTray.csproj`) and the tray's `app.manifest`, which `npm version` updates through `scripts/sync-version.mjs`. `npm run release:check` fails when one of them differs.
+- the plugin manifests (Codex, Claude Code and Antigravity), plugin MCP launchers and Claude marketplace entry, the MCP Registry entry (`server.json`, whose `name` is `package.json`'s `mcpName`), the tray project (`tray/windows/AgentMuxTray.csproj`) and the tray's `app.manifest`, which `npm version` updates through `scripts/sync-version.mjs`. `npm run release:check` fails when one of them differs.
 
 `0.2.0` was never published; its changelog section was released as part of `0.3.0`.
 
@@ -57,8 +57,8 @@ AgentMux follows Semantic Versioning. While the version is `0.x`:
 2. `npm version <minor|patch> --no-git-tag-version`. This syncs the plugin manifests and the tray project.
 3. Rename `## Unreleased` to `## <x.y.z>` in `CHANGELOG.md` and add a new `## Unreleased`.
 4. `npm run check` and `npm run release:check`. Run the real-provider E2E when the runtime changed materially (see RELEASING.md).
-5. Open the PR (`release: <x.y.z>`), squash-merge it with passing CI. The push to `main` publishes to npm. The same workflow then tags the commit `v<x.y.z>` and creates the GitHub release `AgentMux <x.y.z>` from the `## <x.y.z>` section of `CHANGELOG.md` (`scripts/github-release.mjs`).
-6. If the tag or the GitHub release is missing after npm has the version, run the workflow again: re-run the failed job, or **Actions → Publish npm package → Run workflow** on `main` with `dry_run` off. It skips the npm publish and creates only what is missing. With push rights, `node scripts/github-release.mjs <x.y.z>` does the same from a checkout; `--dry-run` shows what it would do.
+5. Open the PR (`release: <x.y.z>`), squash-merge it with passing CI. The push to `main` publishes to npm. The same workflow then tags the commit `v<x.y.z>` and creates the GitHub release `AgentMux <x.y.z>` from the `## <x.y.z>` section of `CHANGELOG.md` (`scripts/github-release.mjs`), and publishes `server.json` to the [MCP Registry](https://registry.modelcontextprotocol.io) through GitHub OIDC.
+6. If the tag, the GitHub release or the MCP Registry entry is missing after npm has the version, run the workflow again: re-run the failed job, or **Actions → Publish npm package → Run workflow** on `main` with `dry_run` off. It skips the npm publish and creates only what is missing. With push rights, `node scripts/github-release.mjs <x.y.z>` does the same from a checkout; `--dry-run` shows what it would do.
 
 Tags are annotated, `v<x.y.z>`, on the first-parent commit of `main` that set that version in `package.json`, which is the commit that published it. An existing tag is never moved. `v0.1.0` to `v0.4.0` have tags but no GitHub releases; `v0.2.0` has no tag.
 
