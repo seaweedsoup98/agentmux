@@ -37,7 +37,7 @@ if (pkg.bin?.agentmux !== 'dist/index.js') {
 }
 
 const changelog = await readFile('CHANGELOG.md', 'utf8');
-if (!changelog.includes('## ' + pkg.version)) {
+if (!changelog.split(/\r?\n/).includes('## ' + pkg.version)) {
   errors.push(
     'CHANGELOG.md must contain a "## ' + pkg.version + '" section.',
   );
