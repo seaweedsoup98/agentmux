@@ -87,9 +87,12 @@ package.json version change on main
   -> check/test/build/release validation
   -> npm registry version check
   -> npm publish through Trusted Publishing
+  -> annotated tag v<x.y.z> and GitHub release "AgentMux <x.y.z>" from CHANGELOG.md
 ```
 
-No workflow button or npm login is required.
+No workflow button or npm login is required. If the tag or release step fails after
+npm published, run the workflow again: it skips the npm publish and creates only what
+is missing.
 
 ## Version release checklist
 
@@ -101,4 +104,4 @@ Branch, version and tag rules are in [DEVELOPMENT.md](DEVELOPMENT.md); the relea
 4. Run real-provider E2E for the installed provider set when the runtime changed materially.
 5. Squash-merge the release PR to `main`; npm publishing starts automatically.
 6. Verify a clean-machine install using the exact npm package name (quote scoped names in PowerShell).
-7. Tag the publishing commit on `main` as `v<x.y.z>` (annotated) and create the GitHub release (DEVELOPMENT.md, Releases).
+7. Check that the GitHub release `v<x.y.z>` exists and is marked Latest. The publish workflow creates it; if it does not, see DEVELOPMENT.md, Releases.

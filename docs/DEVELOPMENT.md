@@ -57,24 +57,13 @@ AgentMux follows Semantic Versioning. While the version is `0.x`:
 2. `npm version <minor|patch> --no-git-tag-version`. This syncs the plugin manifests and the tray project.
 3. Rename `## Unreleased` to `## <x.y.z>` in `CHANGELOG.md` and add a new `## Unreleased`.
 4. `npm run check` and `npm run release:check`. Run the real-provider E2E when the runtime changed materially (see RELEASING.md).
-5. Open the PR (`release: <x.y.z>`), squash-merge it with passing CI. The push to `main` publishes to npm.
-6. After npm shows the version, tag the release commit on `main` and create the GitHub release:
+5. Open the PR (`release: <x.y.z>`), squash-merge it with passing CI. The push to `main` publishes to npm. The same workflow then tags the commit `v<x.y.z>` and creates the GitHub release `AgentMux <x.y.z>` from the `## <x.y.z>` section of `CHANGELOG.md` (`scripts/github-release.mjs`).
+6. If the tag or the GitHub release is missing after npm has the version, run the workflow again: re-run the failed job, or **Actions → Publish npm package → Run workflow** on `main` with `dry_run` off. It skips the npm publish and creates only what is missing. With push rights, `node scripts/github-release.mjs <x.y.z>` does the same from a checkout; `--dry-run` shows what it would do.
 
-   ```bash
-   git tag -a v<x.y.z> <commit> -m "AgentMux <x.y.z>"
-   git push origin v<x.y.z>
-   gh release create v<x.y.z> --title "AgentMux <x.y.z>" --notes-file <notes.md>
-   ```
+Tags are annotated, `v<x.y.z>`, on the first-parent commit of `main` that set that version in `package.json`, which is the commit that published it. An existing tag is never moved. `v0.1.0` to `v0.4.0` have tags but no GitHub releases; `v0.2.0` has no tag.
 
-   `<notes.md>` holds the `## <x.y.z>` section of `CHANGELOG.md` without its heading.
+## Repository settings
 
-Tags are annotated, `v<x.y.z>`, on the `main` commit that published that version. Releases published before these rules get tags on their release commits: `v0.1.0` to `v0.1.4`, `v0.3.0`, `v0.4.0`. `v0.2.0` gets no tag.
-
-## Planned repository changes
-
-These are agreed as the target but change how the repository publishes, so they are applied separately, after the owner approves them:
-
-- GitHub settings: allow squash and rebase merges only, delete head branches on merge, protect `main` (PR with passing CI required).
-- `publish.yml`: `contents: write`, and create the tag and GitHub release after `npm publish`, replacing step 6.
-- Exact changelog heading check in `publish.yml` and `scripts/release-check.mjs` (today `## 0.1` would match `## 0.1.4`).
-- Sync and check the tray project version (stuck at `0.3.0`) in `scripts/sync-version.mjs` and `scripts/release-check.mjs`.
+- Pull requests merge by squash or rebase only. A squash commit takes the PR title. Head branches are deleted on merge.
+- `main` is protected, for admins too: changes come through a pull request whose CI passes (`test` on Ubuntu and Windows with Node 20, 22 and 24, `tray`, `package`), history stays linear, and force pushes and deletion are refused.
+- CI and publishing install from `package-lock.json` with `npm ci`. Commit the lockfile with every dependency change.
