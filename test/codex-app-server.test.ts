@@ -218,7 +218,11 @@ test('timeout interrupts the turn and reports timedOut', async () => {
   const fx = await fixture();
   const pool = new CodexAppServerPool();
   try {
-    const result = await pool.runTurn(turn(fx, { prompt: 'hang', timeoutMs: 300 }));
+    // The deadline starts before the thread opens, which a busy CI runner can make outlast it.
+    // Resuming an open thread sends nothing before turn/start, so the deadline fires during the turn.
+    const opened = await pool.runTurn(turn(fx, { prompt: 'one' }));
+    assert.equal(opened.error, undefined, opened.error);
+    const result = await pool.runTurn(turn(fx, { prompt: 'hang', timeoutMs: 300, nativeSessionId: opened.nativeSessionId }));
     assert.equal(result.timedOut, true);
     assert.equal(result.canceled, true);
     assert.match(result.error!, /timed out/);
