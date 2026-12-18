@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Workers are told, before their first task, that another agent reads their answer and gets it by itself. They mailed their result to the parent as well, which the host then read twice, and AGY workers wrote for their IDE: a quarter of what they returned was `file://` link targets. Workers now cite files as `path:line` and use `message_send` only to ask something. AGY shows workers no MCP server instructions, so this is said in the task itself; a continued session is not told again.
+- The instructions every host reads are shorter (950 bytes, from 1,362) and fit the 1,000 bytes Codex keeps of a plugin's instructions: the end, on answering worker questions, was cut off there. Each agent's skill now describes only how results reach that agent.
+- `spawn` and `spawn_many` list `cwd` as required for a host, as the server already demanded. A spawn without it was refused only after the call.
+- The read-only AGY profile no longer promises list and search tools: AGY CLI 1.5 gives a worker `read_file` alone. It reads the paths it is given instead of guessing them.
 - On Codex, `wait` blocks up to 2 minutes instead of 45 seconds, so a Codex session waiting for a worker takes far fewer turns. Each turn rereads the whole conversation. A 13-minute job took 18 `wait` calls and now takes 7, and the average job 3 instead of 7. Codex 0.141 and later lets an MCP tool call run 5 minutes, so nothing in your Codex config changes. Other clients and older Codex keep 45 seconds. A message you type during a `wait` reaches the model when the call returns, now within 2 minutes; Esc still stops at once.
 
 ## 0.11.0

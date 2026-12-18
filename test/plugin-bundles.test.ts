@@ -85,8 +85,10 @@ test('Antigravity bundle includes a command-free read-only reviewer agent', asyn
   );
 
   assert.match(source, /name:\s*agentmux-readonly/);
-  // The read-only tools the AGY CLI declares, with no command execution or file writes.
+  // Read-only tools only, with no command execution or file writes. AGY CLI 1.5 gives a worker read_file
+  // alone of these (the rest are allowed for when it offers them), so the profile does not promise more.
   assert.match(source, /- read_file/);
+  assert.match(source, /do not guess paths/);
   assert.match(source, /- list_dir/);
   assert.match(source, /- grep_search/);
   assert.match(source, /- find_by_name/);

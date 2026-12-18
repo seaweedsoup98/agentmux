@@ -155,7 +155,10 @@ test('1. every tool argument has a description stating defaults, spawn/spawn_man
     const spawnArgs = tools.find((t) => t.name === 'spawn')!.inputSchema!.properties!;
     const items = tools.find((t) => t.name === 'spawn_many')!.inputSchema!.properties!.agents;
     assert.match(items.description ?? '', /arguments of spawn/);
-    assert.deepEqual(items.items, { type: 'object', required: ['provider', 'prompt'] });
+    // A host must name the worker's folder, so its schemas say so (the server refuses a spawn without one).
+    assert.deepEqual(items.items, { type: 'object', required: ['provider', 'cwd', 'prompt'] });
+    assert.ok(tools.find((t) => t.name === 'spawn')!.inputSchema!.required!.includes('cwd'));
+    assert.match(spawnArgs.cwd?.description ?? '', /absolute project folder/i);
     assert.match(spawnArgs.timeout_ms?.description ?? '', /old name of turn_timeout_ms/i);
 
     assert.equal((await client.call('spawn', { provider: 'codex', prompt: 'a', turn_timeout_ms: 15_000 })).isError, false);

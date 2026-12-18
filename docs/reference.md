@@ -140,7 +140,7 @@ Have Codex review the resulting diff before applying it to the main workspace.
 
 ### Between agents
 
-Direct `send` is available to the host and to managed agents for their descendants or their own session; peers in a team use messages. A worker reports to whoever started it with `message_send(to_agent_id="parent", ...)`. A managed agent must not wait on its own turn or an ancestor.
+Direct `send` is available to the host and to managed agents for their descendants or their own session; peers in a team use messages. A worker's final answer is its result and reaches whoever started it by itself; a worker uses `message_send(to_agent_id="parent", ...)` only to ask something or when its task asks for updates. Before its first task, every worker is told this, that another agent reads its answer, and to cite files as `path:line` rather than `file://` links. A managed agent must not wait on its own turn or an ancestor.
 
 ```text
 message_send(

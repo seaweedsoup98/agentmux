@@ -9,6 +9,7 @@ import { registryPath, updateRegistry } from '../src/agents.js';
 import { AgentManager } from '../src/manager.js';
 import { NeedsInputError } from '../src/model-policy.js';
 import { StateStore } from '../src/state.js';
+import { WORKER_BRIEF } from '../src/runtime.js';
 import { writeProtocolCommand } from './helpers.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-runtime-agent.mjs', import.meta.url));
@@ -61,7 +62,9 @@ test('ACP worker: informal model name, thought level, access mode, streamed prog
     const first = await finish(manager, job.id);
     const done = first.jobs[0];
     assert.equal(done.status, 'succeeded', done.error);
-    assert.match(done.response ?? '', /^echo m-beta\/high\/accept-edits\/turn1\/pid\d+: hello$/);
+    // A first turn starts with the worker brief; the resumed session has read it and gets the task alone.
+    assert.match(done.response ?? '', /^echo m-beta\/high\/accept-edits\/turn1\/pid\d+: /);
+    assert.ok(done.response!.endsWith(': ' + WORKER_BRIEF + 'hello'), done.response);
     assert.ok(done.nativeSessionId);
     const pid = /pid(\d+)/.exec(done.response!)![1];
     const stored = await manager.result(job.id);
@@ -72,6 +75,7 @@ test('ACP worker: informal model name, thought level, access mode, streamed prog
     const second = (await finish(manager, next.id)).jobs[0];
     assert.equal(second.status, 'succeeded', second.error);
     assert.match(second.response ?? '', new RegExp('turn2/pid' + pid + ': again$'));
+    assert.ok(!second.response!.includes('[AgentMux:'), second.response);
     assert.equal(second.nativeSessionId, done.nativeSessionId);
   } finally { await restore(); }
 });
