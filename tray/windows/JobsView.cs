@@ -208,17 +208,18 @@ namespace AgentMux.Tray
 
         // ------------------------------------------------------------------ drawing
 
-        private static string Status(object job, out Color color)
+        /// <summary>A job's status, its color and its symbol (Segoe MDL2 Assets). A symbol, not a dot: the dot marks an unread failure.</summary>
+        private static string Status(object job, out Color color, out string icon)
         {
             switch (J.Str(job, "status"))
             {
-                case "running": color = Ui.Blue; return "Running";
-                case "queued": color = Ui.Off; return "Queued";
-                case "succeeded": color = Ui.Green; return "Done";
-                case "failed": color = Ui.Red; return "Failed";
-                case "blocked": color = Ui.Red; return "Blocked";
-                case "canceled": color = Ui.Off; return "Canceled";
-                default: color = Ui.Amber; return "Unknown";
+                case "running": color = Ui.Blue; icon = "\uE768"; return "Running"; // Play
+                case "queued": color = Ui.Off; icon = "\uE823"; return "Queued"; // Recent
+                case "succeeded": color = Ui.Green; icon = "\uE73E"; return "Done"; // CheckMark
+                case "failed": color = Ui.Red; icon = "\uEA39"; return "Failed"; // Blocked2, a circled ×
+                case "blocked": color = Ui.Red; icon = "\uF140"; return "Blocked"; // StatusCircleBlock, a circle with a slash
+                case "canceled": color = Ui.Off; icon = "\uE711"; return "Canceled"; // Cancel, a plain ×
+                default: color = Ui.Amber; icon = "\uE897"; return "Unknown"; // Help
             }
         }
 
@@ -252,10 +253,10 @@ namespace AgentMux.Tray
             using (var fill = new SolidBrush(selected ? Ui.Soft : Color.White)) g.FillRectangle(fill, row);
             using (var line = new SolidBrush(Ui.Line)) g.FillRectangle(line, row.X, row.Y, row.Width, P(1));
             int x = row.X + P(12), right = row.Right - P(12), top = row.Y + P(10), second = top + P(20), gap = P(12);
-            var status = Status(job, out var color);
-            // Unread: a failure the tray's alert counts, not shown yet. In the corner, apart from the status dot.
+            var status = Status(job, out var color, out var icon);
+            // Unread: a failure the tray's alert counts, not shown yet. In the corner, apart from the status symbol.
             if (_tray.IsUnread(job)) Ui.Dot(g, new Rectangle(row.X + P(3), row.Y + P(5), P(7), P(7)), Ui.Blue);
-            Ui.Dot(g, new Rectangle(x, row.Y + (row.Height - P(8)) / 2, P(8), P(8)), color);
+            Ui.Text(g, icon, look.Icon, new Rectangle(x - P(1), row.Y, P(16), row.Height), color);
             Ui.Text(g, status, look.Text, new Rectangle(x + P(16), row.Y, P(70), row.Height), Ui.Ink);
             Ui.Text(g, Took(job), look.Text, new Rectangle(right - P(36), row.Y, P(36), row.Height), Ui.Muted, right: true);
             int wide = Math.Max(P(138), row.Width / 4), agent = right - P(36) - gap - wide, name = x + P(86) + gap;
@@ -285,8 +286,8 @@ namespace AgentMux.Tray
             using (var line = new SolidBrush(Ui.Line)) g.FillRectangle(line, 0, 0, P(1), _detail.Height);
             int x = P(17), width = _detail.Width - P(33);
             Ui.Text(g, J.Str(job, "name") ?? J.Str(job, "id"), look.Title, new Rectangle(x, P(13), width, P(26)), Ui.Ink);
-            var status = Status(job, out var color);
-            Ui.Dot(g, new Rectangle(x, P(46), P(8), P(8)), color);
+            var status = Status(job, out var color, out var icon);
+            Ui.Text(g, icon, look.Icon, new Rectangle(x - P(1), P(40), P(16), P(20)), color);
             Ui.Text(g, status, look.Text, new Rectangle(x + P(16), P(40), width, P(20)), Ui.Ink);
             int after = x + P(16) + look.Width(status, look.Text) + P(8);
             Ui.Text(g, When(job), look.Text, new Rectangle(after, P(40), x + width - after, P(20)), Ui.Muted);
