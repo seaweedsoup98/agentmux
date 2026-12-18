@@ -8,7 +8,7 @@ The MCP server exposes 13 tools (about 2k tokens of definitions):
 
 - `spawn` / `spawn_many` — start one or several workers; returns at once with how the result will arrive (`continuation`)
 - `send` — continue the same provider-native conversation; the reply arrives the same way
-- `wait` — block up to 45 seconds for jobs (only for `continuation: "wait"` or an overdue result); returns each result or the current activity
+- `wait` — block up to 2 minutes on Codex, 45 seconds elsewhere, for jobs (only for `continuation: "wait"` or an overdue result); returns each result or the current activity
 - `list` — list your workers and named host sessions
 - `cancel` — stop a running turn, by job id or by worker; the worker stays and its next `send` continues the same native session
 - `kill` — stop a worker for good, with its running and queued work and the workers it started; waits up to 10 seconds for them to end and lists the workers stopped with it
@@ -39,7 +39,7 @@ The runtime stores a terminal receipt for the initiating mailbox. Returning a fi
 
 A worker can ask its host something with `message_send` to `"parent"`. A waiting host receives it when `wait` returns early or `agentmux wait --host <id>` exits with a command to resume waiting. A child reporting to a running managed parent with the same access can also steer it when it is outside `wait`. A report alone never creates a new parent job. Answer a busy worker with `message_send` and `wake=true`.
 
-The `wait` tool blocks up to 45 seconds per call by default (below the 60-second tool timeout of common MCP clients); call it again until the job finishes. `agentmux wait` that times out exits 1 and prints the command to run again. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
+The `wait` tool blocks up to 2 minutes per call on Codex 0.141 and later, which ends an MCP tool call only after 5 minutes. Other clients get 45 seconds by default and 60 at most, below the 60-second tool timeout common among MCP clients. Call it again until the job finishes. Codex does not end a running `wait` for a message you type, so the model sees that message when the call returns; press Esc to stop at once (the workers keep running). `agentmux wait` that times out exits 1 and prints the command to run again. Hosts that send a progress token also get progress notifications. Report both the terminal job state and what the worker actually accomplished.
 
 There is no separate AgentMux user-facing monitor or session UI.
 

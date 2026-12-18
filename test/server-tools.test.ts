@@ -24,7 +24,7 @@ test('a finished job is reported as its outcome without runtime plumbing', () =>
   assert.deepEqual(running, { job: 'j_1', agent: 'a_1', provider: 'codex', status: 'running', activity: 'thinking', elapsed_s: 12 });
 });
 
-async function connect(manager: Partial<AgentManager>, clientName = 'test', revision: '2025-11-25' | '2026-07-28' = '2025-11-25') {
+async function connect(manager: Partial<AgentManager>, clientName = 'test', revision: '2025-11-25' | '2026-07-28' = '2025-11-25', clientVersion?: string) {
   const stdin = new PassThrough(), stdout = new PassThrough();
   const lines = createInterface({ input: stdout });
   const messages: Array<{ id?: number; result?: { tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }>; content?: Array<{ text: string }>; isError?: boolean } }> = [];
@@ -47,7 +47,7 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test', revi
     // the client in its _meta envelope, starting with server/discover.
     const envelope = {
       'io.modelcontextprotocol/protocolVersion': revision,
-      'io.modelcontextprotocol/clientInfo': { name: clientName, title: 'Claude Code', version: '2.1.337' },
+      'io.modelcontextprotocol/clientInfo': { name: clientName, title: 'Claude Code', version: clientVersion ?? '2.1.337' },
       'io.modelcontextprotocol/clientCapabilities': { roots: { listChanged: true }, elicitation: { form: {}, url: {} } },
     };
     const modern = (method: string, params: Record<string, unknown>) =>
@@ -55,7 +55,7 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test', revi
     await modern('server/discover', {});
     return { request: modern, close };
   }
-  await request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: clientName, version: '1' }, capabilities: {} });
+  await request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: clientName, version: clientVersion ?? '1' }, capabilities: {} });
   stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
   return { request, close };
 }
@@ -225,6 +225,27 @@ test('the wait tool returns a worker\'s message next to the jobs, in the shape i
     const plain = JSON.parse((await client.request('tools/call', { name: 'wait', arguments: { job_ids: ['j_1'] } })).content![0].text);
     assert.equal('messages' in plain, false, 'no messages, no key');
   } finally { await client.close(); }
+});
+
+test('wait blocks 120 s on Codex 0.141+, whose tool calls run 300 s, and 45 s (at most 60 s) elsewhere', async () => {
+  const blocks = async (clientName: string, version: string, revision: '2025-11-25' | '2026-07-28', args: Record<string, unknown> = {}) => {
+    const waits: number[] = [];
+    const client = await connect({
+      async wait(_ids: string[], timeoutMs: number) { waits.push(timeoutMs); return { jobs: [done], progress: [], timedOut: false }; },
+    }, clientName, revision, version);
+    try {
+      const result = await client.request('tools/call', { name: 'wait', arguments: { job_ids: ['j_1'], ...args } });
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+    } finally { await client.close(); }
+    return waits[0];
+  };
+  assert.equal(await blocks('codex-mcp-client', '0.177.4', '2025-11-25'), 120_000);
+  assert.equal(await blocks('codex-mcp-client', '0.179.0-alpha.5.1', '2026-07-28'), 120_000, 'the desktop app\'s build, named in the request envelope');
+  assert.equal(await blocks('codex-mcp-client', '0.177.4', '2025-11-25', { timeout_ms: 90_000 }), 90_000);
+  assert.equal(await blocks('codex-mcp-client', '0.140.0', '2025-11-25'), 45_000, 'Codex before 0.141 cuts a tool call at 120 s');
+  assert.equal(await blocks('codex-mcp-client', '0.140.0', '2025-11-25', { timeout_ms: 90_000 }), 60_000);
+  assert.equal(await blocks('claude-code', '2.1.337', '2026-07-28', { timeout_ms: 120_000 }), 60_000);
+  assert.equal(await blocks('test', '1', '2025-11-25', { timeout_ms: 0 }), 0, '0 still reads the state now');
 });
 
 test('workspace tool forwards diff files and apply conflict mode, and list hides cleaned worktrees', async () => {

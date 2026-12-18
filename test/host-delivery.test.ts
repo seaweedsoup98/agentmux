@@ -11,8 +11,8 @@ const THREAD = '01a24fd9-8fdd-78b0-8cf1-6eb639e5313f';
 /** An interactive Codex parent: tests never read real process command lines. */
 const TUI = async () => ['"C:\\codex\\codex.exe" -m gpt-5'];
 
-function fakeServer(client = 'codex-mcp-client') {
-  return { server: { getClientCapabilities: () => ({}), getClientVersion: () => ({ name: client, version: '1' }), notification: async () => {} } } as never;
+function fakeServer(client = 'codex-mcp-client', version = '1') {
+  return { server: { getClientCapabilities: () => ({}), getClientVersion: () => ({ name: client, version }), notification: async () => {} } } as never;
 }
 
 /** A manager that only remembers the routes it was asked to store. */
@@ -90,6 +90,23 @@ test('managed workers, Codex builds without a thread id and unknown clients bloc
   assert.equal(new HostPush(fakeServer('some-editor'), manager, {}).continuation({}), 'wait', 'a client not known to wake on a background command waits');
   // Channel push is gone: the old opt-in variable changes nothing.
   assert.equal(new HostPush(fakeServer('claude-code'), manager, { AGENTMUX_CLAUDE_CHANNEL: '1' }).continuation({}), 'background');
+});
+
+test('only Codex 0.141 and later, which cuts a tool call at 300 s instead of 120 s, allows long calls', async () => {
+  const manager = {} as AgentManager;
+  const long = (client: string, version: string) => new HostPush(fakeServer(client, version), manager, {}).allowsLongCalls();
+  assert.equal(long('codex-mcp-client', '0.141.0'), true);
+  assert.equal(long('codex-mcp-client', '0.177.4'), true);
+  assert.equal(long('codex-mcp-client', '0.179.0-alpha.5.1'), true);
+  assert.equal(long('codex-mcp-client', '0.140.0'), false);
+  assert.equal(long('codex-mcp-client', '0.141.0-alpha.1'), false, 'a prerelease comes before its release');
+  assert.equal(long('codex-mcp-client', ''), false);
+  assert.equal(long('claude-code', '2.1.337'), false);
+  await quiet(async () => {
+    // Revision 2026-07-28 sends no initialize: the request envelope names the client.
+    const push = new HostPush(fakeServer('', ''), { noteClient() {} } as unknown as AgentManager, {});
+    assert.equal(push.allowsLongCalls({ 'io.modelcontextprotocol/clientInfo': { name: 'codex-mcp-client', version: '0.177.4' } }), true);
+  });
 });
 
 test('codex exec waits: a non-interactive run ends before a queued message could start a turn', async () => {

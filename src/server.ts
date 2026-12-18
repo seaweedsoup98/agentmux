@@ -4,6 +4,7 @@ import * as z from 'zod/v4';
 import { BrokerUnavailableError } from './broker-client.js';
 import { brokerLogPath } from './broker-log.js';
 import { AgentManager } from './manager.js';
+import { MAX_WAIT_MS } from './manager/mail.js';
 import { progressLine, type JobProgress } from './progress.js';
 import { ToolError, type ToolErrorPayload } from './tool-error.js';
 import { ACCESS_MODES, PROVIDERS, WORKSPACE_MODES, isPendingJob, type AgentJob, type AgentMessage, type AgentSession, type ProviderName } from './types.js';
@@ -13,8 +14,12 @@ import type { RuntimeProviderHealth } from './provider-health.js';
 import { HostPush, waitCommand, type CallMeta, type Continuation, type RequestEnvelope } from './host-push.js';
 
 /** The wait tool's default timeout: how long it blocks before returning jobs that still run.
- * Below the 60-second tool timeout of common MCP clients (Codex). spawn, spawn_many and send never block. */
+ * Below the 60-second tool timeout of common MCP clients, which also caps it. spawn, spawn_many and send never block. */
 export const INLINE_WAIT_MS = 45_000;
+/** The wait tool's default and cap on a host that allows a tool call 300 s (Codex 0.141+): fewer wait
+ * calls, each a model turn, while a message the user types during one still reaches the model within
+ * two minutes (Codex does not cancel a tool call for it). */
+export const LONG_WAIT_MS = MAX_WAIT_MS;
 
 const INSTRUCTIONS =
   'Use AgentMux only when the user names AgentMux or another coding agent (Codex, Claude Code, AGY / Antigravity) as a worker, reviewer or subagent; when they do, use AgentMux spawn, not a native subagent or shell command. ' +
@@ -318,10 +323,14 @@ export function buildServer(manager: AgentManager): McpServer {
     description: 'Block until the jobs end or timeout_ms passes (jobs keep running). On Codex this is the single receive path for delegated work. Marks the results it returns as read. Also returns early with messages workers sent you (messages; answer with message_send).',
     inputSchema: listed(z.object({
       job_ids: z.array(z.string().min(1)).min(1).max(32).describe('Job ids.'),
-      timeout_ms: z.number().int().min(0).max(60_000).optional().describe('0 reads their state now. Default: 45000.'),
+      timeout_ms: z.number().int().min(0).max(LONG_WAIT_MS).optional().describe('0 reads their state now. Default: 120000 on Codex 0.141+ (also the cap), else 45000 (cap 60000).'),
     })),
   }, async ({ job_ids, timeout_ms }, ctx) => {
-    try { return text(await settle(job_ids, timeout_ms ?? INLINE_WAIT_MS, ctx as never)); } catch (error) { return failure(error); }
+    try {
+      const long = push.allowsLongCalls((ctx as unknown as Ctx).mcpReq.envelope);
+      const timeout = Math.min(timeout_ms ?? (long ? LONG_WAIT_MS : INLINE_WAIT_MS), long ? LONG_WAIT_MS : 60_000);
+      return text(await settle(job_ids, timeout, ctx as never));
+    } catch (error) { return failure(error); }
   });
 
   server.registerTool('list', {
