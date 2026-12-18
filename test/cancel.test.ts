@@ -29,7 +29,7 @@ const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('2.1.0 (Claude Code)'); process.exit(0); }
 if (args.includes('--help')) { console.log('Usage: --print --output-format --input-format --permission-mode --resume'); process.exit(0); }
 if (args[0] === 'auth' && args[1] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }
-const prompt = fs.readFileSync(0, 'utf8');
+const prompt = fs.readFileSync(0, 'utf8').replace(/^\\[AgentMux: you are a worker\\.[^\\]]*\\]\\n\\n/, '');
 const at = args.indexOf('--resume');
 const id = at >= 0 ? args[at + 1] : 'claude-' + process.env.AGENTMUX_AGENT_ID;
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, prompt, id, pid: process.pid }) + '\\n');

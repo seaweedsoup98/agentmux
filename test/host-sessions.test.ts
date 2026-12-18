@@ -61,7 +61,7 @@ test('managed worker completion receipts follow the requesting host and are gene
   await writeFakeCommand(bin,'codex',[
     '#!/usr/bin/env node',
     "const id='native-'+process.env.AGENTMUX_AGENT_ID;",
-    "const p=require('node:fs').readFileSync(0,'utf8');",
+    "const p=require('node:fs').readFileSync(0,'utf8').replace(/^\\[AgentMux: you are a worker\\.[^\\]]*\\]\\n\\n/,'');",
     "console.log(JSON.stringify({type:'thread.started',thread_id:id}));",
     "if(p==='fail'){console.log(JSON.stringify({type:'turn.failed',error:{message:'You hit your usage limit'}}));process.exitCode=1;}",
     "else{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'verified result'}}));console.log(JSON.stringify({type:'turn.completed'}));}"
@@ -158,7 +158,7 @@ test('a wait that times out marks the results it returns and leaves the running 
   await mkdir(bin);await mkdir(cwd);
   await writeFakeCommand(bin,'codex',[
     '#!/usr/bin/env node',
-    "const p=require('node:fs').readFileSync(0,'utf8');",
+    "const p=require('node:fs').readFileSync(0,'utf8').replace(/^\\[AgentMux: you are a worker\\.[^\\]]*\\]\\n\\n/,'');",
     "console.log(JSON.stringify({type:'thread.started',thread_id:'native-'+process.env.AGENTMUX_AGENT_ID}));",
     "const end=()=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'answer to '+p}}));console.log(JSON.stringify({type:'turn.completed'}));};",
     "if(p==='slow')setTimeout(end,3000);else end();"

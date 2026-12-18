@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
-import { brief, buildServer } from '../src/server.js';
+import { INSTRUCTIONS, WORKER_INSTRUCTIONS, brief, buildServer } from '../src/server.js';
 import { AgentManager } from '../src/manager.js';
 import { StateStore } from '../src/state.js';
 import { settingsPath, updateSettings } from '../src/worker-mcp.js';
@@ -53,11 +53,11 @@ async function connect(manager: Partial<AgentManager>, clientName = 'test', revi
     const modern = (method: string, params: Record<string, unknown>) =>
       request(method, { ...params, _meta: { ...envelope, ...(params._meta as object | undefined) } });
     await modern('server/discover', {});
-    return { request: modern, close };
+    return { request: modern, close, instructions: undefined as string | undefined };
   }
-  await request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: clientName, version: clientVersion ?? '1' }, capabilities: {} });
+  const init = await request('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: clientName, version: clientVersion ?? '1' }, capabilities: {} }) as { instructions?: string };
   stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
-  return { request, close };
+  return { request, close, instructions: init.instructions };
 }
 
 test('the tool list stays small and annotates read-only host tools', async () => {
@@ -70,6 +70,9 @@ test('the tool list stays small and annotates read-only host tools', async () =>
     assert.deepEqual(readOnlyTools, ['inbox', 'list', 'providers', 'wait']);
     assert.ok(JSON.stringify(tools).length < 8000, 'tool schemas cost ' + JSON.stringify(tools).length + ' characters');
     assert.ok(!JSON.stringify(tools).includes('"$schema"'), 'no tool repeats the $schema line');
+    // Codex cuts a plugin server's instructions at 1,000 bytes: everything a host is told must fit.
+    assert.ok(client.instructions, 'the server gives a host instructions');
+    assert.ok(Buffer.byteLength(client.instructions!) < 1000, 'host instructions cost ' + Buffer.byteLength(client.instructions!) + ' bytes');
   } finally { await client.close(); }
 });
 
@@ -97,6 +100,10 @@ test('worker server exposes only message_send and inbox by default, and spawn to
   try {
     const defaultList = await defaultClient.request('tools/list', {});
     assert.deepEqual(defaultList.tools!.map(t => t.name).sort(), ['inbox', 'message_send']);
+    // A worker's final answer is its result: it is not told to mail it to the parent as well.
+    assert.equal(defaultClient.instructions, WORKER_INSTRUCTIONS);
+    assert.match(WORKER_INSTRUCTIONS, /reaches the agent that started you by itself/);
+    assert.doesNotMatch(WORKER_INSTRUCTIONS, /report back/);
     assert.deepEqual(
       defaultList.tools!.filter(t => t.annotations?.readOnlyHint === true).map(t => t.name).sort(),
       ['inbox', 'message_send'],
@@ -113,6 +120,10 @@ test('worker server exposes only message_send and inbox by default, and spawn to
       ['inbox', 'list', 'message_send', 'providers', 'wait'],
     );
     assert.ok(JSON.stringify(enabledList.tools).length < 8000, 'worker tool schemas cost ' + JSON.stringify(enabledList.tools).length + ' characters');
+    // A worker that may spawn is still a worker, and its children default to its own folder.
+    assert.equal(enabledClient.instructions, WORKER_INSTRUCTIONS + ' ' + INSTRUCTIONS);
+    const workerSpawn = (enabledList.tools as unknown as Array<{ name: string; inputSchema: { required?: string[] } }>).find(t => t.name === 'spawn')!;
+    assert.ok(!workerSpawn.inputSchema.required?.includes('cwd'));
   } finally {
     await enabledClient?.close();
     await workerEnabled?.shutdown();

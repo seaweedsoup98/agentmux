@@ -45,7 +45,11 @@ function complete(threadId, turnId, status, error = null) {
   running = undefined;
   notify('turn/completed', { threadId, turn: { id: turnId, items: [], status, error } });
 }
+// AgentMux puts a worker brief before a first task; like a real agent, act on the task after it.
+const task = (text) => text.replace(/^\[AgentMux: you are a worker\.[^\]]*\]\n\n/, '');
+
 async function play(threadId, turnId, prompt) {
+  prompt = task(prompt);
   notify('turn/started', { threadId, turn: { id: turnId, items: [], status: 'inProgress', error: null } });
   if (prompt === 'hello') {
     notify('item/started', { threadId, turnId, startedAtMs: 1, item: { type: 'reasoning', id: 'r1', summary: [], content: [] } });
@@ -126,7 +130,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'turn/start': {
       const turnId = 'turn-' + (++turns);
-      running = { threadId: p.threadId, turnId, prompt: p.input[0].text };
+      running = { threadId: p.threadId, turnId, prompt: task(p.input[0].text) };
       reply({ turn: { id: turnId, items: [], status: 'inProgress', error: null } });
       return void play(p.threadId, turnId, p.input[0].text);
     }

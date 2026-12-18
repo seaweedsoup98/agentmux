@@ -455,7 +455,7 @@ export class JobRuntime {
       const provider = getProvider(selected.provider);
       const mcpConfig = workerMcp.path;
       const runRequest: RunRequest = {
-        prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
+        prompt: (firstRun ? WORKER_BRIEF : '') + (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
         ...(selected.orchestrator ? { orchestrator: selected.orchestrator } : {}),
         ...(mcpConfig ? { mcpConfig } : {}),
         ...(probe.claudeAccountSwitch ? { allowAccountSwitch: true } : {}),
@@ -628,7 +628,7 @@ export class JobRuntime {
       launchKey: JSON.stringify([command, args, selected.cwd, selected.access, isolateMcp, profile, versionNumber(nativeVersion) ?? null,
         kind === 'acp' && env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === 'true', codexLogin ? env.CODEX_HOME : null]),
       nativeSessionId: firstRun ? undefined : selected.nativeSessionId,
-      prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
+      prompt: (firstRun ? WORKER_BRIEF : '') + prompt, access: selected.access, model: selected.model, thoughtLevel: selected.effort,
       ...(kind === 'acp' ? { mode: agyModeFor(selected.access) } : {}),
       timeoutMs: selected.timeoutMs ?? 30 * 60_000,
       ...(mcpServers?.length ? { mcpServers } : {}),
@@ -955,6 +955,15 @@ function previousCanceledTurn(state: AgentmuxState, job: AgentJob): AgentJob | u
   }
   return previous?.status === 'canceled' && previous.checkpoint?.launchAttempted ? structuredClone(previous) : undefined;
 }
+
+/** What every worker is told before its first task, in the task itself: AGY shows a worker no MCP server
+ * instructions (only lazy tool names), so this is the one place all three agents read. Without it workers
+ * mailed their result to the parent as well (the host read it twice) and AGY wrote for its IDE: a quarter
+ * of what AGY workers returned was file:// link targets. A resumed session has already read it. */
+export const WORKER_BRIEF =
+  '[AgentMux: you are a worker. Your final answer goes to the agent that started you, not to a person or an IDE, ' +
+  'and reaches it by itself when your turn ends. Make it self-contained and to the point, and cite files as path:line, not as file:// links. ' +
+  'Use message_send to "parent" only to ask something you cannot go on without, or when the task asks for updates; never to send your result.]\n\n';
 
 /** A CLI session keeps the request of a canceled turn but not its unfinished answer (Claude Code, tried
  * on Windows). The next turn says so, with what AgentMux captured of that answer. */

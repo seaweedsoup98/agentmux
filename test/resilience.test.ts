@@ -44,7 +44,7 @@ async function install(x:Fixture,provider:'codex'|'claude'|'antigravity'){
     "if(args[0]==='login'&&args[1]==='status'){console.log(auth==='ready'?'Logged in using ChatGPT':'Not logged in');process.exit(auth==='ready'?0:1);}",
     "if(args[0]==='auth'&&args[1]==='status'){console.log(JSON.stringify({loggedIn:auth==='ready',authMethod:'claude.ai'}));process.exit(0);}",
     "if(args[0]==='models'){console.log('gemini-3.8-flash Gemini 3.8 Flash');process.exit(0);}",
-    "const prompt=fs.readFileSync(0,'utf8');const id=provider+'-'+process.env.AGENTMUX_AGENT_ID;",
+    "const prompt=fs.readFileSync(0,'utf8').replace(/^\\[AgentMux: you are a worker\\.[^\\]]*\\]\\n\\n/,'');const id=provider+'-'+process.env.AGENTMUX_AGENT_ID;",
     "fs.appendFileSync("+JSON.stringify(x.log)+",JSON.stringify({provider,args,prompt,id})+'\\n');",
     "if(provider==='codex'){",
     " console.log(JSON.stringify({type:'thread.started',thread_id:id}));",

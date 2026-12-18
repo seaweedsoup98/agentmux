@@ -21,19 +21,20 @@ export const INLINE_WAIT_MS = 45_000;
  * two minutes (Codex does not cancel a tool call for it). */
 export const LONG_WAIT_MS = MAX_WAIT_MS;
 
-const INSTRUCTIONS =
-  'Use AgentMux only when the user names AgentMux or another coding agent (Codex, Claude Code, AGY / Antigravity) as a worker, reviewer or subagent; when they do, use AgentMux spawn, not a native subagent or shell command. ' +
-  'Do not use AgentMux just because parallel work might help. ' +
-  'spawn, spawn_many and send return at once with job ids; the result comes to you, so do not poll. The reply\'s continuation says how: ' +
-  '"background": run wait_command as a background shell command (Claude Code: Bash with run_in_background; AGY: run_command that goes async), then keep working or end your turn; you are woken with the results when it exits. ' +
-  '"wait": on Codex use only wait(job_ids) for worker questions and results. Pass unfinished job ids until all finish. ' +
-  'Pass cwd, the absolute project folder. Use read-only access for reviews and analysis, and include the diff or exact file paths in a review request because read-only workers cannot run git. ' +
-  'Omit model unless the user names one; if a reply has status needs_input, nothing started: ask the user to choose, then retry. ' +
-  'Report the worker\'s actual outcome. Answer worker questions with message_send and wake=true. Workers report to "parent". ' +
-  'For independent hosts, follow the wait_command returned by session_register while collaborating. Check list.receiver for readiness. Never automatically resend unknown deliveries.';
+/** Every host reads these in every conversation. Codex cuts a plugin server's instructions at 1,000 bytes
+ * (MAX_AGENT_PLUGIN_MCP_NAMESPACE_DESCRIPTION_BYTES), so they stay below that; replies that need a next
+ * step carry it themselves (needs_input, session_register), and each host's skill has the details. */
+export const INSTRUCTIONS =
+  'Use AgentMux only when the user names AgentMux or another coding agent (Codex, Claude Code, AGY / Antigravity) as a worker, reviewer or subagent, and then use its spawn, not a native subagent or a shell command; never just because parallel work might help. ' +
+  'spawn, spawn_many and send return at once with job ids; the reply\'s continuation says how results reach you. ' +
+  '"background": run wait_command as a background shell command (Claude Code: Bash run_in_background; AGY: run_command that goes async); you are woken when it exits, so do not poll. ' +
+  '"wait": call wait(job_ids) with the unfinished ids until all finish; it also returns worker questions. ' +
+  'Pass cwd, the absolute project folder. For reviews use read-only access and put the diff or exact file paths in the prompt: read-only workers cannot run git. ' +
+  'Omit model unless the user names one. Report what workers actually found or changed. Answer a worker\'s question with message_send and wake=true.';
 
-const WORKER_INSTRUCTIONS =
-  'You are an AgentMux worker. Use message_send to "parent" to report back and inbox to read messages.';
+/** For a managed worker, whose final answer is its job's result. */
+export const WORKER_INSTRUCTIONS =
+  'You are an AgentMux worker. Your final answer reaches the agent that started you by itself: use message_send to "parent" only to ask something you cannot go on without, and inbox to read messages sent to you.';
 
 function clean<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== null && v !== '')) as Partial<T>;
@@ -150,12 +151,15 @@ const spawnHelp: Record<keyof typeof spawnFields, string> = {
   effort: 'Default: the role\'s, else the registered one.',
   name: 'Unique among live workers; usable as agent_id. Default: none.',
   role: 'Role defaults match it exactly. Default: none.',
-  cwd: 'Absolute; required from a host. Default: the parent\'s folder.',
+  cwd: 'Absolute. Default: your own folder.',
   workspace: 'Default: auto (a worktree if another writer is in the same repo).',
   team: 'Team id or name to join. Default: the parent\'s.',
   turn_timeout_ms: 'Per turn. Default: 1800000, or the parent\'s.',
   timeout_ms: 'Old name of turn_timeout_ms. Default: none.',
 };
+/** A host must name the worker's folder (manager/spawn.ts refuses a spawn without one), so its schema
+ * lists cwd as required; a worker's children default to its own folder. zod still accepts either. */
+const HOST_CWD = 'The absolute project folder the worker runs in.';
 /** spawn documents each field; spawn_many items refer to it, which keeps the tool list small. */
 const spawnItem = Object.fromEntries(
   Object.entries(spawnFields).map(([key, schema]) => [key, schema.describe(spawnHelp[key as keyof typeof spawnFields])]),
@@ -171,7 +175,8 @@ export function buildServer(manager: AgentManager): McpServer {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
   const server = new McpServer(
     { name: 'agentmux', version },
-    { instructions: fullTools ? INSTRUCTIONS : WORKER_INSTRUCTIONS },
+    // A worker that may spawn is still a worker: its own result is its final answer.
+    { instructions: isWorker ? WORKER_INSTRUCTIONS + (fullTools ? ' ' + INSTRUCTIONS : '') : INSTRUCTIONS },
   );
   // Arguments that fail the input schema never reach a handler: the SDK reports them through this
   // method, so they take the same shape as every other tool error.
@@ -267,7 +272,11 @@ export function buildServer(manager: AgentManager): McpServer {
 
   server.registerTool('spawn', {
     description: 'Use when the user names Codex, Claude Code or AGY (Antigravity) as a worker, reviewer or subagent. Returns at once; continuation says how the result reaches you.',
-    inputSchema: listed(z.object(spawnItem)),
+    inputSchema: listed(z.object(spawnItem), (json) => {
+      if (isWorker) return;
+      json.required = [...json.required, 'cwd'];
+      json.properties.cwd.description = HOST_CWD;
+    }),
   }, async (input, ctx) => {
     try {
       const { agent, job } = await manager.spawn(options(input) as never);
@@ -284,7 +293,7 @@ export function buildServer(manager: AgentManager): McpServer {
       wake: z.enum(['all', 'each']).optional().describe('"background" continuation: wake once when all end, or as each ends. Default: all.'),
     }), (json) => {
       // spawn's schema is in the same list: an item is listed by what it requires, and zod still checks every argument.
-      json.properties.agents.items = { type: 'object', required: ['provider', 'prompt'] };
+      json.properties.agents.items = { type: 'object', required: isWorker ? ['provider', 'prompt'] : ['provider', 'cwd', 'prompt'] };
     }),
   }, async ({ agents, wake }, ctx) => {
     try {
