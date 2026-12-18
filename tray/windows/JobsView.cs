@@ -21,7 +21,7 @@ namespace AgentMux.Tray
         private readonly UiText _empty = new UiText(Ui.Muted) { Wrap = true, BackColor = Color.White };
         private readonly UiCard _paper;
         private readonly TextBox _text = new TextBox { Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Ui.Ink };
-        private readonly UiButton _act;
+        private readonly UiButton _act, _readAll;
         private readonly ToolTip _tip = new ToolTip();
         private readonly Timer _read = new Timer { Interval = 250 };
         /// <summary>The whole text of jobs whose snapshot has only its start. A job's task and its result are two texts.</summary>
@@ -38,7 +38,10 @@ namespace AgentMux.Tray
             Visible = false;
             _filters = Filters.Select(name => new UiPick(DrawFilter) { BackColor = Color.White, Tag = name, Checked = name == _filter }).ToArray();
             foreach (var chip in _filters) chip.CheckedChanged += (s, e) => { if (chip.Checked) { _filter = (string)chip.Tag; Fill(); } };
+            _readAll = new UiButton(look, "Mark all read", ButtonStyle.Soft) { BackColor = Color.White, Visible = false, AccessibleName = "Mark all failed jobs read" };
+            _readAll.Click += (s, e) => _tray.ReadAll();
             _chips.Controls.AddRange(_filters);
+            _chips.Controls.Add(_readAll);
             _list = new UiList(DrawJob) { AccessibleName = "Jobs" };
             _list.SelectedIndexChanged += (s, e) =>
             {
@@ -103,6 +106,7 @@ namespace AgentMux.Tray
         private void Fill()
         {
             foreach (var chip in _filters) chip.Text = (string)chip.Tag + " " + In((string)chip.Tag).Count();
+            _readAll.Visible = _jobs.Any(_tray.IsUnread);
             var before = _shown.Select(j => J.Str(j, "id")).ToList();
             _shown = In(_filter).ToList();
             var ids = _shown.Select(j => J.Str(j, "id")).ToList();
@@ -137,6 +141,13 @@ namespace AgentMux.Tray
             _detail.Visible = job != null;
             if (job == null) return;
             var id = J.Str(job, "id");
+            // Shown is read: the failure alert counts the rest.
+            if (Visible && _tray.IsUnread(job))
+            {
+                _tray.Read(id);
+                _readAll.Visible = _jobs.Any(_tray.IsUnread);
+                _list.Invalidate();
+            }
             bool cut = J.Bool(job, "truncated") && !_whole.ContainsKey(Key(job));
             var text = _whole.TryGetValue(Key(job), out var whole) ? whole : J.Str(job, "text") + (cut ? "…" : "");
             if (_problem != null) text += "\n\n" + _problem;
@@ -242,6 +253,8 @@ namespace AgentMux.Tray
             using (var line = new SolidBrush(Ui.Line)) g.FillRectangle(line, row.X, row.Y, row.Width, P(1));
             int x = row.X + P(12), right = row.Right - P(12), top = row.Y + P(10), second = top + P(20), gap = P(12);
             var status = Status(job, out var color);
+            // Unread: a failure the tray's alert counts, not shown yet. In the corner, apart from the status dot.
+            if (_tray.IsUnread(job)) Ui.Dot(g, new Rectangle(row.X + P(3), row.Y + P(5), P(7), P(7)), Ui.Blue);
             Ui.Dot(g, new Rectangle(x, row.Y + (row.Height - P(8)) / 2, P(8), P(8)), color);
             Ui.Text(g, status, look.Text, new Rectangle(x + P(16), row.Y, P(70), row.Height), Ui.Ink);
             Ui.Text(g, Took(job), look.Text, new Rectangle(right - P(36), row.Y, P(36), row.Height), Ui.Muted, right: true);
@@ -304,6 +317,7 @@ namespace AgentMux.Tray
                 chip.SetBounds(x, 0, look.Width(chip.Text, look.Bold) + P(28), P(30));
                 x = chip.Right + P(6);
             }
+            _readAll.SetBounds(_chips.Width - _readAll.Fit(), 0, _readAll.Fit(), P(30));
             _list.SetBounds(P(8), P(52), list - P(16), Height - P(60));
             _empty.SetBounds(P(26), P(60), list - P(52), P(60));
             _detail.SetBounds(list, 0, detail, Height);
@@ -343,9 +357,19 @@ namespace AgentMux.Tray
 
         // ------------------------------------------------------------------ smoke
 
-        /// <summary>Goes through the filters and the jobs. A job is canceled only through the fake CLI of scripts/verify-tray.mjs.</summary>
-        public async Task Check(StringBuilder report, string cancel)
+        /// <summary>Goes through the filters and the jobs, which reads the unread ones. A job is canceled, or all are marked read
+        /// first, only through the fake CLI of scripts/verify-tray.mjs.</summary>
+        public async Task Check(StringBuilder report, string cancel, bool readAll)
         {
+            string Unread() => "unread=" + string.Join(",", _jobs.Where(_tray.IsUnread).Select(j => J.Str(j, "id"))) + " readAll=" + (_readAll.Visible ? "shown" : "hidden");
+            report.AppendLine("jobs " + Unread());
+            if (readAll)
+            {
+                _readAll.PerformClick();
+                await _tray.Remembering;
+                Render();
+                report.AppendLine("jobs after Mark all read " + Unread());
+            }
             foreach (var chip in _filters.Reverse())
             {
                 chip.Checked = true;
@@ -368,6 +392,8 @@ namespace AgentMux.Tray
             await ReadWhole();
             Render();
             if (Job != null) report.AppendLine("job " + _picked + " text=" + _text.TextLength);
+            await _tray.Remembering;
+            report.AppendLine("jobs after showing each " + Unread());
         }
     }
 }

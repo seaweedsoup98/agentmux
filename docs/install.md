@@ -98,9 +98,10 @@ AgentMux runs Codex, Claude Code and AGY, but does not update them. A newer CLI 
 ```bash
 agentmux agents update --check   # installed and latest versions (npm's answer is kept for 6 hours)
 agentmux agents update codex     # runs `codex update` (likewise `claude update`, `agy update`)
+agentmux agents update codex claude   # one after another
 ```
 
-Codex and Claude Code are checked against npm (`@openai/codex`, `@anthropic-ai/claude-code`; Claude Code follows its `autoUpdatesChannel`). AGY publishes no version to compare with, so it is only updated when you ask. `agents update` refuses while that agent has running or queued jobs. When the version changes, it reads a registered agent's model list again; AgentMux also does that by itself the next time it sees another installed version, and the next turn starts a fresh agent process on the new version.
+Codex and Claude Code are checked against npm (`@openai/codex`, `@anthropic-ai/claude-code`; Claude Code follows its `autoUpdatesChannel`). AGY publishes no version to compare with, so it is only updated when you ask. `agents update` refuses while that agent has running or queued jobs. The tray's **Update all** updates every agent with a newer version this way, without a window. When the version changes, it reads a registered agent's model list again; AgentMux also does that by itself the next time it sees another installed version, and the next turn starts a fresh agent process on the new version.
 
 ## Without a global install (npx)
 

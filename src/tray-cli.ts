@@ -20,7 +20,7 @@ import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } 
 import { TRAY_EXE, trayInstallDir } from './install/tray.js';
 import { snapshotUpdate } from './install/update.js';
 import { snapshotAgentUpdates, type AgentUpdateStatus } from './agent-updates.js';
-import { buildAlerts, type AlertAction, type AlertInput, type TraySeen } from './tray-alerts.js';
+import { buildAlerts, isUnread, type AlertAction, type AlertInput, type TraySeen } from './tray-alerts.js';
 import { claudeUsageSetup } from './usage.js';
 import { defaultPools, poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
@@ -97,16 +97,21 @@ function sessionsView(state: AgentmuxState, now: number) {
   return sessions.slice(0, MAX_SESSIONS);
 }
 
-function failuresView(state: AgentmuxState, now: number) {
+const failedAt = (job: AgentJob): string => job.finishedAt ?? job.createdAt;
+/** A failed job the tray tells about: one of the last 24 hours. */
+const recentFailure = (job: AgentJob, now: number): boolean =>
+  (job.status === 'failed' || job.status === 'blocked') && now - Date.parse(failedAt(job)) < RECENT_MS;
+
+function failuresView(state: AgentmuxState, now: number, seen: TraySeen) {
   return Object.values(state.jobs)
-    .filter((j) => (j.status === 'failed' || j.status === 'blocked') && now - Date.parse(j.finishedAt ?? j.createdAt) < RECENT_MS)
+    .filter((j) => recentFailure(j, now))
     .sort((a, b) => (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt))
     .slice(0, MAX_FAILURES)
     .map((j) => {
       const agent = state.agents[j.agentId];
       return {
         id: j.id, agentId: j.agentId, agentName: agent?.name ?? null, provider: j.provider ?? agent?.provider ?? null,
-        status: j.status, finishedAt: j.finishedAt ?? j.createdAt,
+        status: j.status, finishedAt: failedAt(j), unread: isUnread({ id: j.id, finishedAt: failedAt(j) }, seen),
         error: j.error ? redactDiagnostic(j.error, 300) : null, failureCode: j.failure?.code ?? null,
         action: j.failure?.action ? redactDiagnostic(j.failure.action, 200) : null,
       };
@@ -126,7 +131,7 @@ function jobText(job: AgentJob): { text: string; cut: boolean } {
   };
 }
 
-function jobView(job: AgentJob, agent: AgentSession | undefined, registry: AgentRegistry | undefined, max = Infinity) {
+function jobView(job: AgentJob, agent: AgentSession | undefined, registry: AgentRegistry | undefined, max = Infinity, unread = false) {
   const provider = job.provider ?? agent?.provider ?? null;
   const catalog = provider ? registry?.agents[provider]?.catalog : undefined;
   const { text, cut } = jobText(job);
@@ -138,14 +143,17 @@ function jobView(job: AgentJob, agent: AgentSession | undefined, registry: Agent
     activity: job.status === 'running' ? job.activity?.label ?? null : null,
     createdAt: job.createdAt, startedAt: job.startedAt ?? null, finishedAt: job.finishedAt ?? null,
     text: text.slice(0, max), truncated: cut || text.length > max,
+    // A failure the tray's alert counts: the Jobs tab marks it until it is opened.
+    unread,
   };
 }
 
 /** Running and queued jobs, then the finished ones that are still kept, newest first. */
-function jobsView(state: AgentmuxState, registry: AgentRegistry | undefined) {
+function jobsView(state: AgentmuxState, registry: AgentRegistry | undefined, now: number, seen: TraySeen) {
   return Object.values(state.jobs)
     .sort((a, b) => Number(isPendingJob(b)) - Number(isPendingJob(a)) || b.createdAt.localeCompare(a.createdAt))
-    .slice(0, MAX_JOBS).map((job) => jobView(job, state.agents[job.agentId], registry, JOB_TEXT));
+    .slice(0, MAX_JOBS).map((job) => jobView(job, state.agents[job.agentId], registry, JOB_TEXT,
+      recentFailure(job, now) && isUnread({ id: job.id, finishedAt: failedAt(job) }, seen)));
 }
 
 /** The login a kind's workers use. Its email starts the agent's CLI, so it is read with usage only; a
@@ -289,7 +297,8 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     return providerView(read, agentUpdates.find((u) => u.provider === p.provider), statusline, login, registry?.agents[p.provider]?.defaults);
   }));
   const sessions = sessionsView(state, now);
-  const failures = failuresView(state, now);
+  const seen = await readTraySeen(traySeenPath(store.path));
+  const failures = failuresView(state, now, seen);
 
   const agents = registeredAgents(registry).map((agent) => {
     const provider = providers.find((p) => p.provider === agent.kind);
@@ -308,7 +317,6 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
   // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
   const update = await snapshotUpdate(currentLaunch(), options.startUpdateCheck);
   const inUse = registry ? agents.filter((a) => a.enabled).map((a) => a.kind) : providers.filter((p) => p.installed).map((p) => p.provider);
-  const seen = await readTraySeen(traySeenPath(store.path));
   const alerts = buildAlerts({ inUse, providers, agentUpdates, agentmuxUpdate: update, failures, hostProblems, problems, seen });
   return {
     ok: true as const,
@@ -326,7 +334,7 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
     agents,
     providers,
     sessions,
-    jobs: jobsView(state, registry),
+    jobs: jobsView(state, registry, now, seen),
     failures,
     notes,
     /** What the user needs to do, each with its action (src/tray-alerts.ts). */
@@ -356,6 +364,7 @@ async function readTraySeen(path: string): Promise<TraySeen> {
     const value = parseJsonObject(await readText(path), path) ?? {};
     return {
       ...(typeof value.failuresThrough === 'string' ? { failuresThrough: value.failuresThrough } : {}),
+      ...(Array.isArray(value.readJobs) ? { readJobs: value.readJobs.filter((id: unknown): id is string => typeof id === 'string') } : {}),
       ...(Array.isArray(value.updates) ? { updates: value.updates.filter((id: unknown): id is string => typeof id === 'string') } : {}),
     };
   } catch { return {}; }
@@ -363,20 +372,28 @@ async function readTraySeen(path: string): Promise<TraySeen> {
 
 const UPDATE_ALERT = /^(agentmux-update|agent-update:[^:]+):[^:]+$/;
 
-/** Dismisses alerts as the tray's × and Dismiss all do. A failure alert dismisses the failures it showed: every
- * one up to the job that names it. An update alert dismisses that version; a newer one is announced again. */
+/** Keeps the jobs read one by one only while they still count: unread failures of the last 24 hours. */
+function keepRead(seen: TraySeen, state: AgentmuxState, now = Date.now()): TraySeen {
+  const readJobs = [...new Set(seen.readJobs ?? [])].filter((id) => {
+    const job = state.jobs[id];
+    return job && recentFailure(job, now) && isUnread({ id, finishedAt: failedAt(job) }, { ...seen, readJobs: [] });
+  });
+  const { readJobs: _, ...rest } = seen;
+  return readJobs.length ? { ...rest, readJobs } : rest;
+}
+
+/** Dismisses alerts as the tray's ×, Dismiss all and Mark all read do. A failure alert marks every failure up
+ * to the job that names it read. An update alert dismisses that version; a newer one is announced again. */
 export async function trayDismissAction(ids: string[], out: CliOutput): Promise<number> {
   const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
   const path = traySeenPath(store.path);
-  const seen = await readTraySeen(path);
-  let state: AgentmuxState | undefined;
+  let seen = await readTraySeen(path);
+  const state = await store.load();
   for (const id of ids) {
     if (id.startsWith('failures:')) {
-      state ??= await store.load();
       const job = state.jobs[id.slice('failures:'.length)];
       if (!job) throw new CliError('not_found', 'Job ' + id.slice('failures:'.length) + ' is no longer kept, so ' + id + ' cannot be dismissed. Read tray snapshot again.');
-      const failedAt = job.finishedAt ?? job.createdAt;
-      if (!(Date.parse(seen.failuresThrough ?? '') >= Date.parse(failedAt))) seen.failuresThrough = failedAt;
+      if (!(Date.parse(seen.failuresThrough ?? '') >= Date.parse(failedAt(job)))) seen.failuresThrough = failedAt(job);
     } else if (UPDATE_ALERT.test(id)) {
       // Only the newest dismissed version of each is kept.
       const target = id.slice(0, id.lastIndexOf(':') + 1);
@@ -385,8 +402,23 @@ export async function trayDismissAction(ids: string[], out: CliOutput): Promise<
       throw new CliError('not_dismissible', 'Only failure and update alerts can be dismissed; ' + id + ' goes away once it is done.');
     }
   }
+  seen = keepRead(seen, state);
   await writeOwnedFile(path, JSON.stringify(seen, null, 2) + '\n');
   out.write(out.json ? JSON.stringify({ ok: true, dismissed: ids, seen }, null, 2) + '\n' : 'Dismissed ' + ids.join(', ') + '\n');
+  return EXIT_OK;
+}
+
+/** Marks failed jobs read, as opening one in the tray's Jobs tab does. The failure alert then counts the rest. */
+export async function trayReadAction(ids: string[], out: CliOutput): Promise<number> {
+  const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
+  const path = traySeenPath(store.path);
+  const state = await store.load();
+  const gone = ids.find((id) => !state.jobs[id]);
+  if (gone) throw new CliError('not_found', 'Job ' + gone + ' is no longer kept. Finished jobs are kept for 7 days, and the newest 200 longer.');
+  const before = await readTraySeen(path);
+  const seen = keepRead({ ...before, readJobs: [...(before.readJobs ?? []), ...ids] }, state);
+  await writeOwnedFile(path, JSON.stringify(seen, null, 2) + '\n');
+  out.write(out.json ? JSON.stringify({ ok: true, read: ids, seen }, null, 2) + '\n' : 'Marked read ' + ids.join(', ') + '\n');
   return EXIT_OK;
 }
 

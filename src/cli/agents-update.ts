@@ -1,7 +1,7 @@
-/** `agentmux agents update <kind>`: run the agent CLI's own update command (`codex update`,
- * `claude update`, `agy update`), then re-read a registered agent's model list when its version
- * changed. `--check` only says which agents have a newer version published (src/agent-updates.ts).
- * The tray runs it in a console window of its own with --pause. */
+/** `agentmux agents update <kind...>`: run each agent CLI's own update command (`codex update`,
+ * `claude update`, `agy update`), one after another, then re-read a registered agent's model list
+ * when its version changed. `--check` only says which agents have a newer version published
+ * (src/agent-updates.ts). The tray runs it without a window, with --json, and says how it went. */
 import spawn from 'cross-spawn';
 import { KIND_LABELS, parseAgentKind } from '../agent-catalog.js';
 import { AGENT_UPDATE_ARGS, agentUpdateStatuses, checkAgentUpdates, type AgentUpdateCache, type AgentUpdateStatus } from '../agent-updates.js';
@@ -18,7 +18,10 @@ import { formatCommand } from './shell-quote.js';
 import { UsageError, type CliIo } from './types.js';
 import { confirm } from './uninstall.js';
 
-export interface AgentsUpdateArgs { kind?: string; check: boolean; refresh: boolean; json: boolean; pause?: boolean }
+export interface AgentsUpdateArgs { kinds?: string[]; check: boolean; refresh: boolean; json: boolean; pause?: boolean }
+
+/** How one agent's update went. `message` is what the text output says. */
+interface UpdateResult { code: number; value: Record<string, unknown>; text: string }
 
 /** Seams for tests: npm, the installed versions, and the update command itself. */
 export interface AgentsUpdateOptions {
@@ -47,13 +50,13 @@ export async function runAgentsUpdateHandler(args: AgentsUpdateArgs, io: CliIo, 
 async function agentsUpdate(args: AgentsUpdateArgs, io: CliIo, options: AgentsUpdateOptions): Promise<number> {
   if (args.refresh && !args.check) throw new UsageError('--refresh applies only with --check');
   const version = options.version ?? ((kind: ProviderName) => readNativeVersion(kind));
-  let kind: ProviderName | undefined;
-  if (args.kind !== undefined) {
-    try { kind = parseAgentKind(args.kind); } catch (error) { throw new UsageError(error instanceof Error ? error.message : String(error)); }
+  let named: ProviderName[];
+  try { named = [...new Set((args.kinds ?? []).map((kind) => parseAgentKind(kind)))]; } catch (error) {
+    throw new UsageError(error instanceof Error ? error.message : String(error));
   }
 
   if (args.check) {
-    const kinds = kind ? [kind] : [...PROVIDERS];
+    const kinds = named.length ? named : [...PROVIDERS];
     const [versions, cache] = await Promise.all([
       Promise.all(kinds.map(async (k) => [k, await version(k).catch(() => undefined)] as const)).then(Object.fromEntries),
       checkAgentUpdates({ refresh: args.refresh, ...(options.fetch ? { fetch: options.fetch } : {}) }),
@@ -65,14 +68,27 @@ async function agentsUpdate(args: AgentsUpdateArgs, io: CliIo, options: AgentsUp
     return failed ? EXIT_FAILED : EXIT_OK;
   }
 
-  if (!kind) throw new UsageError('Name the agent to update, as in ' + agentmuxCommand('agents update codex') + ', or check them all with ' + agentmuxCommand('agents update --check') + '.');
+  if (!named.length) throw new UsageError('Name the agent to update, as in ' + agentmuxCommand('agents update codex') + ', or check them all with ' + agentmuxCommand('agents update --check') + '.');
+  // One at a time: two updaters at once could write the same npm folder.
+  const results: (UpdateResult & { kind: ProviderName })[] = [];
+  for (const kind of named) {
+    const result = { kind, ...await updateOne(kind, args, io, options, version) };
+    results.push(result);
+    if (args.json) continue;
+    if (result.code === EXIT_OK) io.stdout(result.text);
+    else io.stderr(result.text);
+  }
+  const view = (r: (typeof results)[number]) => ({ ok: r.code === EXIT_OK, kind: r.kind, ...r.value, message: r.text.trim() });
+  if (args.json) {
+    io.stdout(JSON.stringify(results.length === 1 ? view(results[0]!) : { ok: results.every((r) => r.code === EXIT_OK), agents: results.map(view) }, null, 2) + '\n');
+  }
+  return results.find((r) => r.code !== EXIT_OK)?.code ?? EXIT_OK;
+}
+
+async function updateOne(kind: ProviderName, args: AgentsUpdateArgs, io: CliIo, options: AgentsUpdateOptions,
+  version: (kind: ProviderName) => Promise<string | undefined>): Promise<UpdateResult> {
   const label = KIND_LABELS[kind];
-  const done = (code: number, value: Record<string, unknown>, text: string): number => {
-    if (args.json) io.stdout(JSON.stringify({ ok: code === EXIT_OK, kind, ...value }, null, 2) + '\n');
-    else if (code === EXIT_OK) io.stdout(text);
-    else io.stderr(text);
-    return code;
-  };
+  const done = (code: number, value: Record<string, unknown>, text: string): UpdateResult => ({ code, value, text });
 
   // A worker's shell must not change the CLI its own or other workers' turns run on.
   if (process.env.AGENTMUX_AGENT_ID) return done(EXIT_FAILED, { updated: false }, 'A worker cannot update agent CLIs; run it yourself in a terminal.\n');

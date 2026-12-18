@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- The tray no longer announces failed jobs you have already seen. Once you choose **View** or **×** on a failure alert, a job that fails later makes an alert of its own ("1 more job failed") instead of counting the earlier failures again, also after the tray restarts. The Jobs tab still lists every failure.
-- The tray's panel has **Dismiss all** for its failure and update alerts, and an update alert has **×**. A dismissed update comes back only for a newer version; the agent's page and the tray menu still offer it. Alerts about something still to do, such as a sign-in, stay until it is done. New `agentmux tray dismiss <alert...>` does the same from the command line.
+- The tray no longer announces failed jobs you have already seen. A job that failed in the last 24 hours is unread until the Jobs tab shows it; a blue dot marks it there, and **Mark all read** reads them all. The panel's failure alert counts only the unread ones ("2 unread failed jobs"), its **View** opens the newest of them, and **×** reads them all. This is kept after the tray restarts, and the Jobs tab still lists every failure.
+- The tray's panel has **Dismiss all** for its failure and update alerts, and an update alert has **×**. A dismissed update comes back only for a newer version; the agent's page and the tray menu still offer it. Alerts about something still to do, such as a sign-in, stay until it is done.
+- The panel's **Update all** updates every agent it shows, one after another and without a window, then offers the AgentMux update, which asks first and runs in a console window because it restarts the tray. An agent's **Update** also runs without a window: its console window closed before you could read whether it worked. While an update runs, the tray's tooltip and buttons say so; a balloon says when it is done, and a message says why an agent was not updated.
+- `agentmux agents update` takes several agents and updates them one at a time. New `agentmux tray read <job...>` and `agentmux tray dismiss <alert...>` do from the command line what the tray does.
 
 ## 0.9.0
 

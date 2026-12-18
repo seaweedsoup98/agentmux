@@ -23,6 +23,7 @@ import {
   traySnapshotAction,
   trayJobAction,
   trayDismissAction,
+  trayReadAction,
   trayStartAction,
   trayUninstallAction,
 } from '../tray-cli.js';
@@ -501,25 +502,25 @@ export const CLI_TABLE: CommandTable = {
     },
     {
       path: ['agents', 'update'],
-      summary: 'Update an agent CLI with its own update command, or check for newer versions',
+      summary: 'Update agent CLIs with their own update commands, or check for newer versions',
       description:
-        "Runs the agent's own update command (codex update, claude update, agy update), then reads a registered agent's " +
-        'model list again when its version changed. It refuses while that agent has running or queued jobs. ' +
+        "Runs each agent's own update command (codex update, claude update, agy update), one after another, then reads a registered agent's " +
+        'model list again when its version changed. It refuses an agent that has running or queued jobs. ' +
         'With --check it only shows the installed and latest versions: Codex and Claude Code are asked of npm ' +
         '(npm view <package> dist-tags; Claude Code follows its autoUpdatesChannel), and the answer is kept for 6 hours. ' +
         'Antigravity publishes no version to compare with.',
-      positionals: [{ ...KIND_POSITIONAL, required: false }],
+      positionals: [{ ...KIND_POSITIONAL, required: false, variadic: true }],
       options: [
         { name: 'check', type: 'boolean', description: 'Only show whether newer versions are published' },
         { name: 'refresh', type: 'boolean', description: 'With --check: ask npm now instead of using the answer from the last 6 hours' },
         { name: 'pause', type: 'boolean', hidden: true, description: "Wait for Enter at the end (the tray's console window)" },
         JSON_OPTION,
       ],
-      examples: ['agentmux agents update --check', 'agentmux agents update codex'],
+      examples: ['agentmux agents update --check', 'agentmux agents update codex', 'agentmux agents update codex claude'],
       run: (ctx) =>
         runAgentsUpdateHandler(
           {
-            ...(ctx.positionals[0] !== undefined ? { kind: ctx.positionals[0] } : {}),
+            kinds: ctx.positionals,
             check: ctx.options.check === true,
             refresh: ctx.options.refresh === true,
             json: ctx.options.json === true,
@@ -742,6 +743,14 @@ export const CLI_TABLE: CommandTable = {
       options: TRAY_JSON_OPTIONS,
       run: (ctx) =>
         runWithCliError(ctx.options.json === true, ctx.io, (out) => trayDismissAction(ctx.positionals, out)),
+    },
+    {
+      path: ['tray', 'read'],
+      summary: 'Mark failed jobs read, as opening them in the tray does',
+      positionals: [{ name: 'job', description: 'Job id(s)', required: true, variadic: true }],
+      options: TRAY_JSON_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => trayReadAction(ctx.positionals, out)),
     },
     {
       path: ['version'],

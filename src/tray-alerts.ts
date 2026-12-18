@@ -11,9 +11,9 @@ import type { ProviderName } from './types.js';
  * Only action and error change the tray icon. */
 export type AlertLevel = 'action' | 'error' | 'update';
 
-/** agentmux: run AgentMux with args in a console window. command: run args (a native command) in a
- * console window. agents: open the agent's settings. details: show the detail text. */
-export interface AlertAction { label: string; kind: 'agentmux' | 'command' | 'agents' | 'details'; args?: string[] }
+/** agentmux: run AgentMux with args. command: run args (a native command) in a console window. agents:
+ * open the agent's settings. jobs: open the Jobs tab at the job args[0]. details: show the detail text. */
+export interface AlertAction { label: string; kind: 'agentmux' | 'command' | 'agents' | 'jobs' | 'details'; args?: string[] }
 
 export interface TrayAlert {
   /** Stable while the situation lasts: the tray notifies once per id. */
@@ -27,10 +27,16 @@ export interface TrayAlert {
   dismissed?: true;
 }
 
-/** What the user dismissed in the tray (`agentmux tray dismiss`). Failures are dismissed up to the time
- * the newest one shown failed, so only a later one makes a new alert; an update by its id, so a newer
- * version is announced again. Whatever still needs doing (sign-in, a missing CLI) cannot be dismissed. */
-export interface TraySeen { failuresThrough?: string; updates?: string[] }
+/** What the user has seen in the tray (tray-seen.json). Failed jobs are read up to a time (`agentmux tray
+ * dismiss`: the tray's ×, Dismiss all, Mark all read) or one by one (`agentmux tray read`: opening one in
+ * the Jobs tab). Updates are dismissed by id, so a newer version is announced again. Whatever still needs
+ * doing (sign-in, a missing CLI) cannot be dismissed. */
+export interface TraySeen { failuresThrough?: string; readJobs?: string[]; updates?: string[] }
+
+/** A failed job the user has not read yet. A time that cannot be read marks nothing read. */
+export function isUnread(failure: { id: string; finishedAt: string }, seen: TraySeen | undefined): boolean {
+  return !(Date.parse(failure.finishedAt) <= Date.parse(seen?.failuresThrough ?? '')) && !seen?.readJobs?.includes(failure.id);
+}
 
 export interface AlertProvider {
   provider: ProviderName;
@@ -133,22 +139,18 @@ export function buildAlerts(input: AlertInput): TrayAlert[] {
     });
   }
 
-  // Only failures after the ones the user dismissed: those are not announced again. An unreadable
-  // time dismisses nothing.
-  const seenThrough = Date.parse(input.seen?.failuresThrough ?? '');
-  const failures = input.failures.filter((f) => !(Date.parse(f.finishedAt) <= seenThrough));
-  if (failures.length) {
-    const n = failures.length, more = n < input.failures.length;
-    const lines = failures.map((f) => {
+  // The failures the user has not read. The newest failure names the alert, read or not, so only a new
+  // failure makes it new again: reading one changes the count, and the tray does not announce that.
+  const unread = input.failures.filter((f) => isUnread(f, input.seen));
+  if (unread.length) {
+    const lines = unread.map((f) => {
       const who = f.agentName ?? (f.provider && f.provider in KIND_LABELS ? KIND_LABELS[f.provider as ProviderName] : 'agent');
       return who + ' (' + f.id + ') ' + f.status + ': ' + (f.error ?? f.failureCode ?? 'no detail') + (f.action ? '\n  What to do: ' + f.action : '');
     });
-    const failed = n + (more ? ' more ' : ' ') + (n === 1 ? 'job' : 'jobs') + ' failed';
     alerts.push({
-      // The newest failure names the alert: a new one makes it new again.
-      id: 'failures:' + failures[0]!.id, level: 'error', agent: null,
-      title: more ? failed : failed + ' in the last 24 hours',
-      detail: lines.join('\n\n'), action: { label: 'Details', kind: 'details' },
+      id: 'failures:' + input.failures[0]!.id, level: 'error', agent: null,
+      title: unread.length + ' unread failed ' + (unread.length === 1 ? 'job' : 'jobs'),
+      detail: lines.join('\n\n'), action: { label: 'View', kind: 'jobs', args: [unread[0]!.id] },
     });
   }
 

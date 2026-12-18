@@ -326,7 +326,7 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.ok(Array.isArray(agy.catalog.models));
     });
 
-    await t.test('tray dismiss: a dismissed failure is not announced again, a later one is alone', async () => {
+    await t.test('tray read and dismiss: a read failure is not counted again, a later one is alone', async () => {
       const now = Date.now();
       const iso = (offset: number) => new Date(now - offset).toISOString();
       const failed = (id: string, ago: number) => ({ id, agentId: 'a2', provider: 'codex', status: 'blocked', createdAt: iso(ago + 1_000), finishedAt: iso(ago), error: 'Refused' });
@@ -334,22 +334,32 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
         version: 5, teams: {}, messages: {}, delegations: {}, events: [], nextEventSeq: 1, jobs,
         agents: { a2: { id: 'a2', provider: 'codex', cwd: root, access: 'read-only', status: 'error', createdAt: iso(600_000), updatedAt: iso(1_000) } },
       }), 'utf8');
+      // The failure alert, and which jobs the Jobs tab marks unread.
       const failureAlerts = async () => {
         const r = await cli(env, 'tray-snapshot', '--json');
         assert.equal(r.code, 0, r.stderr + r.stdout);
-        return { failedRecent: r.json.summary.failedRecent, alerts: r.json.alerts.filter((a: any) => a.id.startsWith('failures:')).map((a: any) => [a.id, a.title]) };
+        return { failedRecent: r.json.summary.failedRecent, unread: r.json.jobs.filter((j: any) => j.unread).map((j: any) => j.id).sort().join(','),
+          alerts: r.json.alerts.filter((a: any) => a.id.startsWith('failures:')).map((a: any) => [a.id, a.title, a.action.args[0]]) };
       };
       const three = { j1: failed('j1', 300_000), j2: failed('j2', 298_000), j3: failed('j3', 265_000) };
       await state(three);
-      assert.deepEqual(await failureAlerts(), { failedRecent: 3, alerts: [['failures:j3', '3 jobs failed in the last 24 hours']] });
+      assert.deepEqual(await failureAlerts(), { failedRecent: 3, unread: 'j1,j2,j3', alerts: [['failures:j3', '3 unread failed jobs', 'j3']] });
 
+      // Opening one in the Jobs tab reads it alone; the alert keeps its id and counts the rest.
+      const read = await cli(env, 'tray', 'read', 'j3', '--json');
+      assert.equal(read.code, 0, read.stderr + read.stdout);
+      assert.deepEqual(read.json.seen, { readJobs: ['j3'] });
+      assert.deepEqual(await failureAlerts(), { failedRecent: 3, unread: 'j1,j2', alerts: [['failures:j3', '2 unread failed jobs', 'j2']] });
+      assert.equal((await cli(env, 'tray', 'read', 'gone', '--json')).json.error.code, 'not_found');
+
+      // ×, Dismiss all or Mark all read: every failure up to the newest is read, and the jobs read one by one are no longer kept.
       const dismissed = await cli(env, 'tray', 'dismiss', 'failures:j3', '--json');
       assert.equal(dismissed.code, 0, dismissed.stderr + dismissed.stdout);
-      assert.equal(dismissed.json.seen.failuresThrough, three.j3.finishedAt);
-      // The failures stay in the snapshot and the Jobs tab; only the alert is gone.
-      assert.deepEqual(await failureAlerts(), { failedRecent: 3, alerts: [] });
+      assert.deepEqual(dismissed.json.seen, { failuresThrough: three.j3.finishedAt });
+      // The failures stay in the snapshot and the Jobs tab; only the alert and the marks are gone.
+      assert.deepEqual(await failureAlerts(), { failedRecent: 3, unread: '', alerts: [] });
       await state({ ...three, j4: failed('j4', 60_000) });
-      assert.deepEqual(await failureAlerts(), { failedRecent: 4, alerts: [['failures:j4', '1 more job failed']] });
+      assert.deepEqual(await failureAlerts(), { failedRecent: 4, unread: 'j4', alerts: [['failures:j4', '1 unread failed job', 'j4']] });
       // Dismissing an older alert again never brings dismissed failures back.
       assert.equal((await cli(env, 'tray', 'dismiss', 'failures:j1', '--json')).json.seen.failuresThrough, three.j3.finishedAt);
 
