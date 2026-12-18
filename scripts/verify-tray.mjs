@@ -82,7 +82,7 @@ else console.log(JSON.stringify(ran ? ${JSON.stringify(after)} : ${JSON.stringif
   const menu = lines.filter(line => /^(Open |Agents…|Refresh|Update AgentMux|\[x\]|Start with|Quit)/.test(line));
   assert.deepEqual(menu.map(s=>s.replace(/^\[x\] /,'')), ['Open AgentMux','Agents…','Refresh',
     ...(snapshot.update?.available ? ['Update AgentMux to 9.0.0…'] : []),'Start with Windows','Quit']);
-  assert.ok(report.includes('alerts='+snapshot.alerts.length));
+  assert.ok(report.includes('alerts='+snapshot.alerts.filter(a=>!a.dismissed).length));
   for (const kind of kinds) {
     const registered = snapshot.agents.some(a=>a.kind===kind);
     const count = snapshot.agents.find(a=>a.kind===kind)?.defaults.orchestrator ? 3 : 2;
@@ -129,6 +129,24 @@ try {
       {id:'failures:j1',title:'1 job failed',level:'error',action:{label:'Details',kind:'details'}},
     ],
   });
+  // Dismiss all hands the failures and the updates shown to `tray dismiss`; a sign-in stays. A dismissed update is not
+  // listed, and the menu and the agent's page still offer it.
+  await check('Dismiss all dismisses failures and updates, not a sign-in', {
+    ok:true, agents, providers:[{...providers[0],loginRequired:true},providers[1]], update:{available:true,latest:'9.0.0'}, smokeDismiss:true,
+    alerts:[
+      {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
+      {id:'agent-update:codex:9.9.9',agent:'codex',title:'Codex 9.9.9 is available',level:'update',action:{label:'Update',kind:'agentmux',args:['agents','update','codex']}},
+      {id:'agentmux-update:9.0.0',agent:null,title:'AgentMux 9.0.0 is available',level:'update',dismissed:true,action:{label:'Update',kind:'agentmux',args:['update']}},
+      {id:'failures:j4',title:'1 more job failed',level:'error',action:{label:'Details',kind:'details'}},
+    ],
+  }, {calls:[first,'tray dismiss failures:j4 agent-update:codex:9.9.9'], expect:[
+    'dashboard dismissAll=shown dismissible=failures:j4,agent-update:codex:9.9.9',
+    'dashboard after Dismiss all alerts=login:codex dismissAll=hidden',
+    'agent codex Save models=2 offers=Update',
+  ]});
+  await check('no Dismiss all without a failure or an update', {ok:true,agents,providers,alerts:[
+    {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
+  ]}, {expect:['dashboard dismissAll=hidden dismissible=']});
 
   const resetsAt = new Date(Date.now()+3*3600e3).toISOString();
   // The snapshot offers the install (setup.action) only for a missing status line and a Claude Code

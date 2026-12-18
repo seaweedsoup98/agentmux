@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The tray no longer announces failed jobs you have already seen. Once you choose **View** or **×** on a failure alert, a job that fails later makes an alert of its own ("1 more job failed") instead of counting the earlier failures again, also after the tray restarts. The Jobs tab still lists every failure.
+- The tray's panel has **Dismiss all** for its failure and update alerts, and an update alert has **×**. A dismissed update comes back only for a newer version; the agent's page and the tray menu still offer it. Alerts about something still to do, such as a sign-in, stay until it is done. New `agentmux tray dismiss <alert...>` does the same from the command line.
+
 ## 0.9.0
 
 - **Upgrading from 0.8.0:** sign in once more to the accounts you added in 0.8.0, with `agentmux accounts enroll codex <id>` and `agentmux accounts enroll claude`. Codex workers that ran under an added account cannot continue their conversation; start new ones. Logins you only have in the Codex app, Claude Code or AGY need nothing.

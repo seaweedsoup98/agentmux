@@ -326,6 +326,45 @@ test('agents registry CLI and tray snapshot use live catalogs and a stable JSON 
       assert.ok(Array.isArray(agy.catalog.models));
     });
 
+    await t.test('tray dismiss: a dismissed failure is not announced again, a later one is alone', async () => {
+      const now = Date.now();
+      const iso = (offset: number) => new Date(now - offset).toISOString();
+      const failed = (id: string, ago: number) => ({ id, agentId: 'a2', provider: 'codex', status: 'blocked', createdAt: iso(ago + 1_000), finishedAt: iso(ago), error: 'Refused' });
+      const state = (jobs: Record<string, unknown>) => writeFile(join(home, 'state.json'), JSON.stringify({
+        version: 5, teams: {}, messages: {}, delegations: {}, events: [], nextEventSeq: 1, jobs,
+        agents: { a2: { id: 'a2', provider: 'codex', cwd: root, access: 'read-only', status: 'error', createdAt: iso(600_000), updatedAt: iso(1_000) } },
+      }), 'utf8');
+      const failureAlerts = async () => {
+        const r = await cli(env, 'tray-snapshot', '--json');
+        assert.equal(r.code, 0, r.stderr + r.stdout);
+        return { failedRecent: r.json.summary.failedRecent, alerts: r.json.alerts.filter((a: any) => a.id.startsWith('failures:')).map((a: any) => [a.id, a.title]) };
+      };
+      const three = { j1: failed('j1', 300_000), j2: failed('j2', 298_000), j3: failed('j3', 265_000) };
+      await state(three);
+      assert.deepEqual(await failureAlerts(), { failedRecent: 3, alerts: [['failures:j3', '3 jobs failed in the last 24 hours']] });
+
+      const dismissed = await cli(env, 'tray', 'dismiss', 'failures:j3', '--json');
+      assert.equal(dismissed.code, 0, dismissed.stderr + dismissed.stdout);
+      assert.equal(dismissed.json.seen.failuresThrough, three.j3.finishedAt);
+      // The failures stay in the snapshot and the Jobs tab; only the alert is gone.
+      assert.deepEqual(await failureAlerts(), { failedRecent: 3, alerts: [] });
+      await state({ ...three, j4: failed('j4', 60_000) });
+      assert.deepEqual(await failureAlerts(), { failedRecent: 4, alerts: [['failures:j4', '1 more job failed']] });
+      // Dismissing an older alert again never brings dismissed failures back.
+      assert.equal((await cli(env, 'tray', 'dismiss', 'failures:j1', '--json')).json.seen.failuresThrough, three.j3.finishedAt);
+
+      // Updates: the newest dismissed version of each is kept.
+      const updates = await cli(env, 'tray', 'dismiss', 'agentmux-update:9.0.0', 'agent-update:codex:1.0.0', 'agentmux-update:9.0.1', '--json');
+      assert.deepEqual(updates.json.seen.updates, ['agent-update:codex:1.0.0', 'agentmux-update:9.0.1']);
+      // What still needs doing cannot be dismissed, and nothing is written then.
+      const refused = await cli(env, 'tray', 'dismiss', 'failures:j4', 'login:claude', '--json');
+      assert.equal(refused.json.error.code, 'not_dismissible');
+      assert.equal((await cli(env, 'tray', 'dismiss', 'failures:gone', '--json')).json.error.code, 'not_found');
+      assert.deepEqual(JSON.parse(await readFile(join(home, 'tray-seen.json'), 'utf8')),
+        { failuresThrough: three.j3.finishedAt, updates: ['agent-update:codex:1.0.0', 'agentmux-update:9.0.1'] });
+      await rm(join(home, 'tray-seen.json'));
+    });
+
     await t.test('tray install writes the invocation config next to the executable', async () => {
       if (process.platform !== 'win32') {
         const r = await cli(env, 'tray', 'install', '--json');

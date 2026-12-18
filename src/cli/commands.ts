@@ -22,6 +22,7 @@ import {
   trayInstallAction,
   traySnapshotAction,
   trayJobAction,
+  trayDismissAction,
   trayStartAction,
   trayUninstallAction,
 } from '../tray-cli.js';
@@ -733,6 +734,14 @@ export const CLI_TABLE: CommandTable = {
       options: TRAY_JSON_OPTIONS,
       run: (ctx) =>
         runWithCliError(ctx.options.json === true, ctx.io, (out) => trayJobAction(ctx.positionals[0], out)),
+    },
+    {
+      path: ['tray', 'dismiss'],
+      summary: 'Dismiss failure and update alerts, as the tray does',
+      positionals: [{ name: 'alert_id', description: 'Alert id(s) from tray snapshot', required: true, variadic: true }],
+      options: TRAY_JSON_OPTIONS,
+      run: (ctx) =>
+        runWithCliError(ctx.options.json === true, ctx.io, (out) => trayDismissAction(ctx.positionals, out)),
     },
     {
       path: ['version'],

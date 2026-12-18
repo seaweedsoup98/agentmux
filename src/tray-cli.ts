@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { CliError, EXIT_OK, agentView, kindsView, registeredAgents, type CliOutput } from './agents-cli.js';
 import { KIND_LABELS } from './agent-catalog.js';
 import { ensureCurrentCatalogs } from './agent-upkeep.js';
@@ -14,12 +14,13 @@ import { hostAgentmuxTarget } from './host-targets.js';
 import { fullJob } from './job-body.js';
 import { claudeStatuslineStatus, type ClaudeStatuslineStatus } from './claude-statusline.js';
 import { redactDiagnostic } from './compatibility.js';
+import { parseJsonObject, readText, writeOwnedFile } from './install/files.js';
 import { createInstallContext, trayItem, type InstallContext } from './install/items.js';
 import { agentmuxCommand, currentLaunch, resolveRuntimeSpec, type RuntimeSpec } from './install/launch.js';
 import { TRAY_EXE, trayInstallDir } from './install/tray.js';
 import { snapshotUpdate } from './install/update.js';
 import { snapshotAgentUpdates, type AgentUpdateStatus } from './agent-updates.js';
-import { buildAlerts, type AlertAction, type AlertInput } from './tray-alerts.js';
+import { buildAlerts, type AlertAction, type AlertInput, type TraySeen } from './tray-alerts.js';
 import { claudeUsageSetup } from './usage.js';
 import { defaultPools, poolLabel, windowLabel } from './usage-labels.js';
 import { systemWindowsShell } from './install/windows.js';
@@ -307,7 +308,8 @@ export async function traySnapshot(options: { usage?: boolean; startUpdateCheck?
   // From update-check.json only: npm is asked in a process of its own, at most every 6 hours.
   const update = await snapshotUpdate(currentLaunch(), options.startUpdateCheck);
   const inUse = registry ? agents.filter((a) => a.enabled).map((a) => a.kind) : providers.filter((p) => p.installed).map((p) => p.provider);
-  const alerts = buildAlerts({ inUse, providers, agentUpdates, agentmuxUpdate: update, failures, hostProblems, problems });
+  const seen = await readTraySeen(traySeenPath(store.path));
+  const alerts = buildAlerts({ inUse, providers, agentUpdates, agentmuxUpdate: update, failures, hostProblems, problems, seen });
   return {
     ok: true as const,
     generatedAt: new Date(now).toISOString(),
@@ -341,8 +343,50 @@ export async function traySnapshotAction(args: { usage: boolean }, out: CliOutpu
     out.write('agents ' + s.enabledAgents + '/' + s.registeredAgents + ' enabled, ' + s.running + ' running, ' + s.queued + ' queued, ' +
       s.failedRecent + ' failed (24h)' +
       (s.loginRequired.length ? ', login required: ' + s.loginRequired.join(', ') : '') + '\n' +
-      snapshot.alerts.map((a) => (a.level === 'update' ? '↑ ' : '! ') + a.title + (a.action ? ' [' + a.action.label + ']' : '') + '\n').join(''));
+      snapshot.alerts.filter((a) => !a.dismissed).map((a) => (a.level === 'update' ? '↑ ' : '! ') + a.title + (a.action ? ' [' + a.action.label + ']' : '') + '\n').join(''));
   }
+  return EXIT_OK;
+}
+
+/** What the user dismissed in the tray. It sits beside state.json, as the jobs it names do. */
+export function traySeenPath(statePath: string): string { return join(dirname(statePath), 'tray-seen.json'); }
+
+async function readTraySeen(path: string): Promise<TraySeen> {
+  try {
+    const value = parseJsonObject(await readText(path), path) ?? {};
+    return {
+      ...(typeof value.failuresThrough === 'string' ? { failuresThrough: value.failuresThrough } : {}),
+      ...(Array.isArray(value.updates) ? { updates: value.updates.filter((id: unknown): id is string => typeof id === 'string') } : {}),
+    };
+  } catch { return {}; }
+}
+
+const UPDATE_ALERT = /^(agentmux-update|agent-update:[^:]+):[^:]+$/;
+
+/** Dismisses alerts as the tray's × and Dismiss all do. A failure alert dismisses the failures it showed: every
+ * one up to the job that names it. An update alert dismisses that version; a newer one is announced again. */
+export async function trayDismissAction(ids: string[], out: CliOutput): Promise<number> {
+  const store = new StateStore(process.env.AGENTMUX_STATE_PATH);
+  const path = traySeenPath(store.path);
+  const seen = await readTraySeen(path);
+  let state: AgentmuxState | undefined;
+  for (const id of ids) {
+    if (id.startsWith('failures:')) {
+      state ??= await store.load();
+      const job = state.jobs[id.slice('failures:'.length)];
+      if (!job) throw new CliError('not_found', 'Job ' + id.slice('failures:'.length) + ' is no longer kept, so ' + id + ' cannot be dismissed. Read tray snapshot again.');
+      const failedAt = job.finishedAt ?? job.createdAt;
+      if (!(Date.parse(seen.failuresThrough ?? '') >= Date.parse(failedAt))) seen.failuresThrough = failedAt;
+    } else if (UPDATE_ALERT.test(id)) {
+      // Only the newest dismissed version of each is kept.
+      const target = id.slice(0, id.lastIndexOf(':') + 1);
+      seen.updates = [...(seen.updates ?? []).filter((other) => !other.startsWith(target)), id];
+    } else {
+      throw new CliError('not_dismissible', 'Only failure and update alerts can be dismissed; ' + id + ' goes away once it is done.');
+    }
+  }
+  await writeOwnedFile(path, JSON.stringify(seen, null, 2) + '\n');
+  out.write(out.json ? JSON.stringify({ ok: true, dismissed: ids, seen }, null, 2) + '\n' : 'Dismissed ' + ids.join(', ') + '\n');
   return EXIT_OK;
 }
 

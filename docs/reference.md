@@ -217,6 +217,7 @@ agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows 
 agentmux tray uninstall|start   Remove or launch the Windows tray
 agentmux tray snapshot --json [--usage]   Tray status document (also `agentmux tray-snapshot`)
 agentmux tray job <job> [--json]   One job with its whole result, as the tray's Jobs tab shows it
+agentmux tray dismiss <alert...> [--json]   Dismiss failure and update alerts, as the tray's × and Dismiss all do
 agentmux version         Print the version
 agentmux help [command...]   Help for AgentMux or one command
 ```

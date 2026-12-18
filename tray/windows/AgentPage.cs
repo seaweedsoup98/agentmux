@@ -55,8 +55,9 @@ namespace AgentMux.Tray
         private bool OrchestratorSelected => Kind == "antigravity" && Orchestrator.Is((_models.SelectedItem as Choice)?.Value);
         private List<SavedLogin> Logins => _tray.Logins.TryGetValue(Kind, out var rows) ? rows : null;
         private IEnumerable<UiSelect> Boxes => new[] { _models, _levels, _planner.Model, _planner.Level, _executor.Model, _executor.Level };
+        /// <summary>Also a dismissed one: dismissing stops the announcement, not the update.</summary>
         private Dictionary<string, object> UpdateAlert =>
-            _tray.Alerts.FirstOrDefault(a => J.Str(a, "agent") == Kind && J.Str(a, "level") == "update");
+            J.List(_tray.Snapshot, "alerts").FirstOrDefault(a => J.Str(a, "agent") == Kind && J.Str(a, "level") == "update");
 
         public AgentPage(TrayContext tray, Func<Look> look, string kind, Action arrange) : base(Ui.Page)
         {
@@ -712,7 +713,7 @@ namespace AgentMux.Tray
                 Render();
                 Require(!Dirty && _models.SelectedIndex == before, "Revert did not bring the saved choice back");
             }
-            report.AppendLine("agent " + Kind + " " + _save.Text + " models=" + _models.Items.Count);
+            report.AppendLine("agent " + Kind + " " + _save.Text + " models=" + _models.Items.Count + (UpdateAlert != null ? " offers=" + _update.Text : ""));
         }
 
         /// <summary>The Claude usage line. Clicks Connect only when asked to.</summary>
