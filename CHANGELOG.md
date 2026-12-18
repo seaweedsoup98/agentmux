@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0
+
 - The Windows tray no longer closes when the app it was started from updates. Setup, update and `agentmux tray start` run in the Claude or Codex desktop app or in Windows Terminal left the tray inside that app, and the app's next update closed it until the next sign-in. The tray now starts outside the app, as it does at sign-in.
 - Logins work the same way for Codex, Claude Code and AGY. Add as many as you like with the agent's own browser sign-in; each has a folder of its own under `~/.agentmux` and shares your conversations and setup. Switch at any time, also while jobs run: workers use the new login from their next turn and continue the same conversation. The agents keep the sign-ins, and AgentMux stores no token. Your own logins in the Codex app, Claude Code and AGY stay as they are.
 - Claude workers keep their conversation after an account switch on new Claude Code versions too. Since 2.1.341, Claude Code can stop before it continues a session that another account started.
