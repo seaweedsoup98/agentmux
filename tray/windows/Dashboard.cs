@@ -217,10 +217,11 @@ namespace AgentMux.Tray
                     var color = w.Color(stale || w.Spare(pools));
                     int indent = Again(i) ? _look.Width(Pool(w), _look.Text) : 0;
                     Ui.Text(g, Again(i) ? w.Label : Pool(w) + w.Label, _look.Text, new Rectangle(left + indent, y, label, line), Ui.Muted);
-                    int reset = right - P(40), percent = reset - P(36);
+                    // Wide enough for a reset on another day, "Dec 24 16:26".
+                    int reset = right - _look.Width("Sep 30 00:00", _look.Text), percent = reset - P(40);
                     Ui.Bar(g, new Rectangle(left + label, y + P(7), Math.Max(P(10), percent - P(4) - left - label), P(4)), w.Left, color);
                     Ui.Text(g, w.Left.HasValue ? w.Percent : "reset", _look.Text, new Rectangle(percent, y, P(34), line), color, right: true);
-                    Ui.Text(g, TrayModel.FormatReset(w.ResetsAt) ?? "", _look.Text, new Rectangle(reset, y, P(40), line), Ui.Muted, right: true);
+                    Ui.Text(g, w.Reset ?? "", _look.Text, new Rectangle(reset, y, right - reset, line), Ui.Muted, right: true);
                 }
                 if (reading) left += P(20);
                 if (note != null) Ui.Text(g, note, _look.Text, new Rectangle(left, y, right - left - (hint?.Action == null ? 0 : P(70)), line), Ui.Muted);

@@ -26,10 +26,14 @@ const agyPools = [pool('gemini', 'Gemini', '5h', 15), pool('gemini', 'Gemini', '
 
 // Every state a login can be in. None of them exists.
 const day = 24 * 3600e3, at = ms => new Date(Date.now() + ms).toISOString();
+// A reset on another day is shown to the minute, in local time: "Dec 24 16:26".
+const weekReset = new Date(Math.ceil((Date.now() + 3 * day) / 60e3) * 60e3);
+const two = n => String(n).padStart(2, '0');
+const weekResetText = weekReset.toLocaleString('en-US', { month: 'short' }) + ' ' + weekReset.getDate() + ' ' + two(weekReset.getHours()) + ':' + two(weekReset.getMinutes());
 const logins = {
   codex: [
     { id: 'default', email: 'app@example.invalid', selected: false, status: 'ready' },
-    { id: 'chatgpt-1', email: 'one@example.invalid', selected: true, status: 'ready', usage: { observedAt: at(0), windows: [{ label: '5h', usedPercent: 84 }, { label: 'Week', usedPercent: 97 }] } },
+    { id: 'chatgpt-1', email: 'one@example.invalid', selected: true, status: 'ready', usage: { observedAt: at(0), windows: [{ label: '5h', usedPercent: 84 }, { label: 'Week', usedPercent: 97, resetsAt: weekReset.toISOString() }] } },
     { id: 'chatgpt-2', email: 'two@example.invalid', selected: false, status: 'ready', usage: { observedAt: at(-30 * day), windows: [{ label: 'Week', usedPercent: 40 }, { label: '5h', status: 'reset' }] } },
   ],
   claude: [
@@ -44,7 +48,7 @@ const logins = {
 const offered = [
   // Every login of an agent shows the same limits. One that a login did not report is shown as missing.
   'codex default name=app@example.invalid note= usage=Usage unknown columns= offers=Use',
-  'codex chatgpt-1 [current] name=one@example.invalid note= usage=5h 16% left · Week 3% left columns=5h,Week offers=',
+  'codex chatgpt-1 [current] name=one@example.invalid note= usage=5h 16% left · Week 3% left (resets ' + weekResetText + ') columns=5h,Week offers=',
   'codex chatgpt-2 name=two@example.invalid note=seen 30d 0h ago usage=5h reset · Week 60% left · seen 30d 0h ago columns=5h,Week offers=Use,Remove',
   // AgentMux signs only its own logins in again, and never removes the agent's own one or the one in use.
   'claude default name=code@example.invalid note=Sign-in expires in 3 days usage=Usage unknown columns= offers=Use',

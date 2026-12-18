@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The tray shows when each limit resets, to the minute: "16:26" today, "Dec 24 16:26" on another day. The panel showed only the date for a later day. The Agents page now shows it under each login's limits too, and showed none there before.
+
 ## 0.10.0
 
 - The tray no longer announces failed jobs you have already seen. A job that failed in the last 24 hours is unread until the Jobs tab shows it; a blue dot marks it there, and **Mark all read** reads them all. Each job shows its status as a symbol (✓ done, ⓧ failed, ⊘ blocked) instead of a colored dot, so the two do not look alike. The panel's failure alert counts only the unread ones ("2 unread failed jobs"), its **View** opens the newest of them, and **×** reads them all. This is kept after the tray restarts, and the Jobs tab still lists every failure.
