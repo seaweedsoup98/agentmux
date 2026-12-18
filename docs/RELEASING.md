@@ -87,13 +87,17 @@ package.json version change on main
   -> check/test/build/release validation
   -> npm registry version check
   -> npm publish through Trusted Publishing
+  -> wait until npm serves the version and its tarball (up to 20 minutes)
   -> annotated tag v<x.y.z> and GitHub release "AgentMux <x.y.z>" from CHANGELOG.md
   -> MCP Registry entry io.github.seaweedsoup98/agentmux from server.json (GitHub OIDC)
 ```
 
-No workflow button or npm login is required. If the tag, release or registry step fails after
-npm published, run the workflow again: it skips the npm publish and creates only what
-is missing.
+No workflow button or npm login is required. npm processes a new version for a few minutes
+before it serves it (0.9.0: 9 minutes until its tarball), so the workflow waits for it
+(`scripts/wait-for-npm.mjs`) before the steps that read it from npm. If the wait, tag, release
+or registry step fails after npm published, run the workflow again: it skips the npm publish
+and creates only what is missing. A re-run while npm still processes the version finds no
+version, tries to publish it again, and goes on to the wait when npm answers that it has it.
 
 ## Version release checklist
 

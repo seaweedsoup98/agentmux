@@ -40,6 +40,9 @@ jobs:
   publish:
     needs: tray
     runs-on: ubuntu-latest
+    env:
+      # npm keeps what it reads for 5 minutes; the release steps need what npm has now.
+      NPM_CONFIG_PREFER_ONLINE: 'true'
     permissions:
       # write: push the release tag and create the GitHub release.
       contents: write
@@ -108,7 +111,22 @@ jobs:
 
       - name: Publish with npm trusted publishing
         if: ${{ steps.release.outputs.published == 'false' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
-        run: npm publish
+        shell: bash
+        run: |
+          set -o pipefail
+          if npm publish 2>&1 | tee publish.log; then exit 0; fi
+          # A re-run while npm still processes the version: the check above found no version, but npm has it.
+          if grep -q 'cannot publish over the previously published version' publish.log; then
+            echo "::notice::npm already has this version and is still processing it. The next step waits for it."
+            exit 0
+          fi
+          exit 1
+
+      # npm serves a new version only after it has processed it, a few minutes after the publish.
+      # The steps below read the version from npm.
+      - name: Wait until npm serves the version
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+        run: node scripts/wait-for-npm.mjs "${{ steps.release.outputs.version }}" --minutes 20
 
       - name: Tag the release and create its GitHub release
         if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
