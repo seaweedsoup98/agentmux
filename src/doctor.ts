@@ -337,7 +337,8 @@ async function advertisedCapabilities(provider: ProviderName, executable: string
   const recognized = result.exitCode === 0 && !result.timedOut && /^[ \t]*(?:usage(?: of [^\r\n]+)?|options|flags):/im.test(output);
   const flags = provider === 'codex' ? { headless: '--json', stream_json: '--json', sandbox: '--sandbox', resume: 'resume' }
     : provider === 'claude' ? { headless: '--print', stream_json: '--output-format', sandbox: '--permission-mode', resume: '--resume',
-      ...(output.includes('--input-format') && output.includes('stream-json') ? { stream_input: '--input-format' } : {}) }
+      ...(output.includes('--input-format') && output.includes('stream-json') ? { stream_input: '--input-format' } : {}),
+      ...(output.includes('--allow-account-switch') ? { account_switch: '--allow-account-switch' } : {}) }
     : { headless: '--print', stdin_prompt: '--input-format', stream_json: '--output-format', sandbox: '--sandbox', resume: '--conversation' };
   return Object.fromEntries(Object.entries(flags).map(([name, token]) => [
     name, !recognized ? 'unknown' : output.includes(token) ? 'advertised' : 'not_advertised',

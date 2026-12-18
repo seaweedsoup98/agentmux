@@ -21,11 +21,12 @@ const FAKE_CLAUDE = [
   '#!/usr/bin/env node',
   "const fs = require('node:fs'), path = require('node:path'), args = process.argv.slice(2), dir = process.env.CLAUDE_CONFIG_DIR;",
   "if (args[0] === '--version') { console.log('2.1.347 (Claude Code)'); process.exit(0); }",
-  "if (args.includes('--help')) { console.log('Usage: --print --output-format --permission-mode --resume'); process.exit(0); }",
+  "if (args.includes('--help')) { console.log('Usage: --print --output-format --permission-mode --resume' + (process.env.FAKE_CLAUDE_OLD ? '' : ' --allow-account-switch')); process.exit(0); }",
   "const loginFile = path.join(dir, 'fake-login'), email = fs.existsSync(loginFile) ? fs.readFileSync(loginFile, 'utf8').trim() : undefined;",
   "fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ dir, args }) + '\\n');",
   "if (args[0] === 'auth' && args[1] === 'status') {",
-  "  console.log(JSON.stringify(email ? { loggedIn: true, authMethod: 'claude.ai', email, orgId: 'org-1', subscriptionType: 'max', loginExpiresAt: '2099-01-01T00:00:00Z' } : { loggedIn: false }));",
+  "  console.log(JSON.stringify(email ? { loggedIn: true, authMethod: 'claude.ai', email, orgId: 'org-1', subscriptionType: 'max', loginExpiresAt: '2099-01-01T00:00:00Z',",
+  "    ...(process.env.FAKE_CLAUDE_KEY ? { apiKeySource: 'apiKeyHelper' } : {}) } : { loggedIn: false }));",
   '  process.exit(email ? 0 : 1);',
   '}',
   "if (args[0] === 'auth' && args[1] === 'login') {",
@@ -50,6 +51,10 @@ const FAKE_CLAUDE = [
   "  if (!email) { console.log(JSON.stringify({ type: 'result', subtype: 'error', is_error: true, result: 'Not logged in · Please run /login' })); process.exit(1); }",
   "  const i = args.indexOf('--resume'), id = i < 0 ? 'session-1' : args[i + 1], file = path.join(dir, 'projects', 'repo', id + '.jsonl');",
   "  if (i >= 0 && !fs.existsSync(file)) { console.error('No conversation found with session ID: ' + id); process.exit(1); }",
+  // Since 2.1.341: a session another account started is not continued unless told to. Older ones do not know the option.
+  "  const allowed = args.includes('--allow-account-switch');",
+  "  if (process.env.FAKE_CLAUDE_OLD) { if (allowed) { console.error('error: unknown option --allow-account-switch'); process.exit(1); } }",
+  "  else if (i >= 0 && !allowed && fs.readFileSync(file, 'utf8').split('\\n')[0] !== email) { console.error('This session was started with another account.'); process.exit(1); }",
   "  fs.mkdirSync(path.dirname(file), { recursive: true }); fs.appendFileSync(file, email + '\\n');",
   "  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: id }));",
   "  console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour', utilization: percent / 100, resetsAt: " + RESET + ' } }));',
@@ -278,6 +283,60 @@ test('a Claude worker continues its session under the account switched to, and t
     const four = await wait((await manager.recover({ jobId: three.id, mode: 'retry' })).job.id);
     assert.equal(four.status, 'succeeded', four.error);
     assert.equal(four.nativeSessionId, one.nativeSessionId);
+  } finally {
+    await manager.shutdown();
+  }
+}));
+
+test('a Claude worker goes on after every account change, and only an account chosen in AgentMux may continue another one\'s session', () => withLogins(async ({ home, store, browser, calls, executable, root }) => {
+  const deps = { ...claudeAccountDeps(executable), store, home, env: process.env };
+  await browser('b@example.invalid');
+  await enrollClaude(deps, quiet);
+  const turns = async () => (await calls()).filter((c) => c.args.includes('-p') && !c.args.includes('--input-format'))
+    .map((c) => c.args.includes('--allow-account-switch'));
+  const manager = await AgentManager.create(store, undefined);
+  try {
+    const wait = async (id: string) => (await manager.wait([id], 20_000)).jobs[0];
+    const first = await manager.spawn({ provider: 'claude', cwd: join(root, 'repo'), prompt: 'one', access: 'read-only', workspace: 'shared' });
+    assert.equal((await wait(first.job.id)).status, 'succeeded');
+    const send = async (prompt: string) => {
+      const job = await wait((await manager.send(first.agent.id, prompt)).id);
+      assert.equal(job.status, 'succeeded', job.error);
+      return job;
+    };
+    await send('two');
+    assert.deepEqual(await turns(), [false, false], 'no account was ever chosen');
+    await switchClaude(deps, 'claude-1');
+    await send('three');
+    await switchClaude(deps, 'default');
+    const back = await send('four');
+    assert.deepEqual(await turns(), [false, false, true, true]);
+    assert.equal(back.response, ['a', 'a', 'b', 'a'].map((x) => x + '@example.invalid').join(','), 'one conversation throughout');
+
+    // With an API key in the settings, a turn may be billed to it: Claude Code's own check stays on.
+    process.env.FAKE_CLAUDE_KEY = '1';
+    await switchClaude(deps, 'claude-1');
+    assert.equal((await wait((await manager.send(first.agent.id, 'five')).id)).status, 'failed');
+    assert.deepEqual((await turns()).slice(4), [false]);
+  } finally {
+    await manager.shutdown();
+  }
+}));
+
+test('a Claude Code without the account-switch option is not given it', () => withLogins(async ({ home, store, browser, executable, root }) => {
+  process.env.FAKE_CLAUDE_OLD = '1';
+  const deps = { ...claudeAccountDeps(executable), store, home, env: process.env };
+  await browser('b@example.invalid');
+  await enrollClaude(deps, quiet);
+  const manager = await AgentManager.create(store, undefined);
+  try {
+    const wait = async (id: string) => (await manager.wait([id], 20_000)).jobs[0];
+    const first = await manager.spawn({ provider: 'claude', cwd: join(root, 'repo'), prompt: 'one', access: 'read-only', workspace: 'shared' });
+    assert.equal((await wait(first.job.id)).status, 'succeeded');
+    await switchClaude(deps, 'claude-1');
+    const two = await wait((await manager.send(first.agent.id, 'two')).id);
+    assert.equal(two.status, 'succeeded', two.error);
+    assert.equal(two.response, 'a@example.invalid,b@example.invalid');
   } finally {
     await manager.shutdown();
   }

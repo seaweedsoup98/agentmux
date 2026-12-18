@@ -121,9 +121,10 @@ export async function readCodexLoginUsage(executable: string, env: NodeJS.Proces
   return {...codexLogin(account), ...(snapshot ? {snapshot} : {note})};
 }
 
-/** `loginExpiresAt` (Claude): when the sign-in itself lapses and Claude Code asks for a new one. */
+/** `loginExpiresAt` (Claude): when the sign-in itself lapses and Claude Code asks for a new one.
+ * `apiKey` (Claude): an API key is set as well, so a turn may be billed to it instead of the plan. */
 export async function readSubscriptionIdentity(provider: ProviderName, executable: string, env: NodeJS.ProcessEnv): Promise<SubscriptionLogin & {
-  organization?: string; loginExpiresAt?: string;
+  organization?: string; loginExpiresAt?: string; apiKey?: true;
 }> {
   if (provider === 'codex') return codexLogin((await readCodexMetadata(executable, 'identity', 8_000, homedir(), env)).account);
   if (provider === 'claude') {
@@ -135,6 +136,7 @@ export async function readSubscriptionIdentity(provider: ProviderName, executabl
     const expires = typeof a.loginExpiresAt === 'string' ? Date.parse(a.loginExpiresAt) : NaN;
     return {state:'ready', identity:a.email.trim().toLowerCase(), plan:typeof a.subscriptionType === 'string' ? a.subscriptionType : undefined,
       organization:typeof a.orgId === 'string' ? a.orgId : undefined,
+      ...(a.apiKeySource && a.apiKeySource !== 'none' ? {apiKey:true as const} : {}),
       ...(Number.isFinite(expires) ? {loginExpiresAt:new Date(expires).toISOString()} : {})};
   }
   if (provider === 'antigravity') {
