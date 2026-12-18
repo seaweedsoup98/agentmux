@@ -429,6 +429,9 @@ namespace AgentMux.Tray
             if (shown == _loginsShown) return;
             _loginsShown = shown;
             foreach (var row in _logins.Controls.OfType<LoginRow>().ToList()) row.Dispose();
+            foreach (var header in _logins.Controls.OfType<LoginHeader>().ToList()) header.Dispose();
+            // The limits' names once, above the logins that show them.
+            if (columns.Count > 0 && logins.Any(l => l.Windows.Count > 0)) _logins.Controls.Add(new LoginHeader(_look, columns, _pools));
             foreach (var login in logins)
             {
                 var row = new LoginRow(_look, Kind, login, ready, _pools, columns, Waiting(login));
@@ -650,9 +653,14 @@ namespace AgentMux.Tray
             if (_loginError != null) edge = _loginDetails.Left - pad;
             Put(_loginNote, start, P(4), edge - start, P(30));
             int bottom = P(UiCard.Head);
+            foreach (var header in _logins.Controls.OfType<LoginHeader>())
+            {
+                header.SetBounds(P(1), bottom, width - P(2), P(header.Tall));
+                bottom = header.Bottom;
+            }
             foreach (var login in _logins.Controls.OfType<LoginRow>())
             {
-                login.SetBounds(P(1), bottom, width - P(2), P(login.Tall));
+                login.SetBounds(P(1), bottom, width - P(2), P(LoginGrid.Row));
                 bottom = login.Bottom;
             }
             _logins.SetBounds(0, y, width, bottom + P(5));
@@ -750,6 +758,72 @@ namespace AgentMux.Tray
         }
     }
 
+    /// <summary>Where the login table puts its columns, in the header and in every row alike: the name, a cell for
+    /// each limit, then the action. Sizes are at 96 DPI.</summary>
+    internal static class LoginGrid
+    {
+        public const int Pad = 13, Names = 230, Action = 84, Gap = 16, Row = 52;
+
+        /// <summary>Each cell's left edge, and the width they share, in a row or header this wide.</summary>
+        public static int[] Cells(Look look, int width, int count, out int each)
+        {
+            int left = Left(look), right = width - look.P(Pad + Action + 20), gap = look.P(Gap);
+            each = count == 0 ? 0 : Math.Max(look.P(40), (right - left - gap * (count - 1)) / count);
+            var cells = new int[count];
+            for (int i = 0; i < count; i++) cells[i] = left + i * (each + gap);
+            return cells;
+        }
+
+        public static int Left(Look look) => look.P(Pad + Names + Gap);
+
+        /// <summary>Where the longest one fits, a cell says "52% · Dec 22 12:00" on one line with a bar under it;
+        /// otherwise the share and the reset on two lines. Cells of one width say it alike, in every row.</summary>
+        public static bool Wide(Look look, int each) =>
+            look.Width("100%", look.Bold) + look.P(6) + look.Width("· Sep 30 00:00", look.Small) <= each;
+
+        /// <summary>"5 hours", "Week": the pool, if any, stands once above its limits.</summary>
+        public static string Title(PlanWindow w) => w.Label == "5h" ? "5 hours" : w.Label;
+    }
+
+    /// <summary>The limits' names, once above the logins.</summary>
+    internal sealed class LoginHeader : UiPanel
+    {
+        private readonly Func<Look> _look;
+        private readonly List<PlanWindow> _columns;
+        private readonly ICollection<string> _pools;
+
+        public LoginHeader(Func<Look> look, List<PlanWindow> columns, ICollection<string> pools) : base(Color.White)
+        {
+            _look = look;
+            _columns = columns;
+            _pools = pools;
+            AccessibleName = "Limits: " + string.Join("; ", columns.Select(w => w.LongName));
+        }
+
+        /// <summary>The header's height at 96 DPI: a second line for the pools' names, where there are pools.</summary>
+        public int Tall => _columns.Any(w => w.Pool != null) ? 44 : 26;
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var look = _look();
+            var cells = LoginGrid.Cells(look, Width, _columns.Count, out var each);
+            bool pooled = Tall > 26;
+            int line = look.P(18), top = pooled ? look.P(22) : 0;
+            for (int i = 0; i < _columns.Count; i++)
+            {
+                var w = _columns[i];
+                var color = w.Spare(_pools) ? Ui.Off : Ui.Muted;
+                if (pooled && w.Pool != null && (i == 0 || _columns[i - 1].Pool != w.Pool))
+                {
+                    int span = _columns.Skip(i).TakeWhile(c => c.Pool == w.Pool).Count();
+                    Ui.Text(e.Graphics, w.Pool, look.Small, new Rectangle(cells[i], look.P(4), span * each + (span - 1) * look.P(LoginGrid.Gap), line), color);
+                }
+                Ui.Text(e.Graphics, LoginGrid.Title(w), look.Small, new Rectangle(cells[i], top, each, pooled ? line : Height), color);
+            }
+        }
+    }
+
     /// <summary>One saved login: who it is, what is left of its plan, and what can be done with it.</summary>
     internal sealed class LoginRow : UiPanel
     {
@@ -777,7 +851,6 @@ namespace AgentMux.Tray
             _noteColor = warning == null ? Ui.Muted : Ui.Amber;
             _state = waiting || login.Windows.Count > 0 ? null : login.SignedOut ? "Sign in to see usage" : "Usage not available";
             _columns = waiting || _state != null ? new List<PlanWindow>() : columns;
-            Tall = _columns.Count == 0 ? Short : Stacked ? 12 + Lines * 32 : 62;
             if (waiting) Controls.Add(_wait = new UiSpinner { BackColor = Color.White });
 
             UiButton Button(string text, ButtonStyle style, Action click)
@@ -794,50 +867,28 @@ namespace AgentMux.Tray
             AccessibleName = _name + (_note == "" ? "" : ", " + _note) + ", " + (waiting ? "Reading usage" : login.Usage) + (login.Selected ? ", current" : "");
         }
 
-        /// <summary>The row's height at 96 DPI. Each limit has its reset under it, so a row with limits is taller.</summary>
-        public readonly int Tall;
-        private const int Short = 52;
-        /// <summary>More than three limits of several pools: a column for each pool, its limits under each other.</summary>
-        private bool Stacked
-        {
-            get
-            {
-                var pools = _columns.GroupBy(w => w.Pool).ToList();
-                return _columns.Count > 3 && pools.Count > 1 && pools.All(p => p.Key != null && p.Count() <= 2);
-            }
-        }
-        private int Lines => _columns.GroupBy(w => w.Pool).Max(p => p.Count());
-        /// <summary>"resets Dec 24 16:26", or only the time where the longest one would not fit. Columns of one width
-        /// say it alike, in every row.</summary>
-        private string ResetText(PlanWindow w, int width) =>
-            w.Reset == null ? null : _look().Width("resets Sep 30 00:00", _look().Small) <= width ? "resets " + w.Reset : w.Reset;
-
-        /// <summary>Name, note and buttons stay in the middle of a taller row.</summary>
-        private int Shift => _look().P((Tall - Short) / 2.0);
-
         public string Describe() => _login.Id + (_login.Selected ? " [current]" : "") + " name=" + _name + " note=" + _note +
             " usage=" + (_wait != null ? "reading" : _login.Usage) + " columns=" + string.Join(",", _columns.Select(w => w.Name)) +
             (_login.Windows.Any(w => w.Spare(_pools)) ? " gray=" + string.Join(",", _login.Windows.Where(w => w.Spare(_pools)).Select(w => w.Name)) : "") +
             " offers=" + string.Join(",", new[] { _use, _again, _remove }.Where(b => b != null).Select(b => b.Text));
 
         // The row is inside the card's 1 px edge.
-        private int Pad => _look().P(13);
-        private int ActLeft => Width - Pad - _look().P(84);
-        private int BarsLeft => ActLeft - _look().P(22 + 372);
+        private int Pad => _look().P(LoginGrid.Pad);
+        private int ActLeft => Width - Pad - _look().P(LoginGrid.Action);
+        /// <summary>The name has its column to itself; the note, Sign in again and Remove stand under it.</summary>
+        private bool Second => _note != "" || _again != null || _remove != null;
+        private int NameTop => _look().P(Second ? 6 : 16);
 
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
             var look = _look();
-            _use?.SetBounds(ActLeft, Shift + look.P(11), look.P(84), look.P(30));
-            _wait?.SetBounds(BarsLeft, Shift + look.P(18), look.P(16), look.P(16));
-            _remove?.SetBounds(Pad + NameWidth + look.P(10), NameTop, _remove.Fit(), look.P(20));
-            _again?.SetBounds(Pad + look.Width(_note, look.Small) + look.P(10), Shift + look.P(26), _again.Fit(), look.P(20));
+            _use?.SetBounds(ActLeft, look.P(11), look.P(84), look.P(30));
+            _wait?.SetBounds(LoginGrid.Left(look), look.P(18), look.P(16), look.P(16));
+            int x = Pad + (_note == "" ? 0 : look.Width(_note, look.Small) + look.P(10));
+            if (_again != null) { _again.SetBounds(x, look.P(26), _again.Fit(), look.P(20)); x = _again.Right + look.P(10); }
+            _remove?.SetBounds(x, look.P(26), _remove.Fit(), look.P(20));
         }
-
-        private int NameTop => Shift + _look().P(_note == "" ? 16 : 6);
-        /// <summary>What the name takes, and leaves for Remove.</summary>
-        private int NameWidth => Math.Min(_look().Width(_name, _look().Bold), BarsLeft - _look().P(16) - Pad - (_remove == null ? 0 : _remove.Fit() + _look().P(10)));
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -846,45 +897,32 @@ namespace AgentMux.Tray
             var g = e.Graphics;
             int P(double n) => look.P(n);
             if (Top > P(UiCard.Head)) using (var line = new SolidBrush(Ui.Line)) g.FillRectangle(line, 0, 0, Width, P(1));
-            Ui.Text(g, _name, look.Bold, new Rectangle(Pad, NameTop, NameWidth, P(20)), Ui.Ink);
-            Ui.Text(g, _note, look.Small, new Rectangle(Pad, Shift + P(26), BarsLeft - P(16) - Pad, P(20)), _noteColor);
+            int names = P(LoginGrid.Names);
+            Ui.Text(g, _name, look.Bold, new Rectangle(Pad, NameTop, names, P(20)), Ui.Ink);
+            Ui.Text(g, _note, look.Small, new Rectangle(Pad, P(26), names, P(20)), _noteColor);
+            if (_state != null) Ui.Text(g, _state, look.Small, new Rectangle(LoginGrid.Left(look), 0, ActLeft - LoginGrid.Left(look), Height), Ui.Muted);
 
-            int wide = P(372), gap = P(20);
-            if (_state != null) Ui.Text(g, _state, look.Small, new Rectangle(BarsLeft, 0, wide, Height), Ui.Muted);
-            // The limits stand side by side. More than three of several pools: a column for each pool, its limits under each other.
-            var pools = _columns.GroupBy(w => w.Pool).ToList();
-            bool stacked = Stacked;
-            int count = stacked ? pools.Count : _columns.Count, each = count == 0 ? 0 : (wide - gap * (count - 1)) / count;
+            var cells = LoginGrid.Cells(look, Width, _columns.Count, out var each);
+            bool wide = LoginGrid.Wide(look, each);
             for (int i = 0; i < _columns.Count; i++)
             {
                 var column = _columns[i];
                 var w = _login.Windows.FirstOrDefault(column.Same) ?? new PlanWindow { Pool = column.Pool, PoolId = column.PoolId, Label = column.Label, Missing = true };
                 var percent = w.Left.HasValue || w.Missing ? w.Percent : "reset";
                 var color = w.Color(_login.Seen != null || w.Spare(_pools));
-                var period = w.Label == "Week" ? "wk" : w.Label;
-                if (stacked)
+                int x = cells[i];
+                if (wide)
                 {
-                    // The bars are equally long: the pools' names take what they need.
-                    int Name(IGrouping<string, PlanWindow> p) => look.Width(p.Key, look.Small) + P(6);
-                    int span = P(22), share = P(36), bar = Math.Max(P(8), (wide - gap * (count - 1) - pools.Sum(Name)) / count - span - share);
-                    // Each limit takes two lines: its bar, then when it resets.
-                    int pool = pools.FindIndex(p => p.Key == w.Pool), line = pools[pool].ToList().IndexOf(column), high = P(16);
-                    int left = BarsLeft + pools.Take(pool).Sum(p => Name(p) + span + bar + share + gap), top = (Height - Lines * 2 * high) / 2 + line * 2 * high;
-                    if (line == 0) Ui.Text(g, w.Pool, look.Small, new Rectangle(left, top, Name(pools[pool]), high), Ui.Muted);
-                    left += Name(pools[pool]);
-                    Ui.Text(g, period, look.Small, new Rectangle(left, top, span, high), Ui.Muted);
-                    Ui.Bar(g, new Rectangle(left + span, top + P(7), bar, P(5)), w.Left, color);
-                    Ui.Text(g, percent, look.Small, new Rectangle(left + span + bar, top, share, high), color, right: true);
-                    // Under the period and the bar: what the pool's name takes on the first line is free here.
-                    if (w.Reset != null) Ui.Text(g, ResetText(w, span + bar + share), look.Small, new Rectangle(left, top + high, span + bar + share, high), Ui.Muted, right: true);
-                    continue;
+                    int share = look.Width(percent, look.Bold);
+                    Ui.Text(g, percent, look.Bold, new Rectangle(x, P(8), each, P(20)), color);
+                    if (w.Reset != null) Ui.Text(g, "· " + w.Reset, look.Small, new Rectangle(x + share + P(6), P(8), each - share - P(6), P(20)), Ui.Muted);
+                    Ui.Bar(g, new Rectangle(x, P(32), each, P(4)), w.Left, color);
                 }
-                int x = BarsLeft + i * (each + gap);
-                var name = w.Pool == null ? w.LongName : pools.First(p => p.Key == w.Pool).Count() == 1 ? w.Pool : w.Pool + " " + period;
-                Ui.Text(g, name, look.Small, new Rectangle(x, P(8), each - look.Width(percent, look.Small) - P(4), P(18)), Ui.Muted);
-                Ui.Text(g, percent, look.Small, new Rectangle(x, P(8), each, P(18)), color, right: true);
-                Ui.Bar(g, new Rectangle(x, P(29), each, P(6)), w.Left, color);
-                if (w.Reset != null) Ui.Text(g, ResetText(w, each), look.Small, new Rectangle(x, P(38), each, P(18)), Ui.Muted);
+                else
+                {
+                    Ui.Text(g, percent, look.Bold, new Rectangle(x, P(6), each, P(20)), color);
+                    if (w.Reset != null) Ui.Text(g, w.Reset, look.Small, new Rectangle(x, P(26), each, P(20)), Ui.Muted);
+                }
             }
             if (_use == null) TextRenderer.DrawText(g, "Current", look.Bold, new Rectangle(ActLeft, 0, P(84), Height),
                 _login.SignedOut ? Ui.Amber : Ui.Green, Ui.Plain | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
