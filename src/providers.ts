@@ -291,6 +291,7 @@ const claude: ProviderAdapter = {
       '--verbose',
       '--resume',
       nativeSessionId,
+      ...(request.allowAccountSwitch ? ['--allow-account-switch'] : []),
       ...claudeMcpArgs(request),
       ...claudePermissionArgs(request.access, Boolean(request.mcpConfig)),
     ];

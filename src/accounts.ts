@@ -131,7 +131,7 @@ export async function nativeDefaultUsageScope(store: StateStore, profile: Accoun
   const login = await readSubscriptionIdentity(profile.provider, executable, loginEnv);
   if (!login.identity) return { state: login.state, plan: login.plan };
   const salt = (await store.load()).accountUsageSalt ?? await store.transaction(state => state.accountUsageSalt ??= randomUUID());
-  return { state: 'verified' as const, plan: login.plan, identity: login.identity, loginExpiresAt: login.loginExpiresAt,
+  return { state: 'verified' as const, plan: login.plan, identity: login.identity, loginExpiresAt: login.loginExpiresAt, apiKey: login.apiKey,
     scope: nativeLoginScope(salt, profile, env, login.identity, login.organization) };
 }
 

@@ -458,6 +458,7 @@ export class JobRuntime {
         prompt: (canceledNote ?? '') + prompt, cwd: selected.cwd, model: probe.model, effort: selected.effort, access: selected.access,
         ...(selected.orchestrator ? { orchestrator: selected.orchestrator } : {}),
         ...(mcpConfig ? { mcpConfig } : {}),
+        ...(probe.claudeAccountSwitch ? { allowAccountSwitch: true } : {}),
       };
       const command = firstRun ? provider.start(runRequest) : provider.resume(runRequest,selected.nativeSessionId as string);
       command.command = probe.executable!;
@@ -710,7 +711,7 @@ export class JobRuntime {
 
   private async preflight(agent: AgentSession, refreshAuth: boolean, jobId: string): Promise<{
     env?: NodeJS.ProcessEnv; profile?: string; quotaProfile?: string; limitScope?: string; executable?: string; model?: string; authMethod?: 'subscription'|'api'|'unknown'; failure?: ProviderFailure; version?: string;
-    codexLogin?: string; claudeStreamInput?: boolean; claudeLogin?: string; agyLogin?: string;
+    codexLogin?: string; claudeStreamInput?: boolean; claudeLogin?: string; claudeAccountSwitch?: boolean; agyLogin?: string;
   }> {
     const state=await this.readBeforeLaunch();
     const account = selectAccount(state, agent.provider, agent.accountId ?? DEFAULT_ACCOUNT);
@@ -729,9 +730,12 @@ export class JobRuntime {
     // An AgentMux Claude login has a config folder of its own, but shares its conversations with the
     // Claude Code login, so the session profile is the same.
     let claudeLogin: string | undefined;
+    // Once an account was chosen in AgentMux, a session may have been started by another one.
+    let claudeChosen = false;
     if (agent.provider === 'claude' && account.kind === 'default') {
       try { claudeLogin = await selectedClaudeLogin(dirname(this.store.path)); }
       catch (error) { return {profile,failure:makeFailure('AUTH_REQUIRED','preflight','runtime',(error as Error).message)}; }
+      claudeChosen = claudeLogin !== undefined;
       if (claudeLogin === DEFAULT_LOGIN) claudeLogin = undefined;
     }
     // An AGY login AgentMux added runs in a user folder of its own, but shares its conversations with
@@ -823,6 +827,10 @@ export class JobRuntime {
     }
     return { env:turnEnv,profile,quotaProfile:observed?.scope,limitScope,executable:probe.health.executable,model,authMethod:probe.health.authMethod,version:probe.health.version,
       claudeStreamInput: agent.provider === 'claude' && probe.health.capabilities?.stream_input === 'advertised',
+      // Claude Code stops before it continues another account's session. The user chose this account
+      // in AgentMux, so it goes on, but never onto an API key, which is billed apart from the plan.
+      claudeAccountSwitch: claudeChosen && probe.health.capabilities?.account_switch === 'advertised' &&
+        observed?.state === 'verified' && !observed.apiKey,
       ...(codexLogin ? {codexLogin} : {}), ...(claudeLogin ? {claudeLogin} : {}), ...(agyOther ? {agyLogin: agyOther} : {}) };
   }
 
