@@ -17,9 +17,12 @@ namespace AgentMux.Tray
         private static readonly TimeSpan MenuUsageInterval = TimeSpan.FromMinutes(2);
         private Dashboard _panel;
         private MainForm _main;
-        /// <summary>Alerts the user dismissed, hidden at once and until the snapshot leaves them out itself.</summary>
-        private readonly HashSet<string> _dismissed = new HashSet<string>();
-        private Task _dismissing = Task.CompletedTask;
+        /// <summary>Alerts the user dismissed and failed jobs the user read, at once and until the snapshot says so itself.</summary>
+        private readonly HashSet<string> _dismissed = new HashSet<string>(), _read = new HashSet<string>();
+        /// <summary>Update alerts of agents this tray just updated: the snapshot reads versions again within 30 seconds.</summary>
+        private readonly HashSet<string> _updated = new HashSet<string>();
+        /// <summary>`tray dismiss` and `tray read`, one at a time, so that none is lost.</summary>
+        private Task _remember = Task.CompletedTask;
         private readonly ContextMenuStrip _menu = new ContextMenuStrip();
         private readonly ToolStripMenuItem _startup = new ToolStripMenuItem("Start with Windows");
         private readonly ToolStripMenuItem _update = new ToolStripMenuItem();
@@ -75,7 +78,7 @@ namespace AgentMux.Tray
             _update.Click += async (s,e) => await UpdateAsync();
             _startup.Click += (s,e) => ToggleAutostart();
             _menu.Items.AddRange(new ToolStripItem[] { _refresh, _update, new ToolStripSeparator(), _startup });
-            _menu.Items.Add("Quit", null, (s,e) => ExitThread());
+            _menu.Items.Add("Quit", null, (s,e) => Quit());
             _menu.Opening += (s,e) => SyncAutostartInMenu();
 
             _icon = new NotifyIcon
@@ -188,10 +191,10 @@ namespace AgentMux.Tray
                         form.Show();
                         if (form is MainForm main)
                         {
-                            if (name == "jobs") await main.SmokeJobs().Check(report, J.Str(Snapshot, "smokeCancel"));
+                            if (name == "jobs") await main.SmokeJobs().Check(report, J.Str(Snapshot, "smokeCancel"), J.Bool(Snapshot, "smokeReadAll"));
                             else await CheckAgents(main, report);
                         }
-                        if (form is Dashboard panel) await panel.Check(report, J.Bool(Snapshot, "smokeDismiss"));
+                        if (form is Dashboard panel) await panel.Check(report, J.Bool(Snapshot, "smokeUpdateAll"), J.Bool(Snapshot, "smokeDismiss"));
                         await Task.Delay(250);
                         using (var bitmap = new Bitmap(form.Width, form.Height))
                         {
@@ -214,7 +217,7 @@ namespace AgentMux.Tray
             ExitThread();
         }
 
-        /// <summary>Something is run or changed only when the snapshot names it (smokeConnect, smokeRead, smokeLogins, smokeSwitch, smokeSignIn, smokeCancel, smokeDismiss), which only
+        /// <summary>Something is run or changed only when the snapshot names it (smokeConnect, smokeRead, smokeLogins, smokeSwitch, smokeSignIn, smokeCancel, smokeDismiss, smokeReadAll, smokeUpdateAll), which only
         /// the fake CLI of scripts/verify-tray.mjs does: a smoke run against a real AgentMux changes nothing.</summary>
         private async Task CheckAgents(MainForm main, StringBuilder report)
         {
@@ -398,8 +401,8 @@ namespace AgentMux.Tray
             var running = (int)(J.Num(Snapshot, "summary", "running") ?? 0);
             var icon = StatusIcon();
             if (_icon.Icon != icon) _icon.Icon = icon;
-            _icon.Text = J.Clip("AgentMux — " + (Problem != null ? "Offline" : Snapshot == null ? "Checking…" :
-                running > 0 ? running + " running" : "Idle") +
+            _icon.Text = J.Clip("AgentMux — " + (Updating ?? (Problem != null ? "Offline" : Snapshot == null ? "Checking…" :
+                running > 0 ? running + " running" : "Idle")) +
                 (alerts.Count == 0 ? "" : " · " + J.Str(alerts[0], "title")), 62);
             _refresh.Enabled = CanRefresh;
             var version = TrayModel.AvailableUpdate(Snapshot);
@@ -499,34 +502,55 @@ namespace AgentMux.Tray
         public string Problem => LastError ?? _configWarning;
         /// <summary>What the tray lists and announces. A dismissed update is in the snapshot only for its agent's Update button.</summary>
         public List<Dictionary<string, object>> Alerts => J.List(Snapshot,"alerts")
-            .Where(a => !J.Bool(a,"dismissed") && !_dismissed.Contains(J.Str(a,"id")))
+            .Where(a => !J.Bool(a,"dismissed") && !_dismissed.Contains(J.Str(a,"id")) && !Updated(a))
             .OrderBy(a => J.Str(a,"level") == "error" ? 0 : J.Str(a,"level") == "action" ? 1 : 2).ToList();
+
+        public bool Updated(object alert) => _updated.Contains(J.Str(alert, "id"));
 
         public static bool IsFailure(object alert) => J.Str(alert, "id")?.StartsWith("failures:") == true;
 
         /// <summary>Failed jobs and updates can be dismissed. What still needs doing, such as a sign-in, goes away once it is done.</summary>
         public static bool CanDismiss(object alert) => IsFailure(alert) || J.Str(alert, "level") == "update";
 
-        public Task Dismissing => _dismissing;
+        public Task Remembering => _remember;
 
-        /// <summary>The user has seen these. AgentMux keeps that (`tray dismiss`): a failure is not announced again, only a
-        /// later one, and an update only in a newer version.</summary>
+        /// <summary>The user has seen these. AgentMux keeps that (`tray dismiss`): a failure alert marks every failed job in it
+        /// read, so only a later failure is announced, and an update is announced again only for a newer version.</summary>
         public void Dismiss(IEnumerable<Dictionary<string, object>> alerts)
         {
             var ids = new List<string>();
-            foreach (var alert in alerts.Where(CanDismiss))
+            foreach (var alert in alerts.Where(CanDismiss).ToList())
+            {
+                if (IsFailure(alert)) foreach (var job in J.List(Snapshot, "jobs").Where(j => J.Bool(j, "unread"))) _read.Add(J.Str(job, "id"));
                 if (J.Str(alert, "id") is string id && _dismissed.Add(id)) ids.Add(id);
-            if (ids.Count == 0) return;
+            }
             SyncView();
-            if (_cli != null) _dismissing = Remember(_dismissing, ids);
+            if (ids.Count > 0) Remember(new[] { "tray", "dismiss" }.Concat(ids).ToArray());
         }
 
-        /// <summary>One at a time, so that none is lost. An AgentMux without `tray dismiss` fails it: the alerts then stay
-        /// hidden only until the tray restarts.</summary>
-        private async Task Remember(Task before, List<string> ids)
+        /// <summary>A failed job the user has not opened in the Jobs tab, nor dismissed with the failure alert.</summary>
+        public bool IsUnread(object job) => J.Bool(job, "unread") && !_read.Contains(J.Str(job, "id"));
+
+        /// <summary>The Jobs tab showed this failed job: the failure alert counts the rest (`tray read`).</summary>
+        public void Read(string job)
         {
-            await before;
-            if (!_exiting) await _cli.RunAsync(TimeSpan.FromSeconds(30), new[] { "tray", "dismiss" }.Concat(ids).ToArray());
+            if (job != null && _read.Add(job)) Remember("tray", "read", job);
+        }
+
+        /// <summary>Mark all read in the Jobs tab: the same as dismissing the failure alert.</summary>
+        public void ReadAll() => Dismiss(J.List(Snapshot, "alerts").Where(IsFailure));
+
+        /// <summary>An AgentMux without the command fails it: what was read then stays so only until the tray restarts.</summary>
+        private void Remember(params string[] args)
+        {
+            if (_cli == null) return;
+            var before = _remember;
+            _remember = Run();
+            async Task Run()
+            {
+                await before;
+                if (!_exiting) await _cli.RunAsync(TimeSpan.FromSeconds(30), args);
+            }
         }
 
         public void Details(string title, string text) =>
@@ -541,20 +565,13 @@ namespace AgentMux.Tray
             try
             {
                 if (action == "agents") { OpenAgents(kind); return; }
-                if (IsFailure(alert))
-                {
-                    var job = J.Str(alert, "id").Substring("failures:".Length);
-                    Dismiss(new[] { alert });
-                    // The list has the newest jobs only.
-                    if (J.List(Snapshot, "jobs").Any(j => J.Str(j, "id") == job)) OpenJobs(job);
-                    else Details(J.Str(alert, "title"), J.Str(alert, "detail") ?? J.Str(alert, "title"));
-                    return;
-                }
+                // Opening the job reads it alone; the list has the newest jobs only.
+                if (action == "jobs" && args.Count > 0 && J.List(Snapshot, "jobs").Any(j => J.Str(j, "id") == args[0])) { OpenJobs(args[0]); return; }
                 if (action == "agentmux" && _cli != null)
                 {
                     if (args.SequenceEqual(new[]{"update"})) { await UpdateAsync(); return; }
-                    if (args.SequenceEqual(new[]{"setup"}) ||
-                        (TrayModel.Kinds.Contains(kind) && args.SequenceEqual(new[]{"agents","update",kind})))
+                    if (TrayModel.Kinds.Contains(kind) && args.SequenceEqual(new[]{"agents","update",kind})) { await UpdateAgents(new List<string> { kind }); return; }
+                    if (args.SequenceEqual(new[]{"setup"}))
                     {
                         if (!_cli.StartVisible(out var error, args.ToArray())) Details("Could not start AgentMux", error);
                         return;
@@ -607,6 +624,74 @@ namespace AgentMux.Tray
 
         // ------------------------------------------------------------------ actions
 
+        /// <summary>What an agent update in progress is doing, for the tooltip and the buttons; null when none runs.</summary>
+        public string Updating { get; private set; }
+        public bool CanUpdate => _cli != null && !_exiting && Updating == null && !_updateRunning;
+        public Task Updates { get; private set; } = Task.CompletedTask;
+        /// <summary>How the last agent update went, as its balloon or message said.</summary>
+        public string UpdateResult { get; private set; }
+
+        /// <summary>Update all in the panel: every update it shows. The agents one after another, without a window; then
+        /// AgentMux itself, whose update restarts this tray, so it asks first and runs in a window of its own.</summary>
+        public Task UpdateAll() => Updates = UpdateAllAsync();
+
+        private async Task UpdateAllAsync()
+        {
+            if (!CanUpdate) return;
+            var updates = Alerts.Where(a => J.Str(a, "level") == "update").ToList();
+            var kinds = updates.Select(a => J.Str(a, "agent"))
+                .Where(k => TrayModel.Kinds.Contains(k) && updates.Any(a => J.Strings(a, "action", "args").SequenceEqual(new[] { "agents", "update", k }))).Distinct().ToList();
+            if (kinds.Count > 0) await UpdateAgents(kinds);
+            if (!_exiting && updates.Any(a => J.Strings(a, "action", "args").SequenceEqual(new[] { "update" }))) await UpdateAsync();
+        }
+
+        /// <summary>Runs `agents update <kind...> --json` without a window: it updates one agent at a time. The tooltip and the
+        /// Update buttons say it runs; a balloon says how it went, or a message says why it did not.</summary>
+        private async Task UpdateAgents(List<string> kinds)
+        {
+            if (!CanUpdate) return;
+            var names = string.Join(" and ", kinds.Select(TrayModel.ShortLabel));
+            Updating = "Updating " + names + "…";
+            SyncView();
+            CliResult result;
+            try
+            {
+                // Each agent's updater may take 15 minutes, and its model list one more.
+                result = await _cli.RunAsync(TimeSpan.FromMinutes(17 * kinds.Count), new[] { "agents", "update" }.Concat(kinds).Concat(new[] { "--json" }).ToArray());
+            }
+            finally { Updating = null; }
+            if (_exiting) return;
+            var rows = J.List(result.Json, "agents");
+            if (rows.Count == 0 && J.Str(result.Json, "kind") != null) rows.Add(result.Json);
+            foreach (var row in rows.Where(r => J.Bool(r, "updated")))
+            {
+                var done = J.List(Snapshot, "alerts").FirstOrDefault(a => J.Str(a, "level") == "update" && J.Str(a, "agent") == J.Str(row, "kind"));
+                if (done != null) _updated.Add(J.Str(done, "id"));
+            }
+            var text = string.Join("\n\n", rows.Select(r => J.Str(r, "message")).Where(m => !string.IsNullOrEmpty(m)));
+            bool ok = rows.Count == kinds.Count && rows.All(r => J.Bool(r, "ok"));
+            if (!ok)
+            {
+                // The updater's own words say why; they are at the end of what it wrote.
+                var output = (result.Stderr ?? "").Trim();
+                if (rows.Count == 0) text = result.ErrorMessage;
+                else if (output.Length > 0) text += "\n\nOutput:\n" + (output.Length > 1500 ? "…" + output.Substring(output.Length - 1500) : output);
+            }
+            UpdateResult = (ok ? "Updated: " : "Not updated: ") + text;
+            SyncView();
+            if (ok) Balloon("AgentMux", text, ToolTipIcon.Info);
+            else if (_smokeLog == null) _dialogs.ShowMessage(null, "AgentMux — Update", "Could not update " + names, text, MessageBoxIcon.Warning);
+            await RefreshAsync();
+        }
+
+        /// <summary>An agent update that is stopped halfway can leave its CLI broken: quitting then asks first.</summary>
+        private void Quit()
+        {
+            if (Updating != null && !_dialogs.Confirm(null, "AgentMux", Updating + Environment.NewLine + Environment.NewLine +
+                "Quit anyway? An update stopped halfway can leave the agent's CLI broken.", "Quit", MessageBoxIcon.Warning)) return;
+            ExitThread();
+        }
+
         /// <summary>Asks `update --check --json` whether this AgentMux can update itself, confirms, then
         /// starts `update --yes` in a console window of its own. That run's setup restarts the tray.</summary>
         private async Task UpdateAsync()
@@ -638,7 +723,8 @@ namespace AgentMux.Tray
                     _dialogs.ShowMessage(null, title, "AgentMux " + latest + " is available", J.Str(json, "reason") ?? "This AgentMux cannot update itself.", MessageBoxIcon.Information);
                     return;
                 }
-                var confirmed = _dialogs.Confirm(
+                // A smoke run never starts it: it would replace the AgentMux that runs the tray.
+                var confirmed = _smokeLog == null && _dialogs.Confirm(
                     null,
                     title,
                     "Update AgentMux " + current + " to " + latest + "?" + Environment.NewLine + Environment.NewLine +

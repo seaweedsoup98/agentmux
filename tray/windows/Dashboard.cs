@@ -17,7 +17,7 @@ namespace AgentMux.Tray
         private readonly UiButton _refresh, _open;
         private readonly ToolTip _tip = new ToolTip();
         private readonly Point _anchor = Cursor.Position;
-        private UiButton _dismissAll;
+        private UiButton _updateAll, _dismissAll;
         private Look _look;
         private int _width, _y;
         private int P(double n) => _look.P(n);
@@ -71,17 +71,15 @@ namespace AgentMux.Tray
             _open.Enabled = _tray.Cli != null;
 
             var alerts = _tray.Alerts;
-            var dismissible = alerts.Where(TrayContext.CanDismiss).ToList();
-            _dismissAll = dismissible.Count == 0 ? null : DismissAll(dismissible);
+            Buttons(alerts);
             if (_tray.Problem != null)
                 Alert("Could not refresh AgentMux", Ui.Red, "Details", () => { Close(); _tray.Details("AgentMux", _tray.Problem); }, null);
             foreach (var alert in alerts)
             {
                 var level = J.Str(alert, "level");
-                bool failure = TrayContext.IsFailure(alert);
                 Alert(J.Str(alert, "title"), level == "error" ? Ui.Red : level == "update" ? Ui.Blue : Ui.Amber,
-                    failure ? "View" : J.Str(alert, "action", "label") ?? "Details", () => _ = _tray.Act(alert),
-                    TrayContext.CanDismiss(alert) ? () => _tray.Dismiss(new[] { alert }) : (Action)null);
+                    J.Str(alert, "action", "label") ?? "Details", () => _ = _tray.Act(alert),
+                    TrayContext.CanDismiss(alert) ? () => _tray.Dismiss(new[] { alert }) : (Action)null, level != "update" || _tray.CanUpdate);
             }
             if (_y > 0) _y += P(4);
             if (snapshot != null)
@@ -124,13 +122,13 @@ namespace AgentMux.Tray
             _y += height + below;
         }
 
-        private void Alert(string title, Color color, string action, Action run, Action dismiss)
+        private void Alert(string title, Color color, string action, Action run, Action dismiss, bool enabled = true)
         {
             var back = color == Ui.Red ? Ui.SoftRed : color == Ui.Amber ? Ui.SoftAmber : Ui.Soft;
             var row = new UiPanel(Color.White);
             row.Paint += (s, e) => Ui.Box(e.Graphics, row.ClientRectangle, P(5), back);
             var text = new UiText(color) { Text = title, Font = _look.Text, BackColor = back };
-            var button = new UiButton(() => _look, action, ButtonStyle.Link) { BackColor = back, Color = color, AccessibleName = action + ": " + title };
+            var button = new UiButton(() => _look, action, ButtonStyle.Link) { BackColor = back, Color = color, Enabled = enabled, AccessibleName = action + ": " + title };
             button.Click += (s, e) => run();
             _tip.SetToolTip(text, title);
             row.Controls.AddRange(new Control[] { text, button });
@@ -151,16 +149,33 @@ namespace AgentMux.Tray
             Add(row, P(8), P(28), P(4));
         }
 
-        /// <summary>Above the alerts, in line with their ×: dismisses the failures and updates among them.</summary>
-        private UiButton DismissAll(List<Dictionary<string, object>> alerts)
+        /// <summary>Above the alerts, right-aligned with them: Update all runs every update shown, Dismiss all dismisses the
+        /// failures and updates shown. What still needs doing, such as a sign-in, stays. Each shows only when it has work.</summary>
+        private void Buttons(List<Dictionary<string, object>> alerts)
         {
+            var dismissible = alerts.Where(TrayContext.CanDismiss).ToList();
+            bool updates = alerts.Any(a => J.Str(a, "level") == "update") || _tray.Updating != null;
+            _updateAll = !updates ? null : new UiButton(() => _look, _tray.Updating != null ? "Updating…" : "Update all", ButtonStyle.Soft)
+                { BackColor = Color.White, Enabled = _tray.CanUpdate, AccessibleName = "Update all: run every update shown" };
+            _dismissAll = dismissible.Count == 0 ? null : new UiButton(() => _look, "Dismiss all", ButtonStyle.Soft)
+                { BackColor = Color.White, AccessibleName = "Dismiss all failures and updates" };
+            if (_updateAll == null && _dismissAll == null) return;
+            if (_updateAll != null) _updateAll.Click += (s, e) => _ = _tray.UpdateAll();
+            if (_dismissAll != null) _dismissAll.Click += (s, e) => _tray.Dismiss(dismissible);
+            var buttons = new[] { _updateAll, _dismissAll }.Where(b => b != null).ToArray();
             var row = new UiPanel(Color.White);
-            var all = new UiButton(() => _look, "Dismiss all", ButtonStyle.Link) { BackColor = Color.White, Color = Ui.Muted, AccessibleName = "Dismiss all failures and updates" };
-            all.Click += (s, e) => _tray.Dismiss(alerts);
-            row.Controls.Add(all);
-            row.Layout += (s, e) => all.SetBounds(row.Width - P(8) - all.Fit(), 0, all.Fit(), row.Height);
-            Add(row, P(8), P(20), P(2));
-            return all;
+            row.Controls.AddRange(buttons);
+            row.Layout += (s, e) =>
+            {
+                int right = row.Width;
+                foreach (var button in buttons.Reverse())
+                {
+                    int width = _look.Width(button.Text, _look.Bold) + P(20);
+                    button.SetBounds(right - width, 0, width, row.Height);
+                    right -= width + P(6);
+                }
+            };
+            Add(row, P(8), P(26), P(6));
         }
 
         private void Agent(object snapshot, string kind)
@@ -256,17 +271,26 @@ namespace AgentMux.Tray
             _y += P(7);
         }
 
-        /// <summary>Says what can be dismissed. Only the fake CLI of scripts/verify-tray.mjs sets smokeDismiss, which presses Dismiss all.</summary>
-        public async Task Check(StringBuilder report, bool dismiss)
+        private string ButtonsShown => "updateAll=" + (_updateAll != null ? "shown" : "hidden") + " dismissAll=" + (_dismissAll != null ? "shown" : "hidden");
+
+        /// <summary>Says which buttons show and what can be dismissed. Only the fake CLI of scripts/verify-tray.mjs sets
+        /// smokeUpdateAll and smokeDismiss, which press Update all, then Dismiss all.</summary>
+        public async Task Check(StringBuilder report, bool update, bool dismiss)
         {
-            report.AppendLine("dashboard dismissAll=" + (_dismissAll != null ? "shown" : "hidden") + " dismissible=" +
-                string.Join(",", _tray.Alerts.Where(TrayContext.CanDismiss).Select(a => J.Str(a, "id"))));
+            report.AppendLine("dashboard " + ButtonsShown + " dismissible=" + string.Join(",", _tray.Alerts.Where(TrayContext.CanDismiss).Select(a => J.Str(a, "id"))));
+            if (update && _updateAll != null)
+            {
+                _updateAll.PerformClick();
+                await _tray.Updates;
+                Render();
+                report.AppendLine("dashboard after Update all alerts=" + string.Join(",", _tray.Alerts.Select(a => J.Str(a, "id"))) + " " + ButtonsShown);
+                report.AppendLine("update result=" + _tray.UpdateResult?.Replace("\r", "").Replace("\n\n", " | ").Replace("\n", " "));
+            }
             if (!dismiss || _dismissAll == null) return;
             _dismissAll.PerformClick();
-            await _tray.Dismissing;
+            await _tray.Remembering;
             Render();
-            report.AppendLine("dashboard after Dismiss all alerts=" + string.Join(",", _tray.Alerts.Select(a => J.Str(a, "id"))) +
-                " dismissAll=" + (_dismissAll != null ? "shown" : "hidden"));
+            report.AppendLine("dashboard after Dismiss all alerts=" + string.Join(",", _tray.Alerts.Select(a => J.Str(a, "id"))) + " " + ButtonsShown);
         }
 
         protected override void Dispose(bool disposing)

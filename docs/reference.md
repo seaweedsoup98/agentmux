@@ -200,7 +200,7 @@ agentmux agents register <kind> --model <name> [--effort <level>] [--orchestrato
 agentmux agents set-default <kind> --model <name> [--effort <level>] [--clear-effort] [--orchestrator <json>]   Change its defaults
 agentmux agents enable|disable|remove|refresh <kind>   Enable, disable, remove, or re-read its catalog
 agentmux agents check [kind...] [--no-usage]   Readiness: registered, defaults valid, login, usage tracked
-agentmux agents update <kind> | --check [--refresh] [kind]   Run the agent CLI's own update (codex/claude/agy update), or show newer versions
+agentmux agents update <kind...> | --check [--refresh] [kind]   Run the agent CLIs' own updates one at a time (codex/claude/agy update), or show newer versions
 agentmux agents role-default <role> --effort <level> | --clear   Default effort for a worker role
 agentmux agents worker-mcp <claude|codex> <agentmux|user>   Which MCP servers managed workers load
 agentmux agents worker-spawn <on|off>   Let workers spawn their own workers (default off)
@@ -217,6 +217,7 @@ agentmux tray install [--autostart] [--start] [--npx] [--no-shortcut]   Windows 
 agentmux tray uninstall|start   Remove or launch the Windows tray
 agentmux tray snapshot --json [--usage]   Tray status document (also `agentmux tray-snapshot`)
 agentmux tray job <job> [--json]   One job with its whole result, as the tray's Jobs tab shows it
+agentmux tray read <job...> [--json]   Mark failed jobs read, as opening them in the tray does
 agentmux tray dismiss <alert...> [--json]   Dismiss failure and update alerts, as the tray's × and Dismiss all do
 agentmux version         Print the version
 agentmux help [command...]   Help for AgentMux or one command

@@ -55,9 +55,9 @@ namespace AgentMux.Tray
         private bool OrchestratorSelected => Kind == "antigravity" && Orchestrator.Is((_models.SelectedItem as Choice)?.Value);
         private List<SavedLogin> Logins => _tray.Logins.TryGetValue(Kind, out var rows) ? rows : null;
         private IEnumerable<UiSelect> Boxes => new[] { _models, _levels, _planner.Model, _planner.Level, _executor.Model, _executor.Level };
-        /// <summary>Also a dismissed one: dismissing stops the announcement, not the update.</summary>
+        /// <summary>Also a dismissed one: dismissing stops the announcement, not the update. Not one this tray just ran.</summary>
         private Dictionary<string, object> UpdateAlert =>
-            J.List(_tray.Snapshot, "alerts").FirstOrDefault(a => J.Str(a, "agent") == Kind && J.Str(a, "level") == "update");
+            J.List(_tray.Snapshot, "alerts").FirstOrDefault(a => J.Str(a, "agent") == Kind && J.Str(a, "level") == "update" && !_tray.Updated(a));
 
         public AgentPage(TrayContext tray, Func<Look> look, string kind, Action arrange) : base(Ui.Page)
         {
@@ -136,7 +136,8 @@ namespace AgentMux.Tray
             _enabled.Visible = _on.Visible = agent != null;
             var latest = J.Str(provider, "update", "latest");
             _update.Visible = UpdateAlert != null;
-            _update.Text = latest == null ? "Update" : "Update to " + latest;
+            _update.Text = _tray.Updating != null ? "Updating…" : latest == null ? "Update" : "Update to " + latest;
+            _update.Enabled = _tray.CanUpdate;
 
             _checking.Visible = checking && _tray.Problem == null;
             _usage.Visible = _defaults.Visible = !checking && Installed;

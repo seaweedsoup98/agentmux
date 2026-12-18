@@ -126,7 +126,7 @@ try {
     providers:[{...providers[0],loginRequired:true},providers[1]], update:{available:true,latest:'9.0.0'},
     alerts:[
       {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
-      {id:'failures:j1',title:'1 job failed',level:'error',action:{label:'Details',kind:'details'}},
+      {id:'failures:j1',title:'1 unread failed job',level:'error',action:{label:'View',kind:'jobs',args:['j1']}},
     ],
   });
   // Dismiss all hands the failures and the updates shown to `tray dismiss`; a sign-in stays. A dismissed update is not
@@ -137,16 +137,35 @@ try {
       {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
       {id:'agent-update:codex:9.9.9',agent:'codex',title:'Codex 9.9.9 is available',level:'update',action:{label:'Update',kind:'agentmux',args:['agents','update','codex']}},
       {id:'agentmux-update:9.0.0',agent:null,title:'AgentMux 9.0.0 is available',level:'update',dismissed:true,action:{label:'Update',kind:'agentmux',args:['update']}},
-      {id:'failures:j4',title:'1 more job failed',level:'error',action:{label:'Details',kind:'details'}},
+      {id:'failures:j4',title:'1 unread failed job',level:'error',action:{label:'View',kind:'jobs',args:['j4']}},
     ],
   }, {calls:[first,'tray dismiss failures:j4 agent-update:codex:9.9.9'], expect:[
-    'dashboard dismissAll=shown dismissible=failures:j4,agent-update:codex:9.9.9',
-    'dashboard after Dismiss all alerts=login:codex dismissAll=hidden',
+    'dashboard updateAll=shown dismissAll=shown dismissible=failures:j4,agent-update:codex:9.9.9',
+    'dashboard after Dismiss all alerts=login:codex updateAll=hidden dismissAll=hidden',
     'agent codex Save models=2 offers=Update',
   ]});
   await check('no Dismiss all without a failure or an update', {ok:true,agents,providers,alerts:[
     {id:'login:codex',agent:'codex',title:'Codex needs sign-in',level:'action',action:{label:'Sign in',kind:'command'}},
-  ]}, {expect:['dashboard dismissAll=hidden dismissible=']});
+  ]}, {expect:['dashboard updateAll=hidden dismissAll=hidden dismissible=']});
+  // Update all runs the agents' updates in one call without a window, one agent after another, and says how each went.
+  // AgentMux updates itself last: that asks first, which a smoke run never confirms.
+  const agentUpdate = 'agents update codex claude --json', selfCheck = 'update --check --json';
+  const update = (kind, version) => ({id:'agent-update:'+kind+':'+version,agent:kind,title:kind+' '+version+' is available',level:'update',
+    action:{label:'Update',kind:'agentmux',args:['agents','update',kind]}});
+  await check('Update all updates the agents one after another, then offers AgentMux', {
+    ok:true, agents, providers, update:{available:true,latest:'9.0.0'}, smokeUpdateAll:true,
+    alerts:[update('codex','9.9.9'),update('claude','2.0.0'),
+      {id:'agentmux-update:9.0.0',agent:null,title:'AgentMux 9.0.0 is available',level:'update',action:{label:'Update',kind:'agentmux',args:['update']}}],
+  }, {calls:[first,agentUpdate,'tray-snapshot --json',selfCheck], answers:{
+    [agentUpdate]:{ok:false,agents:[
+      {ok:true,kind:'codex',updated:true,message:'Updated Codex from 9.9.8 to 9.9.9.'},
+      {ok:false,kind:'claude',updated:false,message:'Claude Code was not updated: npm exited with code 1.'}]},
+    [selfCheck]:{current:'0.9.0',latest:'9.0.0',available:true,canUpdate:true}},
+    // Codex is up to date although the snapshot reads the versions again only within 30 seconds.
+    expect:['dashboard updateAll=shown dismissAll=shown dismissible=agent-update:codex:9.9.9,agent-update:claude:2.0.0,agentmux-update:9.0.0',
+      'dashboard after Update all alerts=agent-update:claude:2.0.0,agentmux-update:9.0.0 updateAll=shown dismissAll=shown',
+      'update result=Not updated: Updated Codex from 9.9.8 to 9.9.9. | Claude Code was not updated: npm exited with code 1.',
+      'agent codex Save models=2','agent claude Save models=2 offers=Update']});
 
   const resetsAt = new Date(Date.now()+3*3600e3).toISOString();
   // The snapshot offers the install (setup.action) only for a missing status line and a Claude Code
@@ -218,6 +237,15 @@ try {
     'jobs All 0 rows=0 detail=none empty=No jobs yet. A job appears here when an agent gets work through AgentMux.']});
   await check('a long result is read whole', {ok:true,agents,providers,alerts:[],jobs:jobs.slice(2)},
     {calls:[first,whole],answers:{[whole]:{ok:true,job:{id:'j3',status:'succeeded',text:'x'.repeat(5000)}}},expect:['job j3 text=5000']});
+  // A failed job is unread until the Jobs tab shows it or the user marks all read; the failure alert counts the rest.
+  const unread = {ok:true,agents,providers,summary:{running:1},
+    jobs:[job('j6','failed',{unread:true}),job('j5','running'),job('j4','blocked',{unread:true}),job('j3','failed')],
+    alerts:[{id:'failures:j6',title:'2 unread failed jobs',level:'error',action:{label:'View',kind:'jobs',args:['j6']}}]};
+  await check('a failed job shown is read, the others when they are shown', unread,
+    {calls:[first,'tray read j6','tray read j4'],expect:['jobs unread=j4 readAll=shown','jobs after showing each unread= readAll=hidden']});
+  await check('Mark all read reads every failed job', {...unread,smokeReadAll:true},
+    {calls:[first,'tray read j6','tray dismiss failures:j6'],expect:['jobs unread=j4 readAll=shown',
+      'jobs after Mark all read unread= readAll=hidden','jobs after showing each unread= readAll=hidden']});
   const task = 'tray job j1 --json';
   await check('a job that ends while its task is read: the result is not shown as the task',
     {ok:true,agents,providers,alerts:[],jobs:[job('j1','running',{text:'Task',truncated:true})]},

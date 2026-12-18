@@ -14,7 +14,7 @@ import type { RegisteredAgent } from '../src/agents.js';
 import { runAgentsUpdateHandler } from '../src/cli/agents-update.js';
 import { EXIT_FAILED, EXIT_OK } from '../src/cli/index.js';
 import { versionNumber } from '../src/native-version.js';
-import { buildAlerts, type AlertInput } from '../src/tray-alerts.js';
+import { buildAlerts, isUnread, type AlertInput, type TrayAlert } from '../src/tray-alerts.js';
 import { defaultPools, poolLabel, windowLabel } from '../src/usage-labels.js';
 import { writeFakeCommand } from './helpers.js';
 import { captureIo } from './install-machine.js';
@@ -174,29 +174,33 @@ test('failed jobs are one error named by the newest, and AgentMux\'s own problem
     hostProblems: [{ host: 'claude', text: 'Claude Code launches AgentMux 0.6.0 (x). Run agentmux setup from this version, then fully quit and reopen it.' }],
   }));
   assert.deepEqual(alerts.map((a) => [a.id, a.level]), [['broker', 'error'], ['host:claude', 'action'], ['failures:j9', 'error']]);
-  assert.equal(alerts[2]!.title, '2 jobs failed in the last 24 hours');
+  assert.equal(alerts[2]!.title, '2 unread failed jobs');
   assert.match(alerts[2]!.detail!, /Codex \(j9\) failed: Quota exhausted\n {2}What to do: Wait for reset/);
+  // View opens the newest unread job in the Jobs tab.
+  assert.deepEqual(alerts[2]!.action, { label: 'View', kind: 'jobs', args: ['j9'] });
   assert.deepEqual(alerts[1]!.action, { label: 'Run setup', kind: 'agentmux', args: ['setup'] });
 });
 
-test('dismissed failures are not announced again: a later one is, alone', () => {
+test('read failures are not counted again: the alert counts the unread ones and is new only for a new failure', () => {
   const at = (minute: number) => '2026-12-18T08:' + String(minute).padStart(2, '0') + ':00.000Z';
   const three = [failure('j3', at(12)), failure('j2', at(11)), failure('j1', at(10))];
   const failed = (failures: AlertInput['failures'], seen?: AlertInput['seen']) =>
     buildAlerts(input({ failures, ...(seen ? { seen } : {}) })).filter((a) => a.id.startsWith('failures:'));
-  const listed = (alert: { detail: string | null }) => alert.detail!.match(/\(j\d\)/g)!.join(' ');
+  const shown = (alert: TrayAlert | undefined) => alert && [alert.id, alert.title, alert.detail!.match(/\(j\d\)/g)!.join(' '), alert.action!.args![0]];
 
-  // Before: three failures make one alert, and a fourth made a new one that counted all four again.
-  assert.deepEqual(failed(three).map((a) => [a.id, a.title]), [['failures:j3', '3 jobs failed in the last 24 hours']]);
-  // Dismissed up to the newest shown: nothing is left to announce.
+  assert.deepEqual(shown(failed(three)[0]), ['failures:j3', '3 unread failed jobs', '(j3) (j2) (j1)', 'j3']);
+  // Opening one reads it alone. The id stays, so the tray does not announce the alert again.
+  assert.deepEqual(shown(failed(three, { readJobs: ['j3'] })[0]), ['failures:j3', '2 unread failed jobs', '(j2) (j1)', 'j2']);
+  // Dismissed up to the newest shown (×, Dismiss all, Mark all read): nothing is left.
   assert.deepEqual(failed(three, { failuresThrough: at(12) }), []);
+  assert.deepEqual(failed(three, { readJobs: ['j1', 'j2', 'j3'] }), []);
+  // Before, a fourth failure made a new alert that counted all four again. Now only the unread one is in it.
   const four = [failure('j4', at(16)), ...three];
-  const [next] = failed(four, { failuresThrough: at(12) });
-  assert.deepEqual([next!.id, next!.title, listed(next!)], ['failures:j4', '1 more job failed', '(j4)']);
-  const [two] = failed(four, { failuresThrough: at(11) });
-  assert.deepEqual([two!.id, two!.title, listed(two!)], ['failures:j4', '2 more jobs failed', '(j4) (j3)']);
-  // A time that cannot be read dismisses nothing.
-  assert.equal(failed(four, { failuresThrough: 'yesterday' })[0]!.title, '4 jobs failed in the last 24 hours');
+  assert.deepEqual(shown(failed(four, { failuresThrough: at(12) })[0]), ['failures:j4', '1 unread failed job', '(j4)', 'j4']);
+  assert.deepEqual(shown(failed(four, { failuresThrough: at(11), readJobs: ['j4'] })[0]), ['failures:j4', '1 unread failed job', '(j3)', 'j3']);
+  // A time that cannot be read marks nothing read.
+  assert.equal(failed(four, { failuresThrough: 'yesterday' })[0]!.title, '4 unread failed jobs');
+  assert.equal(isUnread(four[0]!, { failuresThrough: at(16) }), false);
 });
 
 test('a dismissed update stays offered but is marked; a newer version is not', () => {
@@ -288,15 +292,46 @@ test('agents update runs the CLI\'s own update and reports the new version', asy
   const fake = await fakeCodex();
   await withEnv(fake.env, async () => {
     const out = captureIo();
-    const code = await runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: false, json: true }, out.io);
+    const code = await runAgentsUpdateHandler({ kinds: ['codex'], check: false, refresh: false, json: true }, out.io);
     assert.equal(code, EXIT_OK, out.stderr);
     const result = JSON.parse(out.stdout);
     assert.deepEqual([result.updated, result.from, result.to, result.kind], [true, '0.155.1', '0.177.0', 'codex']);
     assert.match(out.stderr, /Updated Codex to 0\.177\.0/, 'the CLI\'s own output goes to stderr under --json');
     // Run again: nothing changes, and that is not a failure.
     const again = captureIo();
-    assert.equal(await runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: false, json: false }, again.io, { run: async () => 0 }), EXIT_OK);
+    assert.equal(await runAgentsUpdateHandler({ kinds: ['codex'], check: false, refresh: false, json: false }, again.io, { run: async () => 0 }), EXIT_OK);
     assert.match(again.stdout, /Codex is still 0\.177\.0/);
+  });
+});
+
+test('agents update takes several agents and updates them one after another', async () => {
+  const fake = await fakeCodex();
+  await withEnv({ ...fake.env, AGENTMUX_CLAUDE_PATH: fake.path }, async () => {
+    const versions: Record<string, string> = { codex: '0.155.1', claude: '2.1.300' };
+    const ran: string[] = [];
+    let running = 0;
+    const run = async (command: string) => {
+      const kind = ran.length ? 'claude' : 'codex';
+      ran.push(kind);
+      assert.equal(running++, 0, 'one update at a time');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      running--;
+      if (kind === 'claude') return 3;
+      versions.codex = '0.177.0';
+      return 0;
+    };
+    const out = captureIo();
+    const code = await runAgentsUpdateHandler({ kinds: ['codex', 'claude', 'codex'], check: false, refresh: false, json: true }, out.io,
+      { run, version: async (kind) => versions[kind] });
+    assert.equal(code, EXIT_FAILED);
+    assert.deepEqual(ran, ['codex', 'claude']);
+    const result = JSON.parse(out.stdout);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.agents.map((a: any) => [a.kind, a.ok, a.updated, a.from, a.to]),
+      [['codex', true, true, '0.155.1', '0.177.0'], ['claude', false, false, '2.1.300', '2.1.300']]);
+    // What went wrong is in the JSON too, for the tray to show.
+    assert.match(result.agents[0].message, /^Updated Codex 0\.155\.1 to 0\.177\.0\./);
+    assert.match(result.agents[1].message, /update failed \(exit code 3\)/);
   });
 });
 
@@ -312,19 +347,19 @@ test('agents update refuses while the agent has a running job, and from a worker
     }));
     let ran = false;
     const out = captureIo();
-    const code = await runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: false, json: false }, out.io, { run: async () => { ran = true; return 0; } });
+    const code = await runAgentsUpdateHandler({ kinds: ['codex'], check: false, refresh: false, json: false }, out.io, { run: async () => { ran = true; return 0; } });
     assert.equal(code, EXIT_FAILED);
     assert.equal(ran, false);
     assert.match(out.stderr, /Codex has 1 running or queued job\. Update it after it finishes/);
     // Another agent is not held up by it.
     const other = captureIo();
     await withEnv({ AGENTMUX_CLAUDE_PATH: fake.path }, async () => {
-      assert.equal(await runAgentsUpdateHandler({ kind: 'claude', check: false, refresh: false, json: false }, other.io, { run: async () => 0, version: async () => '2.1.341' }), EXIT_OK);
+      assert.equal(await runAgentsUpdateHandler({ kinds: ['claude'], check: false, refresh: false, json: false }, other.io, { run: async () => 0, version: async () => '2.1.341' }), EXIT_OK);
     });
   });
   await withEnv({ AGENTMUX_AGENT_ID: 'a1' }, async () => {
     const out = captureIo();
-    assert.equal(await runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: false, json: false }, out.io, { run: async () => 0 }), EXIT_FAILED);
+    assert.equal(await runAgentsUpdateHandler({ kinds: ['codex'], check: false, refresh: false, json: false }, out.io, { run: async () => 0 }), EXIT_FAILED);
     assert.match(out.stderr, /A worker cannot update agent CLIs/);
   });
 });
@@ -343,7 +378,7 @@ test('agents update --check lists every agent with what to do', async () => {
     assert.match(out.stdout, /Claude Code 2\.1\.341: up to date \(latest 2\.1\.341\)\./);
     assert.match(out.stdout, /Antigravity 1\.5\.28: publishes no version to compare with/);
     const failed = captureIo();
-    assert.equal(await runAgentsUpdateHandler({ kind: 'codex', check: true, refresh: true, json: true }, failed.io, {
+    assert.equal(await runAgentsUpdateHandler({ kinds: ['codex'], check: true, refresh: true, json: true }, failed.io, {
       fetch: async () => ({ error: 'npm view @openai/codex dist-tags failed: offline' }), version: async () => '0.155.1',
     }), EXIT_FAILED);
     const json = JSON.parse(failed.stdout);
@@ -351,7 +386,7 @@ test('agents update --check lists every agent with what to do', async () => {
     assert.match(json.agents[0].error, /offline/);
   });
   await assert.rejects(runAgentsUpdateHandler({ check: false, refresh: false, json: false }, captureIo().io), /Name the agent to update/);
-  await assert.rejects(runAgentsUpdateHandler({ kind: 'codex', check: false, refresh: true, json: false }, captureIo().io), /--refresh applies only with --check/);
+  await assert.rejects(runAgentsUpdateHandler({ kinds: ['codex'], check: false, refresh: true, json: false }, captureIo().io), /--refresh applies only with --check/);
 });
 
 test('a registered agent whose CLI changed version has its catalog read again, once per version', async () => {
