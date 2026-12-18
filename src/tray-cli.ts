@@ -332,7 +332,7 @@ export async function trayStartAction(out: CliOutput): Promise<number> {
   const dir = trayInstallDir();
   const exe = join(dir, TRAY_EXE);
   if (!existsSync(exe)) throw new CliError('not_installed', 'The tray is not installed. Run ' + agentmuxCommand('tray install') + '.');
-  systemWindowsShell.startTray(exe, dir);
+  await systemWindowsShell.startTray(exe, dir);
   return trayDone(out, [], { action: 'started', executable: exe }, 'Started ' + exe);
 }
 

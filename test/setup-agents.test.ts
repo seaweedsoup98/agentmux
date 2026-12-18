@@ -175,7 +175,7 @@ test('--tray-autostart alone installs the tray with autostart; elsewhere the tra
     startMenuDir() { return join(root, 'Start Menu'); },
     async createShortcut() { calls.push('shortcut'); },
     async stopTray() { calls.push('stop'); },
-    startTray() { calls.push('start'); },
+    async startTray() { calls.push('start'); },
   };
   const runtime = { command: process.execPath, args: ['agentmux.js'], source: 'local' as const };
   overrideLaunch({ kind: 'global', packageName: '@jiho.ko/agentmux', version: '9.9.9', packageRoot: root });

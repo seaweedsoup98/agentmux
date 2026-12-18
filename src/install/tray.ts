@@ -200,7 +200,7 @@ export async function applyTray(ctx: InstallContext, options: TrayOptions = {}):
   if (options.start) {
     // A tray still running the old executable keeps its old menu: restart it when it changed.
     if (changes.includes('executable')) await ctx.windows.stopTray(TRAY_EXE);
-    ctx.windows.startTray(exe, dir);
+    await ctx.windows.startTray(exe, dir);
     started = true;
   }
   const size = (await stat(exe)).size;
