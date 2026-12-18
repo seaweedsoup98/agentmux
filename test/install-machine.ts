@@ -73,7 +73,7 @@ export function fakeWindows(startMenu: string, run: Record<string, string> = {})
     },
     async createShortcut(path) { calls.push('shortcut ' + basename(path)); await writeFile(path, 'shortcut'); },
     async stopTray() { calls.push('stop'); },
-    startTray() { calls.push('start'); },
+    async startTray() { calls.push('start'); },
   };
   return { shell, calls, run };
 }

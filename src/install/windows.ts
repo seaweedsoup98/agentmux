@@ -18,8 +18,31 @@ export interface WindowsShell {
   createShortcut(path: string, target: string, workingDirectory: string): Promise<void>;
   /** End every running tray process (it locks its executable). */
   stopTray(exeName: string): Promise<void>;
-  startTray(exe: string, cwd: string): void;
+  /** Start the tray outside the caller's job (see startOutsideJobs). */
+  startTray(exe: string, cwd: string): Promise<void>;
 }
+
+export interface ProcessStarters {
+  /** Win32_Process.Create; resolves to its ReturnValue, 0 when the process started. */
+  wmi(exe: string, cwd: string): Promise<string>;
+  direct(exe: string, cwd: string): void;
+}
+
+/** Starts a long-running program outside any job, as Windows starts it at sign-in. An app installed
+ * as an MSIX package (the Claude and Codex desktop apps, Windows Terminal) keeps every process it
+ * starts, and their children, in its package's job, and ends them all when it updates. A tray that
+ * setup or update started from such an app was closed by the app's next update and stayed closed
+ * until the next sign-in. A process WMI creates is in no job. When WMI fails it starts directly. */
+export async function startOutsideJobs(exe: string, cwd: string, start: ProcessStarters): Promise<'wmi' | 'direct'> {
+  try {
+    if ((await start.wmi(exe, cwd)).trim() === '0') return 'wmi';
+  } catch { /* WMI unavailable: start it directly. */ }
+  start.direct(exe, cwd);
+  return 'direct';
+}
+
+const WMI_CREATE = '$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments ' +
+  '@{CommandLine=([char]34+$env:AMX_EXE+[char]34);CurrentDirectory=$env:AMX_DIR};$r.ReturnValue';
 
 function refuseInTests(): void {
   if (process.env.NODE_TEST_CONTEXT) throw new Error('A test reached the real Windows registry, shortcut or tray process; inject a WindowsShell.');
@@ -67,8 +90,11 @@ export const systemWindowsShell: WindowsShell = {
     refuseInTests();
     await runCommand('taskkill.exe', ['/IM', exeName, '/F'], { timeoutMs: 10_000 }).catch(() => undefined);
   },
-  startTray(exe, cwd) {
+  async startTray(exe, cwd) {
     refuseInTests();
-    spawn(exe, [], { detached: true, stdio: 'ignore', cwd }).unref();
+    await startOutsideJobs(exe, cwd, {
+      wmi: (file, dir) => powershell(WMI_CREATE, { AMX_EXE: file, AMX_DIR: dir }),
+      direct: (file, dir) => spawn(file, [], { detached: true, stdio: 'ignore', cwd: dir }).unref(),
+    });
   },
 };
