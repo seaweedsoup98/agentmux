@@ -121,9 +121,8 @@ namespace AgentMux.Tray
             var utc = ParseUtc(iso);
             if (!utc.HasValue || utc.Value <= DateTime.UtcNow) return null;
             var local = utc.Value.ToLocalTime();
-            return local.Date == DateTime.Today
-                ? local.ToString("HH:mm", CultureInfo.InvariantCulture)
-                : local.ToString("MMM d", CultureInfo.InvariantCulture);
+            // To the minute: "16:26" today, "Dec 24 16:26" on another day.
+            return local.ToString(local.Date == DateTime.Today ? "HH:mm" : "MMM d HH:mm", CultureInfo.InvariantCulture);
         }
 
         public static string CompactSpan(TimeSpan span)

@@ -40,7 +40,8 @@ namespace AgentMux.Tray
             if (DateTime.UtcNow - TrayModel.ParseUtc(seen) > TimeSpan.FromMinutes(15)) Seen = "seen " + J.Ago(seen);
             Windows = PlanWindow.Read(J.Obj(row, "usage"));
             Usage = Windows.Count == 0 ? "Usage unknown" :
-                string.Join(" · ", Windows.Select(w => w.Name + (w.Left.HasValue ? " " + w.Percent + " left" : " reset"))) + (Seen == null ? "" : " · " + Seen);
+                string.Join(" · ", Windows.Select(w => w.Name + (w.Left.HasValue ? " " + w.Percent + " left" : " reset") +
+                    (w.Reset is string at ? " (resets " + at + ")" : ""))) + (Seen == null ? "" : " · " + Seen);
         }
 
         /// <summary>The same login under the name it had: a signed-out one does not say its own.</summary>
@@ -120,6 +121,8 @@ namespace AgentMux.Tray
         /// <summary>"Gemini, 5 hours".</summary>
         public string LongName => (Pool == null ? "" : Pool + ", ") + (Label == "5h" ? "5 hours" : Pool == null ? Label : char.ToLowerInvariant(Label[0]) + Label.Substring(1));
         public string Percent => Left.HasValue ? Left.Value.ToString("0") + "%" : "—";
+        /// <summary>When it starts again, to the minute; null when that is not known or past.</summary>
+        public string Reset => TrayModel.FormatReset(ResetsAt);
         public bool Same(PlanWindow other) => Pool == other.Pool && Label == other.Label;
 
         /// <summary>Every limit that one of the logins has, in one order: each login shows the same ones.</summary>
