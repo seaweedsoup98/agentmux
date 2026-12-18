@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import spawn from 'cross-spawn';
 import { CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY, type McpServer } from '@modelcontextprotocol/server';
+import { compareVersions } from './broker-protocol.js';
 import { discoverExecutable } from './discovery.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
@@ -33,6 +34,8 @@ export type QueueRunner = (codex: string, threadId: string, message: string) => 
 export type AncestorCommandLines = () => Promise<string[]>;
 /** MCP client names (initialize clientInfo.name) that start a turn when a background command exits. */
 const BACKGROUND_CLIENTS = /^(claude-code|antigravity-client)$/i;
+/** Codex allows an MCP tool call 300 seconds from this version on (openai/codex#28234; 120 before). */
+const CODEX_LONG_CALLS = '0.141.0';
 export interface CallMeta { threadId?: unknown }
 /** The reserved `io.modelcontextprotocol/*` keys a request carries under revision 2026-07-28. */
 export type RequestEnvelope = Readonly<Record<string, unknown>>;
@@ -52,6 +55,7 @@ export class HostPush {
    * carries clientInfo in its `_meta` envelope) or as initialize named it (2025 revisions). */
   private get client(): string { return this.requestClient ?? this.server.server.getClientVersion()?.name ?? ''; }
   private requestClient?: string;
+  private requestVersion?: string;
   /** The protocol revision a request declared; undefined on a connection opened with initialize. */
   private revision?: string;
 
@@ -63,12 +67,22 @@ export class HostPush {
     const info = envelope?.[CLIENT_INFO_META_KEY] as { name?: unknown; version?: unknown } | undefined;
     if (typeof revision === 'string') this.revision = revision;
     if (typeof info?.name === 'string') this.requestClient = info.name;
+    if (typeof info?.version === 'string') this.requestVersion = info.version;
     const legacy = this.server.server.getClientVersion();
     const name = this.client || 'unknown client';
-    const version = typeof info?.version === 'string' ? info.version : legacy?.version;
+    const version = this.requestVersion ?? legacy?.version;
     if (this.client) this.manager.noteClient?.(this.client, version);
     process.stderr.write('agentmux: MCP client ' + name + (version ? ' ' + version : '') +
       ' on protocol ' + (this.revision ?? 'initialize') + '\n');
+  }
+
+  /** Whether the client lets a tool call run 300 seconds (Codex 0.141 and later), so wait can block longer
+   * than the 60-second tool timeout common elsewhere. */
+  allowsLongCalls(envelope?: RequestEnvelope): boolean {
+    // A 2025 connection names the client in initialize and carries no envelope.
+    if (envelope) this.observe(envelope);
+    const version = this.requestVersion ?? this.server.server.getClientVersion()?.version;
+    return this.client === 'codex-mcp-client' && compareVersions(version, CODEX_LONG_CALLS) >= 0;
   }
 
   /** How a host continues after dispatching work, given the tool call's `_meta`. */

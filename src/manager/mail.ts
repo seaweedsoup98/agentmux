@@ -347,6 +347,9 @@ export async function result(ctx: ManagerContext, jobId: string): Promise<AgentJ
   return publicJob(await fullJob(ctx.store, job));
 }
 
+/** The longest one wait blocks: the wait tool's block on a Codex host, which allows a tool call 300 s. */
+export const MAX_WAIT_MS = 120_000;
+
 export async function wait(
   ctx: ManagerContext,
   jobIds: string[],
@@ -354,7 +357,7 @@ export async function wait(
   options: WaitOptions = {},
 ): Promise<{ jobs: AgentJob[]; timedOut: boolean; progress:JobProgress[]; messages?: AgentMessage[] }> {
   const ids = [...new Set(jobIds)];
-  const timeout = Math.max(0, Math.min(timeoutMs, 60_000));
+  const timeout = Math.max(0, Math.min(timeoutMs, MAX_WAIT_MS));
   const deadline = Date.now() + timeout;
   const getJobs = (state: AgentmuxState) => ids.map((id) => {
     const job = state.jobs[id];

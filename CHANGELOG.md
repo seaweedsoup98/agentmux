@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On Codex, `wait` blocks up to 2 minutes instead of 45 seconds, so a Codex session waiting for a worker takes far fewer turns. Each turn rereads the whole conversation. A 13-minute job took 18 `wait` calls and now takes 7, and the average job 3 instead of 7. Codex 0.141 and later lets an MCP tool call run 5 minutes, so nothing in your Codex config changes. Other clients and older Codex keep 45 seconds. A message you type during a `wait` reaches the model when the call returns, now within 2 minutes; Esc still stops at once.
+
 ## 0.11.0
 
 - The tray shows when each limit resets, to the minute: "16:26" today, "Dec 24 16:26" on another day. The panel showed only the date for a later day. The Agents page now shows it for each login too, and showed none there before.
