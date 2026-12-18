@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- The tray shows when each limit resets, to the minute: "16:26" today, "Dec 24 16:26" on another day. The panel showed only the date for a later day. The Agents page now shows it under each login's limits too, and showed none there before.
+- The tray shows when each limit resets, to the minute: "16:26" today, "Dec 24 16:26" on another day. The panel showed only the date for a later day. The Agents page now shows it for each login too, and showed none there before.
+- The Agents page lists the logins as a table: each limit's name stands once above the logins, and each login has a cell per limit with what is left, its reset and a bar.
 
 ## 0.10.0
 
