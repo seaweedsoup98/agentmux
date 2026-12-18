@@ -164,8 +164,10 @@ test('agents not in use make no alert, and updates are their own level', () => {
   assert.equal(alerts[0]!.title, 'Codex 0.177.0 is available');
 });
 
+const failure = (id: string, finishedAt = '2026-12-18T08:00:00.000Z') =>
+  ({ id, agentName: null, provider: 'codex', status: 'failed', finishedAt, error: 'Quota exhausted', failureCode: 'QUOTA_EXHAUSTED', action: 'Wait for reset' });
+
 test('failed jobs are one error named by the newest, and AgentMux\'s own problems come first', () => {
-  const failure = (id: string) => ({ id, agentName: null, provider: 'codex', status: 'failed', error: 'Quota exhausted', failureCode: 'QUOTA_EXHAUSTED', action: 'Wait for reset' });
   const alerts = buildAlerts(input({
     failures: [failure('j9'), failure('j3')],
     problems: [{ id: 'broker', title: 'The AgentMux broker did not answer', detail: 'timeout' }],
@@ -175,6 +177,37 @@ test('failed jobs are one error named by the newest, and AgentMux\'s own problem
   assert.equal(alerts[2]!.title, '2 jobs failed in the last 24 hours');
   assert.match(alerts[2]!.detail!, /Codex \(j9\) failed: Quota exhausted\n {2}What to do: Wait for reset/);
   assert.deepEqual(alerts[1]!.action, { label: 'Run setup', kind: 'agentmux', args: ['setup'] });
+});
+
+test('dismissed failures are not announced again: a later one is, alone', () => {
+  const at = (minute: number) => '2026-12-18T08:' + String(minute).padStart(2, '0') + ':00.000Z';
+  const three = [failure('j3', at(12)), failure('j2', at(11)), failure('j1', at(10))];
+  const failed = (failures: AlertInput['failures'], seen?: AlertInput['seen']) =>
+    buildAlerts(input({ failures, ...(seen ? { seen } : {}) })).filter((a) => a.id.startsWith('failures:'));
+  const listed = (alert: { detail: string | null }) => alert.detail!.match(/\(j\d\)/g)!.join(' ');
+
+  // Before: three failures make one alert, and a fourth made a new one that counted all four again.
+  assert.deepEqual(failed(three).map((a) => [a.id, a.title]), [['failures:j3', '3 jobs failed in the last 24 hours']]);
+  // Dismissed up to the newest shown: nothing is left to announce.
+  assert.deepEqual(failed(three, { failuresThrough: at(12) }), []);
+  const four = [failure('j4', at(16)), ...three];
+  const [next] = failed(four, { failuresThrough: at(12) });
+  assert.deepEqual([next!.id, next!.title, listed(next!)], ['failures:j4', '1 more job failed', '(j4)']);
+  const [two] = failed(four, { failuresThrough: at(11) });
+  assert.deepEqual([two!.id, two!.title, listed(two!)], ['failures:j4', '2 more jobs failed', '(j4) (j3)']);
+  // A time that cannot be read dismisses nothing.
+  assert.equal(failed(four, { failuresThrough: 'yesterday' })[0]!.title, '4 jobs failed in the last 24 hours');
+});
+
+test('a dismissed update stays offered but is marked; a newer version is not', () => {
+  const alerts = buildAlerts(input({
+    agentUpdates: [{ provider: 'codex', current: '0.155.1', latest: '0.177.0', available: true, checkable: true, checkedAt: 'x' }],
+    agentmuxUpdate: { current: '0.7.1', latest: '0.7.2', available: true, checkedAt: 'x' },
+    providers: [provider('codex'), provider('claude', { loginRequired: true }), provider('antigravity')],
+    seen: { updates: ['agent-update:codex:0.176.0', 'agentmux-update:0.7.2', 'login:claude'] },
+  }));
+  assert.deepEqual(alerts.map((a) => [a.id, a.dismissed ?? false]),
+    [['login:claude', false], ['agent-update:codex:0.177.0', false], ['agentmux-update:0.7.2', true]]);
 });
 
 test('quota windows and pools get names a person reads', () => {

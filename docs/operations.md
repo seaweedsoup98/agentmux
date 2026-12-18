@@ -98,7 +98,7 @@ Claude quota: a usage refresh (the tray, `agentmux doctor --usage`, `providers(u
 agentmux tray install            # add --autostart to start with Windows
 ```
 
-Left-click for alerts, quota remaining by period and running jobs. Press Esc or click outside to close. On an alert about failed jobs, **View** opens the job and **×** only dismisses the alert. Quota is checked at startup, every five minutes and when opening the panel if the last check was at least two minutes ago.
+Left-click for alerts, quota remaining by period and running jobs. Press Esc or click outside to close. On an alert about failed jobs, **View** opens the job and **×** only dismisses the alert. Either way those failures are not announced again: a job that fails later makes a new alert of its own ("1 more job failed"), and the Jobs tab still lists them all. **×** on an update dismisses that version; a newer one is announced again, and the agent's page and the tray menu still offer the update. **Dismiss all** does both for every failure and update shown. Alerts about something still to do, such as a sign-in, stay until it is done. What was dismissed is kept in `tray-seen.json` beside `state.json`, so it stays dismissed after the tray restarts. Quota is checked at startup, every five minutes and when opening the panel if the last check was at least two minutes ago.
 
 Click an agent, or the gear, to open the AgentMux window. It has two tabs:
 
@@ -107,7 +107,7 @@ Click an agent, or the gear, to open the AgentMux window. It has two tabs:
 
 Right-click the tray icon for Refresh, updates, Start with Windows and Quit.
 
-It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through the CLI (`agents`, `accounts`, `cancel`, `tray snapshot` and `tray job`, with `--json`). It never dispatches work or approves permissions. To show the logins at once when it starts, it keeps their account names (email addresses, no tokens) in `~/.agentmux/tray/logins.json`; `agentmux tray uninstall` deletes that file.
+It is a small .NET Framework 4.8 WinForms app that ships with Windows; it talks to AgentMux through the CLI (`agents`, `accounts`, `cancel`, `tray snapshot`, `tray job` and `tray dismiss`, with `--json`). It never dispatches work or approves permissions. To show the logins at once when it starts, it keeps their account names (email addresses, no tokens) in `~/.agentmux/tray/logins.json`; `agentmux tray uninstall` deletes that file.
 
 ## Real-provider validation
 

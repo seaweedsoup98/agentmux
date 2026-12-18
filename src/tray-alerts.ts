@@ -23,7 +23,14 @@ export interface TrayAlert {
   title: string;
   detail: string | null;
   action: AlertAction | null;
+  /** An update the user dismissed: the tray neither lists nor announces it, but still offers the update. */
+  dismissed?: true;
 }
+
+/** What the user dismissed in the tray (`agentmux tray dismiss`). Failures are dismissed up to the time
+ * the newest one shown failed, so only a later one makes a new alert; an update by its id, so a newer
+ * version is announced again. Whatever still needs doing (sign-in, a missing CLI) cannot be dismissed. */
+export interface TraySeen { failuresThrough?: string; updates?: string[] }
 
 export interface AlertProvider {
   provider: ProviderName;
@@ -42,6 +49,8 @@ export interface AlertFailure {
   agentName: string | null;
   provider: string | null;
   status: string;
+  /** When it failed. */
+  finishedAt: string;
   error: string | null;
   failureCode: string | null;
   action: string | null;
@@ -58,6 +67,7 @@ export interface AlertInput {
   hostProblems: { host: ProviderName; text: string }[];
   /** AgentMux's own problems: the registry cannot be read, the broker did not answer. */
   problems: { id: string; title: string; detail: string }[];
+  seen?: TraySeen;
 }
 
 /** The native sign-in, run in a console window. AGY signs in when it runs interactively. Only the
@@ -123,16 +133,21 @@ export function buildAlerts(input: AlertInput): TrayAlert[] {
     });
   }
 
-  if (input.failures.length) {
-    const n = input.failures.length;
-    const lines = input.failures.map((f) => {
+  // Only failures after the ones the user dismissed: those are not announced again. An unreadable
+  // time dismisses nothing.
+  const seenThrough = Date.parse(input.seen?.failuresThrough ?? '');
+  const failures = input.failures.filter((f) => !(Date.parse(f.finishedAt) <= seenThrough));
+  if (failures.length) {
+    const n = failures.length, more = n < input.failures.length;
+    const lines = failures.map((f) => {
       const who = f.agentName ?? (f.provider && f.provider in KIND_LABELS ? KIND_LABELS[f.provider as ProviderName] : 'agent');
       return who + ' (' + f.id + ') ' + f.status + ': ' + (f.error ?? f.failureCode ?? 'no detail') + (f.action ? '\n  What to do: ' + f.action : '');
     });
+    const failed = n + (more ? ' more ' : ' ') + (n === 1 ? 'job' : 'jobs') + ' failed';
     alerts.push({
       // The newest failure names the alert: a new one makes it new again.
-      id: 'failures:' + input.failures[0]!.id, level: 'error', agent: null,
-      title: n === 1 ? '1 job failed in the last 24 hours' : n + ' jobs failed in the last 24 hours',
+      id: 'failures:' + failures[0]!.id, level: 'error', agent: null,
+      title: more ? failed : failed + ' in the last 24 hours',
       detail: lines.join('\n\n'), action: { label: 'Details', kind: 'details' },
     });
   }
@@ -156,5 +171,6 @@ export function buildAlerts(input: AlertInput): TrayAlert[] {
     });
   }
 
+  for (const alert of alerts) if (alert.level === 'update' && input.seen?.updates?.includes(alert.id)) alert.dismissed = true;
   return alerts;
 }
