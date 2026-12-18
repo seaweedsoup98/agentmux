@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.12.0
+
 - Workers are told, before their first task, that another agent reads their answer and gets it by itself. They mailed their result to the parent as well, which the host then read twice, and AGY workers wrote for their IDE: a quarter of what they returned was `file://` link targets. Workers now cite files as `path:line` and use `message_send` only to ask something. AGY shows workers no MCP server instructions, so this is said in the task itself; a continued session is not told again.
 - The instructions every host reads are shorter (950 bytes, from 1,362) and fit the 1,000 bytes Codex keeps of a plugin's instructions: the end, on answering worker questions, was cut off there. Each agent's skill now describes only how results reach that agent.
 - `spawn` and `spawn_many` list `cwd` as required for a host, as the server already demanded. A spawn without it was refused only after the call.
